@@ -1012,4 +1012,68 @@ fn timezone_local_config_works_end_to_end() {
         Some(expected_date.as_str())
     );
     assert_eq!(rep["total_tokens"].as_u64(), Some(150));
+
+    // Also verify MCP honors timezone = "local" for get_usage_period and get_session_cost
+    use std::io::Write;
+    use std::process::Stdio;
+    let mut mcp_cmd = Command::new(bin);
+    mcp_cmd
+        .args(["mcp", "--offline", "--no-cost"])
+        .env("TOKEMON_HOME", home)
+        .env_remove("TOKEMON_CACHE_DIR")
+        .env_remove("TOKEMON_CONFIG_DIR")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped());
+    #[cfg(unix)]
+    mcp_cmd.env("TZ", "Asia/Tokyo");
+    let mut mcp = mcp_cmd.spawn().expect("spawn mcp with local timezone");
+    {
+        let stdin = mcp.stdin.as_mut().unwrap();
+        let req1 = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "get_usage_period",
+                "arguments": {
+                    "since": expected_date,
+                    "until": expected_date,
+                    "period": "daily"
+                }
+            }
+        });
+        let req2 = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "get_session_cost",
+                "arguments": { "session_id": "session" }
+            }
+        });
+        writeln!(stdin, "{req1}").unwrap();
+        writeln!(stdin, "{req2}").unwrap();
+    }
+    let mcp_out = mcp.wait_with_output().unwrap();
+    assert!(mcp_out.status.success());
+    let lines: Vec<serde_json::Value> = String::from_utf8_lossy(&mcp_out.stdout)
+        .lines()
+        .map(|l| serde_json::from_str(l).expect("valid mcp json line"))
+        .collect();
+    assert_eq!(lines.len(), 2);
+
+    let period_text = lines[0]["result"]["content"][0]["text"].as_str().unwrap();
+    let period_rep: serde_json::Value = serde_json::from_str(period_text).unwrap();
+    assert_eq!(period_rep["total_tokens"].as_u64(), Some(150));
+    assert_eq!(
+        period_rep["summaries"][0]["date"].as_str(),
+        Some(expected_date.as_str())
+    );
+
+    let sess_text = lines[1]["result"]["content"][0]["text"].as_str().unwrap();
+    let sess_rep: serde_json::Value = serde_json::from_str(sess_text).unwrap();
+    assert_eq!(
+        sess_rep["sessions"][0]["date"].as_str(),
+        Some(expected_date.as_str())
+    );
 }

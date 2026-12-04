@@ -1,4 +1,4 @@
-use chrono::{DateTime, Datelike, Local, NaiveDate, Utc};
+use chrono::{DateTime, Datelike, Local, NaiveDate, TimeZone, Timelike, Utc};
 
 use crate::config::TimezoneMode;
 
@@ -46,6 +46,46 @@ pub fn date_for(ts: DateTime<Utc>, tz: TimezoneMode) -> NaiveDate {
     match tz {
         TimezoneMode::Utc => ts.date_naive(),
         TimezoneMode::Local => ts.with_timezone(&Local).date_naive(),
+    }
+}
+
+/// Convert a UTC instant into `(hour, minute)` in the given timezone.
+#[must_use]
+pub fn hour_minute_in(ts: DateTime<Utc>, tz: TimezoneMode) -> (u32, u32) {
+    match tz {
+        TimezoneMode::Utc => (ts.hour(), ts.minute()),
+        TimezoneMode::Local => {
+            let local = ts.with_timezone(&Local);
+            (local.hour(), local.minute())
+        }
+    }
+}
+
+/// Format a UTC instant as `HH:MM` in the given timezone.
+#[must_use]
+pub fn format_hhmm_in(ts: DateTime<Utc>, tz: TimezoneMode) -> String {
+    match tz {
+        TimezoneMode::Utc => ts.format("%H:%M").to_string(),
+        TimezoneMode::Local => ts.with_timezone(&Local).format("%H:%M").to_string(),
+    }
+}
+
+/// Return the start of the calendar day containing `ts` under `tz`, as a UTC instant.
+#[must_use]
+pub fn start_of_day_in(ts: DateTime<Utc>, tz: TimezoneMode) -> DateTime<Utc> {
+    match tz {
+        TimezoneMode::Utc => ts
+            .with_hour(0)
+            .and_then(|v| v.with_minute(0))
+            .and_then(|v| v.with_second(0))
+            .and_then(|v| v.with_nanosecond(0))
+            .unwrap_or(ts),
+        TimezoneMode::Local => {
+            let date = ts.with_timezone(&Local).date_naive();
+            date.and_hms_opt(0, 0, 0)
+                .and_then(|naive| Local.from_local_datetime(&naive).earliest())
+                .map_or_else(|| start_of_day_in(ts, TimezoneMode::Utc), |dt| dt.to_utc())
+        }
     }
 }
 
@@ -147,6 +187,14 @@ mod tests {
         assert_eq!(
             date_for(ts, TimezoneMode::Utc),
             NaiveDate::from_ymd_opt(2026, 6, 15).unwrap()
+        );
+        assert_eq!(hour_minute_in(ts, TimezoneMode::Utc), (23, 30));
+        assert_eq!(format_hhmm_in(ts, TimezoneMode::Utc), "23:30");
+        assert_eq!(
+            start_of_day_in(ts, TimezoneMode::Utc),
+            DateTime::parse_from_rfc3339("2026-06-15T00:00:00Z")
+                .unwrap()
+                .to_utc()
         );
     }
 }

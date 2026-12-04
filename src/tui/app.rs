@@ -931,19 +931,13 @@ impl App {
     }
 
     fn save_settings(&mut self) -> bool {
-        let old_metric = self.config.sparkline_metric;
+        let old_config = self.config.clone();
         match self.settings_state.draft.save() {
             Ok(()) => {
-                self.config = self.settings_state.draft.clone();
-                self.no_cost = self.settings_state.draft.no_cost;
+                self.apply_saved_config(&old_config, true);
                 self.settings_state.unsaved = false;
                 self.settings_state.confirming_save = false;
                 self.settings_state.flash_message = Some(("Saved!".to_string(), Instant::now()));
-                if self.config.sparkline_metric != old_metric {
-                    if let Err(e) = self.compute_all_time_base() {
-                        self.set_warning(format!("History refresh failed: {e}"));
-                    }
-                }
             }
             Err(error) => {
                 self.settings_state.confirming_save = false;
@@ -952,6 +946,44 @@ impl App {
             }
         }
         true
+    }
+
+    fn apply_saved_config(&mut self, old_config: &Config, load_io: bool) {
+        self.config = self.settings_state.draft.clone();
+        self.no_cost = self.settings_state.draft.no_cost;
+
+        let pricing_toggled_on = old_config.no_cost && !self.no_cost;
+        if pricing_toggled_on && self.pricing.is_none() && load_io {
+            if let Ok(engine) = cost::PricingEngine::load(self.config.offline) {
+                self.pricing = Some(engine);
+            }
+        }
+
+        let base_changed = self.config.sparkline_metric != old_config.sparkline_metric
+            || self.config.timezone != old_config.timezone
+            || self.config.providers != old_config.providers
+            || self.no_cost != old_config.no_cost;
+
+        if load_io && base_changed {
+            if let Err(e) = self.compute_all_time_base() {
+                self.set_warning(format!("History refresh failed: {e}"));
+            }
+        }
+
+        let cache_filter_changed = self.config.timezone != old_config.timezone
+            || self.config.providers != old_config.providers
+            || self.no_cost != old_config.no_cost;
+
+        if load_io && cache_filter_changed {
+            self.dirty |= self.reload_from_cache();
+        } else {
+            self.recompute_cards();
+            self.recompute_detail();
+            self.dirty = true;
+        }
+        if load_io || self.fullscreen == FullscreenView::SpikeChart {
+            self.refresh_active_visual();
+        }
     }
 
     /// Load all records older than the in-memory window, apply pricing,
@@ -994,7 +1026,7 @@ impl App {
         // Build weekly sparkline from historical records.
         let use_cost = self.config.sparkline_metric == crate::config::SparklineMetric::Cost;
         let (all_time_base_sparkline, all_time_base_start_week) =
-            build_weekly_sparkline_data(&historical, use_cost);
+            build_weekly_sparkline_data(&historical, use_cost, tz);
 
         // Aggregate into model-level breakdown for the detail table, plus weekly
         // summaries so History mode under All Time includes older periods.
@@ -1215,6 +1247,7 @@ impl App {
             week_start,
             week_bucket_hours,
             use_cost,
+            tz,
         );
 
         // This month card
@@ -1235,13 +1268,14 @@ impl App {
             month_start,
             month_bucket_days,
             use_cost,
+            tz,
         );
 
         // Today sparkline: N-minute buckets
         #[allow(clippy::cast_possible_truncation)]
         let today_bucket_mins = self.config.today_bucket_mins as u32;
         self.cards[0].sparkline =
-            build_minute_sparkline(&self.cached_records, today_bucket_mins, use_cost);
+            build_minute_sparkline(&self.cached_records, today_bucket_mins, use_cost, tz);
 
         // All Time card: base (historical) + current window
         let window_cost: f64 = self
@@ -1261,6 +1295,7 @@ impl App {
             self.all_time_base_start_week,
             &self.cached_records,
             use_cost,
+            tz,
         );
 
         // Compute trends from sparkline data
@@ -1391,12 +1426,13 @@ impl App {
     }
 
     fn recompute_heatmap(&mut self) {
-        let since = Utc::now().date_naive() - Duration::days(364);
-        match cache::Cache::open().and_then(|cache| {
-            cache.load_entries_filtered(Some(since), None, &self.config.providers)
-        }) {
+        let tz = self.config.timezone;
+        let since = timestamp::today_in(tz) - Duration::days(365);
+        match cache::Cache::open_read_only_with_busy_timeout(TUI_CACHE_BUSY_TIMEOUT).and_then(
+            |cache| cache.load_entries_filtered(Some(since), None, &self.config.providers),
+        ) {
             Ok(records) => {
-                self.heatmap_data = heatmap::build_heatmap_data(&records);
+                self.heatmap_data = heatmap::build_heatmap_data_in(&records, tz);
             }
             Err(error) => {
                 self.heatmap_data.clear();
@@ -1410,7 +1446,7 @@ impl App {
 
     fn recompute_spike_chart(&mut self) {
         let now = Utc::now();
-        let start = spike_chart::start_of_day(now);
+        let start = timestamp::start_of_day_in(now, self.config.timezone);
         self.spike_data = Some(spike_chart::build_spike_data(
             &self.cached_records,
             start,
@@ -1755,5 +1791,96 @@ mod tests {
         assert!(matches_model_filter(&mu, "antigravity"));
         assert!(matches_model_filter(&mu, "google"));
         assert!(!matches_model_filter(&mu, "codex"));
+    }
+
+    #[test]
+    fn apply_saved_config_refreshes_sparklines_and_burn_rate() {
+        let mut cfg = Config {
+            today_bucket_mins: 10,
+            ..Default::default()
+        };
+        let now = Utc::now();
+        let rec = Record {
+            timestamp: now - Duration::minutes(5),
+            provider: std::borrow::Cow::Borrowed("claude-code"),
+            model: Some("claude-sonnet-4-6".to_string()),
+            input_tokens: 120,
+            output_tokens: 30,
+            cache_read_tokens: 0,
+            cache_creation_tokens: 0,
+            thinking_tokens: 0,
+            cost_usd: Some(0.5),
+            message_id: None,
+            request_id: None,
+            session_id: Some("sess-1".to_string()),
+        };
+
+        let mut app = App {
+            scope: Scope::Today,
+            group_by: GroupBy::ModelClient,
+            show_history: false,
+            show_sessions: false,
+            cards: std::array::from_fn(|i| CardData {
+                label: Scope::ALL[i].label(),
+                cost: 0.0,
+                tokens: 0,
+                sparkline: Vec::new(),
+                trend: 0,
+            }),
+            burn_rate: pacemaker::BurnRate::default(),
+            card_visibility: SummaryCardVisibility::default(),
+            detail_models: Vec::new(),
+            detail_total_cost: 0.0,
+            detail_total_tokens: 0,
+            detail_total_requests: 0,
+            detail_total_input: 0,
+            detail_total_output: 0,
+            detail_total_cache_read: 0,
+            detail_total_cache_write: 0,
+            detail_total_thinking: 0,
+            history_summaries: Vec::new(),
+            detail_sessions: Vec::new(),
+            scroll_offset: 0,
+            should_quit: false,
+            show_help: false,
+            filter_active: false,
+            filter_text: String::new(),
+            applied_filter: String::new(),
+            sort_order: SortOrder::CostDesc,
+            highlight_map: HashMap::new(),
+            hovered: None,
+            last_warning: None,
+            fullscreen: FullscreenView::None,
+            heatmap_data: Vec::new(),
+            spike_data: None,
+            show_settings: false,
+            config_only: false,
+            settings_state: SettingsState::new(&cfg),
+            dirty: false,
+            config: cfg.clone(),
+            pricing: None,
+            registry: SourceSet::new(),
+            no_cost: false,
+            cached_records: vec![rec],
+            prev_models: Vec::new(),
+            initial_load_done: true,
+            all_time_base_cost: 0.0,
+            all_time_base_tokens: 0,
+            all_time_base_sparkline: Vec::new(),
+            all_time_base_start_week: None,
+            all_time_base_models: Vec::new(),
+            all_time_base_weekly: Vec::new(),
+        };
+
+        cfg.today_bucket_mins = 60;
+        app.settings_state.draft = cfg;
+        let old = app.config.clone();
+        app.apply_saved_config(&old, false);
+
+        assert!(app.dirty);
+        assert_eq!(app.config.today_bucket_mins, 60);
+        assert_eq!(app.detail_total_tokens, 150);
+        assert!(app.burn_rate.is_active());
+        assert_eq!(app.cards[0].sparkline.iter().sum::<u64>(), 150);
     }
 }

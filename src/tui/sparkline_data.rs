@@ -1,5 +1,7 @@
-use chrono::{Datelike, NaiveDate, Timelike, Utc};
+use chrono::{Datelike, NaiveDate, Utc};
 
+use crate::config::TimezoneMode;
+use crate::timestamp;
 use crate::types::Record;
 
 // ── Helpers ───────────────────────────────────────────────────────────────
@@ -30,19 +32,21 @@ pub(crate) fn build_minute_sparkline(
     records: &[Record],
     bucket_mins: u32,
     use_cost: bool,
+    tz: TimezoneMode,
 ) -> Vec<u64> {
     let bucket_mins = bucket_mins.max(1);
     let now = Utc::now();
-    let today = now.date_naive();
-    let total_minutes = now.hour() * 60 + now.minute();
+    let today = timestamp::date_for(now, tz);
+    let (now_h, now_m) = timestamp::hour_minute_in(now, tz);
+    let total_minutes = now_h * 60 + now_m;
     let current_slot = (total_minutes / bucket_mins) as usize;
     let num_slots = current_slot + 1;
     let mut data = vec![0u64; num_slots];
 
     for record in records {
-        if record.timestamp.date_naive() == today {
-            let rm = record.timestamp.hour() * 60 + record.timestamp.minute();
-            let slot = (rm / bucket_mins) as usize;
+        if timestamp::date_for(record.timestamp, tz) == today {
+            let (rh, rm) = timestamp::hour_minute_in(record.timestamp, tz);
+            let slot = ((rh * 60 + rm) / bucket_mins) as usize;
             if slot < num_slots {
                 data[slot] += sparkline_value(record, use_cost);
             }
@@ -59,13 +63,15 @@ pub(crate) fn build_hour_sparkline(
     since_date: NaiveDate,
     bucket_hours: u32,
     use_cost: bool,
+    tz: TimezoneMode,
 ) -> Vec<u64> {
     let bucket_hours = bucket_hours.max(1);
     let slots_per_day = 24_u32.div_ceil(bucket_hours); // ceil(24/bucket_hours)
     let now = Utc::now();
-    let today = now.date_naive();
+    let today = timestamp::date_for(now, tz);
+    let (now_h, _) = timestamp::hour_minute_in(now, tz);
     let total_days = (today - since_date).num_days().max(0) as usize + 1;
-    let current_slot = (now.hour() / bucket_hours) as usize;
+    let current_slot = (now_h / bucket_hours) as usize;
     let num_slots = if total_days > 1 {
         (total_days - 1) * slots_per_day as usize + current_slot + 1
     } else {
@@ -74,12 +80,13 @@ pub(crate) fn build_hour_sparkline(
     let mut data = vec![0u64; num_slots];
 
     for record in records {
-        let rd = record.timestamp.date_naive();
+        let rd = timestamp::date_for(record.timestamp, tz);
         if rd < since_date {
             continue;
         }
         let day_offset = (rd - since_date).num_days() as usize;
-        let slot_in_day = (record.timestamp.hour() / bucket_hours) as usize;
+        let (rh, _) = timestamp::hour_minute_in(record.timestamp, tz);
+        let slot_in_day = (rh / bucket_hours) as usize;
         let idx = day_offset * slots_per_day as usize + slot_in_day;
         if idx < num_slots {
             data[idx] += sparkline_value(record, use_cost);
@@ -96,15 +103,16 @@ pub(crate) fn build_day_sparkline(
     since_date: NaiveDate,
     bucket_days: u32,
     use_cost: bool,
+    tz: TimezoneMode,
 ) -> Vec<u64> {
     let bucket_days = i64::from(bucket_days.max(1));
-    let today = Utc::now().date_naive();
+    let today = timestamp::today_in(tz);
     let total_days = (today - since_date).num_days().max(0) + 1;
     let num_slots = ((total_days + bucket_days - 1) / bucket_days) as usize; // ceil
     let mut data = vec![0u64; num_slots];
 
     for record in records {
-        let rd = record.timestamp.date_naive();
+        let rd = timestamp::date_for(record.timestamp, tz);
         if rd < since_date {
             continue;
         }
@@ -124,6 +132,7 @@ pub(crate) fn build_day_sparkline(
 pub(crate) fn build_weekly_sparkline_data(
     records: &[Record],
     use_cost: bool,
+    tz: TimezoneMode,
 ) -> (Vec<u64>, Option<(i32, u32)>) {
     if records.is_empty() {
         return (Vec::new(), None);
@@ -132,24 +141,24 @@ pub(crate) fn build_weekly_sparkline_data(
     // Find the range of ISO weeks
     let first_week = records
         .iter()
-        .map(|r| r.timestamp.date_naive().iso_week())
+        .map(|r| timestamp::date_for(r.timestamp, tz).iso_week())
         .min()
         .unwrap();
     let last_week = records
         .iter()
-        .map(|r| r.timestamp.date_naive().iso_week())
+        .map(|r| timestamp::date_for(r.timestamp, tz).iso_week())
         .max()
         .unwrap();
 
     let start_year = records
         .iter()
-        .map(|r| r.timestamp.date_naive().iso_week())
+        .map(|r| timestamp::date_for(r.timestamp, tz).iso_week())
         .min()
         .map(|_| {
             records
                 .iter()
-                .filter(|r| r.timestamp.date_naive().iso_week() == first_week)
-                .map(|r| r.timestamp.date_naive())
+                .filter(|r| timestamp::date_for(r.timestamp, tz).iso_week() == first_week)
+                .map(|r| timestamp::date_for(r.timestamp, tz))
                 .min()
                 .unwrap()
         })
@@ -160,8 +169,8 @@ pub(crate) fn build_weekly_sparkline_data(
     // Calculate total weeks span
     let end_date = records
         .iter()
-        .filter(|r| r.timestamp.date_naive().iso_week() == last_week)
-        .map(|r| r.timestamp.date_naive())
+        .filter(|r| timestamp::date_for(r.timestamp, tz).iso_week() == last_week)
+        .map(|r| timestamp::date_for(r.timestamp, tz))
         .max()
         .unwrap();
     let end_yw = (end_date.iso_week().year(), end_date.iso_week().week());
@@ -170,7 +179,7 @@ pub(crate) fn build_weekly_sparkline_data(
     let mut data = vec![0u64; total_weeks];
 
     for record in records {
-        let rd = record.timestamp.date_naive();
+        let rd = timestamp::date_for(record.timestamp, tz);
         let yw = (rd.iso_week().year(), rd.iso_week().week());
         let idx = iso_week_diff(start_yw, yw);
         if idx < total_weeks {
@@ -200,8 +209,9 @@ pub(crate) fn merge_weekly_sparklines(
     base_start: Option<(i32, u32)>,
     current_records: &[Record],
     use_cost: bool,
+    tz: TimezoneMode,
 ) -> Vec<u64> {
-    let now = Utc::now().date_naive();
+    let now = timestamp::today_in(tz);
     let now_yw = (now.iso_week().year(), now.iso_week().week());
 
     if base.is_empty() && current_records.is_empty() {
@@ -210,7 +220,7 @@ pub(crate) fn merge_weekly_sparklines(
 
     // If no base, just build from current records
     if base.is_empty() || base_start.is_none() {
-        let (sparkline, _) = build_weekly_sparkline_data(current_records, use_cost);
+        let (sparkline, _) = build_weekly_sparkline_data(current_records, use_cost, tz);
         return sparkline;
     }
 
@@ -227,7 +237,7 @@ pub(crate) fn merge_weekly_sparklines(
 
     // Add current window records
     for record in current_records {
-        let rd = record.timestamp.date_naive();
+        let rd = timestamp::date_for(record.timestamp, tz);
         let yw = (rd.iso_week().year(), rd.iso_week().week());
         let idx = iso_week_diff(start_yw, yw);
         if idx < total_weeks {

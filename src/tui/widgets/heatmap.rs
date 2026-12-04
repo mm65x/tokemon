@@ -7,7 +7,9 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph};
 use ratatui::Frame;
 
+use crate::config::TimezoneMode;
 use crate::display;
+use crate::timestamp;
 use crate::tui::theme;
 use crate::types::Record;
 
@@ -28,9 +30,16 @@ struct DayAccumulator {
     provider_tokens: BTreeMap<String, u64>,
 }
 
-/// Aggregate records into chronological per-day contributions.
+/// Aggregate records into chronological per-day contributions (UTC).
+#[cfg_attr(not(test), allow(dead_code))]
 #[must_use]
 pub fn build_heatmap_data(records: &[Record]) -> Vec<HeatmapDay> {
+    build_heatmap_data_in(records, TimezoneMode::Utc)
+}
+
+/// Aggregate records into chronological per-day contributions in `tz`.
+#[must_use]
+pub fn build_heatmap_data_in(records: &[Record], tz: TimezoneMode) -> Vec<HeatmapDay> {
     let mut days: BTreeMap<NaiveDate, DayAccumulator> = BTreeMap::new();
 
     for record in records {
@@ -40,7 +49,9 @@ pub fn build_heatmap_data(records: &[Record]) -> Vec<HeatmapDay> {
         }
 
         let provider = provider_name(record);
-        let day = days.entry(record.timestamp.date_naive()).or_default();
+        let day = days
+            .entry(timestamp::date_for(record.timestamp, tz))
+            .or_default();
         day.total_tokens = day.total_tokens.saturating_add(tokens);
         let entry = day.provider_tokens.entry(provider).or_default();
         *entry = entry.saturating_add(tokens);
@@ -75,8 +86,14 @@ fn provider_name(record: &Record) -> String {
     }
 }
 
-/// Render a responsive contribution heatmap for the twelve months ending today.
+/// Render a responsive contribution heatmap for the twelve months ending today (UTC).
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn render(frame: &mut Frame, area: Rect, data: &[HeatmapDay]) {
+    render_in(frame, area, data, Utc::now().date_naive());
+}
+
+/// Render a responsive contribution heatmap for the twelve months ending `today`.
+pub fn render_in(frame: &mut Frame, area: Rect, data: &[HeatmapDay], today: NaiveDate) {
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(theme::border())
@@ -97,7 +114,6 @@ pub fn render(frame: &mut Frame, area: Rect, data: &[HeatmapDay]) {
         return;
     }
 
-    let today = Utc::now().date_naive();
     let available_width = inner.width.saturating_sub(LABEL_WIDTH);
     let cell_width = u16::from(available_width >= (WEEKS_IN_YEAR as u16 * 2));
     let cell_width = cell_width + 1;

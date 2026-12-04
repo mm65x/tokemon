@@ -98,6 +98,7 @@ pub struct BudgetStatus {
 }
 
 /// Evaluate spending against budget limits in UTC.
+#[allow(dead_code)]
 pub fn evaluate(entries: &[Record], budget: &BudgetConfig) -> BudgetStatus {
     evaluate_in(entries, budget, TimezoneMode::Utc)
 }

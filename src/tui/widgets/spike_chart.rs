@@ -1,14 +1,16 @@
 use std::collections::BTreeMap;
 
-use chrono::{DateTime, Duration, Timelike, Utc};
+use chrono::{DateTime, Duration, Utc};
 use ratatui::layout::Rect;
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph};
 use ratatui::Frame;
 
+use crate::config::TimezoneMode;
 use crate::display;
 use crate::render::format_tokens_short;
+use crate::timestamp;
 use crate::tui::theme;
 use crate::types::Record;
 
@@ -115,8 +117,14 @@ fn provider_name(record: &Record) -> String {
     }
 }
 
-/// Render recent token volume as provider-coloured spikes.
+/// Render recent token volume as provider-coloured spikes (UTC footer).
+#[allow(dead_code)]
 pub fn render(frame: &mut Frame, area: Rect, series: Option<&SpikeSeries>) {
+    render_in(frame, area, series, TimezoneMode::Utc);
+}
+
+/// Render recent token volume as provider-coloured spikes with `tz` clock labels.
+pub fn render_in(frame: &mut Frame, area: Rect, series: Option<&SpikeSeries>, tz: TimezoneMode) {
     let bucket_label = series.map_or(5, |data| data.bucket_seconds / 60);
     let block = Block::default()
         .borders(Borders::ALL)
@@ -187,7 +195,7 @@ pub fn render(frame: &mut Frame, area: Rect, series: Option<&SpikeSeries>) {
         });
     let footer = format!(
         "{}  in {}  out {}  → now",
-        visible_start.format("%H:%M"),
+        timestamp::format_hhmm_in(visible_start, tz),
         format_tokens_short(totals.0),
         format_tokens_short(totals.1)
     );
@@ -204,17 +212,6 @@ pub fn render(frame: &mut Frame, area: Rect, series: Option<&SpikeSeries>) {
 
 fn render_message(frame: &mut Frame, area: Rect, message: &str) {
     frame.render_widget(Paragraph::new(message).style(theme::text_dim()), area);
-}
-
-/// Return the start of the UTC day containing `timestamp`.
-#[must_use]
-pub fn start_of_day(timestamp: DateTime<Utc>) -> DateTime<Utc> {
-    timestamp
-        .with_hour(0)
-        .and_then(|value| value.with_minute(0))
-        .and_then(|value| value.with_second(0))
-        .and_then(|value| value.with_nanosecond(0))
-        .unwrap_or(timestamp)
 }
 
 #[cfg(test)]

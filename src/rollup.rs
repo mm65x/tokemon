@@ -8,6 +8,7 @@ use crate::timestamp;
 use crate::types::{GroupBy, ModelUsage, PeriodSummary, Record, SessionSummary};
 
 /// Group entries by date in `Utc`, then by model within each date.
+#[allow(dead_code)]
 pub fn aggregate_daily(entries: &[Record]) -> Vec<PeriodSummary> {
     aggregate_daily_in(entries, TimezoneMode::Utc)
 }
@@ -22,6 +23,7 @@ pub fn aggregate_daily_in(entries: &[Record], tz: TimezoneMode) -> Vec<PeriodSum
 }
 
 /// Group entries by ISO week in `Utc`.
+#[allow(dead_code)]
 pub fn aggregate_weekly(entries: &[Record]) -> Vec<PeriodSummary> {
     aggregate_weekly_in(entries, TimezoneMode::Utc)
 }
@@ -49,6 +51,7 @@ pub fn aggregate_weekly_in(entries: &[Record], tz: TimezoneMode) -> Vec<PeriodSu
 }
 
 /// Group entries by month in `Utc`.
+#[allow(dead_code)]
 pub fn aggregate_monthly(entries: &[Record]) -> Vec<PeriodSummary> {
     aggregate_monthly_in(entries, TimezoneMode::Utc)
 }
@@ -65,6 +68,7 @@ pub fn aggregate_monthly_in(entries: &[Record], tz: TimezoneMode) -> Vec<PeriodS
 }
 
 /// Apply date range filter in `Utc`.
+#[allow(dead_code)]
 pub fn filter_by_date(
     entries: Vec<Record>,
     since: Option<NaiveDate>,
@@ -90,6 +94,7 @@ pub fn filter_by_date_in(
 }
 
 /// Group entries by session_id, compute totals per session in `Utc`.
+#[allow(dead_code)]
 pub fn aggregate_by_session(entries: &[Record]) -> Vec<SessionSummary> {
     aggregate_by_session_in(entries, TimezoneMode::Utc)
 }

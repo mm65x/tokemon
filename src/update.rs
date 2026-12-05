@@ -13,6 +13,7 @@ use sha2::{Digest, Sha256};
 const DEFAULT_API_BASE: &str = "https://api.github.com/repos/mm65x/tokemon";
 const CHECKSUMS_FILENAME: &str = "SHA256SUMS.txt";
 const MAX_ARCHIVE_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_BINARY_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_CHECKSUM_BYTES: u64 = 1024 * 1024;
 
 /// Options controlling `tokemon update`.
@@ -44,23 +45,56 @@ pub struct SemVer {
     pub pre: Option<String>,
 }
 
+fn parse_semver_u64(part: &str) -> Option<u64> {
+    if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    if part.len() > 1 && part.starts_with('0') {
+        return None;
+    }
+    part.parse::<u64>().ok()
+}
+
+fn is_valid_prerelease(pre: &str) -> bool {
+    if pre.is_empty() {
+        return false;
+    }
+    for seg in pre.split('.') {
+        if seg.is_empty() || !seg.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+            return false;
+        }
+        if seg.bytes().all(|b| b.is_ascii_digit()) && seg.len() > 1 && seg.starts_with('0') {
+            return false;
+        }
+    }
+    true
+}
+
 impl SemVer {
-    /// Parse `"X.Y.Z"`, `"vX.Y.Z"`, or `"X.Y.Z-pre.1"` (ignoring `+build` metadata).
+    /// Parse strict SemVer `"X.Y.Z"`, `"vX.Y.Z"`, or `"X.Y.Z-pre.1"` (ignoring `+build`).
     #[must_use]
     pub fn parse(raw: &str) -> Option<Self> {
         let trimmed = raw.trim();
         let without_v = trimmed.strip_prefix('v').unwrap_or(trimmed);
-        let without_build = without_v.split('+').next()?;
+        let without_build = match without_v.split_once('+') {
+            Some((before, build)) if !build.is_empty() => before,
+            Some(_) => return None,
+            None => without_v,
+        };
         let (core, pre) = match without_build.split_once('-') {
-            Some((c, p)) if !p.is_empty() => (c, Some(p.to_string())),
-            Some((_, _)) => return None,
+            Some((c, p)) => {
+                if !is_valid_prerelease(p) {
+                    return None;
+                }
+                (c, Some(p.to_string()))
+            }
             None => (without_build, None),
         };
 
         let mut parts = core.split('.');
-        let major = parts.next()?.parse::<u64>().ok()?;
-        let minor = parts.next()?.parse::<u64>().ok()?;
-        let patch = parts.next()?.parse::<u64>().ok()?;
+        let major = parse_semver_u64(parts.next()?)?;
+        let minor = parse_semver_u64(parts.next()?)?;
+        let patch = parse_semver_u64(parts.next()?)?;
         if parts.next().is_some() {
             return None;
         }
@@ -112,11 +146,11 @@ fn compare_prerelease(left: Option<&str>, right: Option<&str>) -> Ordering {
                     (None, Some(_)) => return Ordering::Less,
                     (Some(_), None) => return Ordering::Greater,
                     (Some(sa), Some(sb)) => {
-                        let ord = match (sa.parse::<u64>(), sb.parse::<u64>()) {
-                            (Ok(na), Ok(nb)) => na.cmp(&nb),
-                            (Ok(_), Err(_)) => Ordering::Less,
-                            (Err(_), Ok(_)) => Ordering::Greater,
-                            (Err(_), Err(_)) => sa.cmp(sb),
+                        let ord = match (parse_semver_u64(sa), parse_semver_u64(sb)) {
+                            (Some(na), Some(nb)) => na.cmp(&nb),
+                            (Some(_), None) => Ordering::Less,
+                            (None, Some(_)) => Ordering::Greater,
+                            (None, None) => sa.cmp(sb),
                         };
                         if ord != Ordering::Equal {
                             return ord;
@@ -154,6 +188,15 @@ struct CheckReport {
     release_url: String,
 }
 
+#[derive(Debug, Serialize)]
+struct UpdateInstallReport {
+    current_version: String,
+    target_version: String,
+    updated: bool,
+    status: &'static str,
+    release_url: String,
+}
+
 /// Detect whether `exe_path` is managed by Homebrew, inside a Cargo target
 /// directory, or a directly replaced binary.
 #[must_use]
@@ -163,8 +206,20 @@ pub fn detect_install_method(exe_path: &Path) -> InstallMethod {
         || normalized.contains("/homebrew/")
         || normalized.contains("/linuxbrew/")
     {
-        InstallMethod::Homebrew
-    } else if normalized.contains("/target/debug/") || normalized.contains("/target/release/") {
+        return InstallMethod::Homebrew;
+    }
+
+    let parts: Vec<&str> = normalized.split('/').collect();
+    let is_target_build = parts
+        .windows(3)
+        .any(|w| w[0] == "target" && matches!(w[1], "debug" | "release") && !w[2].is_empty())
+        || parts.windows(4).any(|w| {
+            w[0] == "target"
+                && !w[1].is_empty()
+                && matches!(w[2], "debug" | "release")
+                && !w[3].is_empty()
+        });
+    if is_target_build {
         InstallMethod::DevBuild
     } else {
         InstallMethod::Direct
@@ -242,7 +297,6 @@ pub fn run(opts: &UpdateOptions) -> anyhow::Result<()> {
         .context("failed to determine current executable path")?
         .canonicalize()
         .context("failed to resolve current executable path")?;
-    cleanup_old_windows_backup(&current_exe);
     run_with_api_base(opts, DEFAULT_API_BASE, &current_exe)
 }
 
@@ -267,7 +321,9 @@ fn run_with_api_base(
     target_exe: &Path,
 ) -> anyhow::Result<()> {
     if opts.offline {
-        bail!("Cannot check for updates in --offline mode.");
+        bail!(
+            "Cannot check for updates while offline mode is enabled (disable offline in config or omit --offline)."
+        );
     }
 
     let current = SemVer::parse(env!("CARGO_PKG_VERSION"))
@@ -297,19 +353,28 @@ fn run_with_api_base(
     })?;
 
     if opts.check {
-        print_check_result(&current, &target_ver, &release.html_url, opts.json)?;
-        return Ok(());
+        return print_check_result(&current, &target_ver, &release.html_url, opts.json);
     }
 
     enforce_install_guard(target_exe, opts.force)?;
 
     if !opts.force && requested.is_none() && target_ver <= current {
-        println!("tokemon {current} is already up to date.");
-        return Ok(());
+        return print_up_to_date(
+            &current,
+            &target_ver,
+            &release.html_url,
+            opts.json,
+            "tokemon {ver} is already up to date.",
+        );
     }
     if !opts.force && target_ver == current {
-        println!("tokemon {current} is already installed. Pass --force to reinstall.");
-        return Ok(());
+        return print_up_to_date(
+            &current,
+            &target_ver,
+            &release.html_url,
+            opts.json,
+            "tokemon {ver} is already installed. Pass --force to reinstall.",
+        );
     }
 
     let target_triple = current_target().with_context(|| {
@@ -320,6 +385,48 @@ fn run_with_api_base(
         )
     })?;
     let asset_name = asset_name_for_target(target_triple);
+    let (archive_asset, checksum_asset) =
+        resolve_release_assets(&release, &asset_name, opts.allow_unverified)?;
+
+    // Verify target directory is writable before downloading megabytes.
+    cleanup_old_windows_backup(target_exe);
+    let mut staged_guard = create_staging_file(target_exe)?;
+
+    if !opts.json {
+        println!("Downloading {asset_name} ({})...", release.tag_name);
+    }
+    let archive_bytes = fetch_bytes(
+        &agent,
+        &archive_asset.browser_download_url,
+        MAX_ARCHIVE_BYTES,
+    )
+    .with_context(|| format!("failed to download {asset_name}"))?;
+
+    verify_release_checksum(
+        &agent,
+        checksum_asset,
+        &release.tag_name,
+        &asset_name,
+        &archive_bytes,
+    )?;
+
+    let is_zip = target_triple.contains("windows");
+    install_staged_binary(
+        &archive_bytes,
+        is_zip,
+        &target_ver,
+        target_exe,
+        &mut staged_guard,
+    )?;
+
+    print_install_result(&current, &target_ver, &release.html_url, opts.json)
+}
+
+fn resolve_release_assets<'a>(
+    release: &'a GitHubRelease,
+    asset_name: &str,
+    allow_unverified: bool,
+) -> anyhow::Result<(&'a GitHubAsset, Option<&'a GitHubAsset>)> {
     let archive_asset = release
         .assets
         .iter()
@@ -331,27 +438,17 @@ fn run_with_api_base(
             )
         })?;
 
-    println!("Downloading {asset_name} ({})...", release.tag_name);
-    let archive_bytes = fetch_bytes(
-        &agent,
-        &archive_asset.browser_download_url,
-        MAX_ARCHIVE_BYTES,
-    )
-    .with_context(|| format!("failed to download {asset_name}"))?;
+    // Checksums are required by default; verify asset presence BEFORE downloading
+    // the archive so users fail fast instead of waiting for a wasted download.
+    let checksum_asset = release.assets.iter().find(|a| a.name == CHECKSUMS_FILENAME);
+    if checksum_asset.is_none() && !allow_unverified {
+        bail!(
+            "Release {} does not publish {CHECKSUMS_FILENAME}. Re-run with --allow-unverified to skip checksum verification.",
+            release.tag_name
+        );
+    }
 
-    verify_release_checksum(
-        &agent,
-        &release,
-        &asset_name,
-        &archive_bytes,
-        opts.allow_unverified,
-    )?;
-
-    let is_zip = target_triple.contains("windows");
-    install_staged_binary(&archive_bytes, is_zip, &target_ver, target_exe)?;
-
-    println!("Updated tokemon {current} -> {target_ver}");
-    Ok(())
+    Ok((archive_asset, checksum_asset))
 }
 
 fn build_http_agent() -> ureq::Agent {
@@ -371,10 +468,12 @@ fn api_get_json<T: serde::de::DeserializeOwned>(
         .set("User-Agent", concat!("tokemon/", env!("CARGO_PKG_VERSION")))
         .set("Accept", "application/vnd.github+json");
 
+    let mut has_token = false;
     if url.starts_with(api_base) {
         if let Ok(token) = std::env::var("GITHUB_TOKEN") {
             let trimmed = token.trim();
             if !trimmed.is_empty() {
+                has_token = true;
                 req = req.set("Authorization", &format!("Bearer {trimmed}"));
             }
         }
@@ -382,12 +481,22 @@ fn api_get_json<T: serde::de::DeserializeOwned>(
 
     let resp = match req.call() {
         Ok(r) => r,
+        Err(ureq::Error::Status(401, _)) => {
+            bail!("GitHub API authentication failed (HTTP 401). Check or unset your GITHUB_TOKEN.");
+        }
         Err(ureq::Error::Status(404, _)) => {
             bail!("Release not found at {url}");
         }
         Err(ureq::Error::Status(status @ (403 | 429), r)) => {
             let remaining = r.header("X-RateLimit-Remaining").unwrap_or("unknown");
-            bail!("GitHub API request failed (HTTP {status}, remaining quota: {remaining}). Set GITHUB_TOKEN to increase limits.");
+            if has_token {
+                bail!(
+                    "GitHub API request failed (HTTP {status}, remaining quota: {remaining}). Verify GITHUB_TOKEN permissions or wait for quota reset."
+                );
+            }
+            bail!(
+                "GitHub API request failed (HTTP {status}, remaining quota: {remaining}). Set GITHUB_TOKEN to increase limits."
+            );
         }
         Err(e) => bail!("Failed to query release API ({url}): {e}"),
     };
@@ -405,10 +514,17 @@ fn fetch_target_release(
 ) -> anyhow::Result<GitHubRelease> {
     if let Some(ver) = requested {
         let url = format!("{api_base}/releases/tags/v{ver}");
-        return api_get_json(agent, api_base, &url);
+        let rel: GitHubRelease = api_get_json(agent, api_base, &url)?;
+        if rel.draft {
+            bail!(
+                "Release {} is marked as draft and cannot be installed.",
+                rel.tag_name
+            );
+        }
+        return Ok(rel);
     }
     if prerelease {
-        let url = format!("{api_base}/releases?per_page=10");
+        let url = format!("{api_base}/releases?per_page=100");
         let releases: Vec<GitHubRelease> = api_get_json(agent, api_base, &url)?;
         let selected = releases
             .into_iter()
@@ -420,6 +536,12 @@ fn fetch_target_release(
     }
     let url = format!("{api_base}/releases/latest");
     let rel: GitHubRelease = api_get_json(agent, api_base, &url)?;
+    if rel.draft {
+        bail!(
+            "Release {} is marked as draft and cannot be installed.",
+            rel.tag_name
+        );
+    }
     if rel.prerelease && !suppress_warnings {
         eprintln!(
             "[tokemon] Note: latest GitHub release {} is marked as pre-release",
@@ -449,24 +571,16 @@ fn fetch_bytes(agent: &ureq::Agent, url: &str, max_bytes: u64) -> anyhow::Result
 
 fn verify_release_checksum(
     agent: &ureq::Agent,
-    release: &GitHubRelease,
+    checksum_asset: Option<&GitHubAsset>,
+    tag_name: &str,
     asset_name: &str,
     archive_bytes: &[u8],
-    allow_unverified: bool,
 ) -> anyhow::Result<()> {
-    let checksum_asset = release.assets.iter().find(|a| a.name == CHECKSUMS_FILENAME);
     let Some(asset) = checksum_asset else {
-        if allow_unverified {
-            eprintln!(
-                "[tokemon] Warning: {CHECKSUMS_FILENAME} not published for {}; proceeding without checksum check",
-                release.tag_name
-            );
-            return Ok(());
-        }
-        bail!(
-            "Release {} does not publish {CHECKSUMS_FILENAME}. Re-run with --allow-unverified to skip checksum verification.",
-            release.tag_name
+        eprintln!(
+            "[tokemon] Warning: {CHECKSUMS_FILENAME} not published for {tag_name}; proceeding without checksum check"
         );
+        return Ok(());
     };
 
     let sum_bytes = fetch_bytes(agent, &asset.browser_download_url, MAX_CHECKSUM_BYTES)
@@ -509,6 +623,49 @@ fn print_check_result(
     Ok(())
 }
 
+fn print_up_to_date(
+    current: &SemVer,
+    target_ver: &SemVer,
+    release_url: &str,
+    as_json: bool,
+    template: &str,
+) -> anyhow::Result<()> {
+    if as_json {
+        let report = UpdateInstallReport {
+            current_version: current.to_string(),
+            target_version: target_ver.to_string(),
+            updated: false,
+            status: "up_to_date",
+            release_url: release_url.to_string(),
+        };
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        println!("{}", template.replace("{ver}", &current.to_string()));
+    }
+    Ok(())
+}
+
+fn print_install_result(
+    current: &SemVer,
+    target_ver: &SemVer,
+    release_url: &str,
+    as_json: bool,
+) -> anyhow::Result<()> {
+    if as_json {
+        let report = UpdateInstallReport {
+            current_version: current.to_string(),
+            target_version: target_ver.to_string(),
+            updated: true,
+            status: "updated",
+            release_url: release_url.to_string(),
+        };
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        println!("Updated tokemon {current} -> {target_ver}");
+    }
+    Ok(())
+}
+
 fn enforce_install_guard(target_exe: &Path, force: bool) -> anyhow::Result<()> {
     if force {
         return Ok(());
@@ -540,6 +697,10 @@ impl TempFileGuard {
         Self { path, active: true }
     }
 
+    fn path(&self) -> &Path {
+        &self.path
+    }
+
     fn disarm(&mut self) {
         self.active = false;
     }
@@ -553,7 +714,7 @@ impl Drop for TempFileGuard {
     }
 }
 
-fn staging_path_beside(target_exe: &Path) -> anyhow::Result<PathBuf> {
+fn create_staging_file(target_exe: &Path) -> anyhow::Result<TempFileGuard> {
     let parent = target_exe.parent().with_context(|| {
         format!(
             "target executable path {} has no parent directory",
@@ -566,7 +727,19 @@ fn staging_path_beside(target_exe: &Path) -> anyhow::Result<PathBuf> {
         .as_nanos();
     let pid = std::process::id();
     let suffix = if cfg!(windows) { ".exe.tmp" } else { ".tmp" };
-    Ok(parent.join(format!(".tokemon-update-{pid}-{nanos}{suffix}")))
+    let staged_path = parent.join(format!(".tokemon-update-{pid}-{nanos}{suffix}"));
+
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&staged_path)
+        .with_context(|| {
+            format!(
+                "cannot write staging binary in {}; check directory permissions",
+                parent.display()
+            )
+        })?;
+    Ok(TempFileGuard::new(staged_path))
 }
 
 fn install_staged_binary(
@@ -574,44 +747,47 @@ fn install_staged_binary(
     is_zip: bool,
     target_ver: &SemVer,
     target_exe: &Path,
+    staged_guard: &mut TempFileGuard,
 ) -> anyhow::Result<()> {
-    let staged_path = staging_path_beside(target_exe)?;
-    // Verify target directory is writable before extraction.
+    let staged_path = staged_guard.path();
+    extract_binary(archive_bytes, is_zip, staged_path)?;
+
+    #[cfg(unix)]
     {
-        OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&staged_path)
-            .with_context(|| {
-                format!(
-                    "cannot write staging binary in {}; check directory permissions",
-                    staged_path.parent().map_or_else(
-                        || target_exe.display().to_string(),
-                        |p| p.display().to_string()
-                    )
-                )
-            })?;
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(staged_path, fs::Permissions::from_mode(0o755)).with_context(|| {
+            format!(
+                "failed to set executable permissions on {}",
+                staged_path.display()
+            )
+        })?;
     }
-    let mut guard = TempFileGuard::new(staged_path.clone());
 
-    extract_binary(archive_bytes, is_zip, &staged_path)?;
-    set_executable_permissions(&staged_path)?;
-    verify_staged_binary(&staged_path, target_ver)?;
-
-    swap_binary(&staged_path, target_exe)?;
-    guard.disarm();
+    verify_staged_binary(staged_path, target_ver)?;
+    swap_binary(staged_path, target_exe)?;
+    staged_guard.disarm();
     Ok(())
 }
 
-#[cfg(unix)]
-fn set_executable_permissions(path: &Path) -> anyhow::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755))
-        .with_context(|| format!("failed to set executable permissions on {}", path.display()))
-}
-
-#[cfg(not(unix))]
-fn set_executable_permissions(_path: &Path) -> anyhow::Result<()> {
+fn version_matches_target(reported_line: &str, target: &SemVer) -> anyhow::Result<()> {
+    let trimmed = reported_line.trim();
+    let Some(ver_token) = trimmed
+        .strip_prefix("tokemon ")
+        .and_then(|s| s.split_whitespace().next())
+    else {
+        bail!("downloaded binary reported unexpected --version output '{trimmed}'");
+    };
+    let Some(reported) = SemVer::parse(ver_token) else {
+        bail!("downloaded binary reported invalid version '{trimmed}'");
+    };
+    let matches = reported == *target
+        || (target.pre.is_some()
+            && reported.pre.is_none()
+            && (reported.major, reported.minor, reported.patch)
+                == (target.major, target.minor, target.patch));
+    if !matches {
+        bail!("downloaded binary reported version '{reported}' (expected '{target}')");
+    }
     Ok(())
 }
 
@@ -632,14 +808,7 @@ fn verify_staged_binary(staged_path: &Path, target_ver: &SemVer) -> anyhow::Resu
         );
     }
     let version_line = String::from_utf8_lossy(&out.stdout);
-    let expected = format!("tokemon {target_ver}");
-    if !version_line.trim().starts_with(&expected) {
-        bail!(
-            "downloaded binary reported unexpected version '{}' (expected '{expected}')",
-            version_line.trim()
-        );
-    }
-    Ok(())
+    version_matches_target(&version_line, target_ver)
 }
 
 #[cfg(unix)]
@@ -657,7 +826,8 @@ fn swap_binary(staged_path: &Path, target_exe: &Path) -> anyhow::Result<()> {
 fn swap_binary(staged_path: &Path, target_exe: &Path) -> anyhow::Result<()> {
     let backup = windows_backup_path(target_exe);
     if backup.exists() {
-        let _ = fs::remove_file(&backup);
+        fs::remove_file(&backup)
+            .with_context(|| format!("failed removing previous backup {}", backup.display()))?;
     }
     let had_existing = target_exe.exists();
     if had_existing {
@@ -665,19 +835,29 @@ fn swap_binary(staged_path: &Path, target_exe: &Path) -> anyhow::Result<()> {
             format!("failed to move existing {} to backup", target_exe.display())
         })?;
     }
-    if let Err(err) = fs::rename(staged_path, target_exe) {
-        if had_existing {
-            let _ = fs::rename(&backup, target_exe);
+    // Brief retry loop in case antivirus holds staged_path momentarily after --version.
+    let mut last_err = None;
+    for attempt in 0..5 {
+        match fs::rename(staged_path, target_exe) {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                last_err = Some(err);
+                if attempt < 4 {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            }
         }
-        return Err(err).with_context(|| {
-            format!(
-                "failed to replace {} with {}",
-                target_exe.display(),
-                staged_path.display()
-            )
-        });
     }
-    Ok(())
+    if had_existing {
+        let _ = fs::rename(&backup, target_exe);
+    }
+    Err(last_err.expect("retry loop ran at least once")).with_context(|| {
+        format!(
+            "failed to replace {} with {}",
+            target_exe.display(),
+            staged_path.display()
+        )
+    })
 }
 
 fn is_safe_single_binary_path(path: &Path, expected_name: &str) -> bool {
@@ -694,29 +874,42 @@ fn is_safe_single_binary_path(path: &Path, expected_name: &str) -> bool {
 
 /// Extract the `tokemon` executable bytes from an archive into `dest`.
 pub fn extract_binary(archive_bytes: &[u8], is_zip: bool, dest: &Path) -> anyhow::Result<()> {
+    extract_binary_with_limit(archive_bytes, is_zip, dest, MAX_BINARY_BYTES)
+}
+
+fn extract_binary_with_limit(
+    archive_bytes: &[u8],
+    is_zip: bool,
+    dest: &Path,
+    max_bytes: u64,
+) -> anyhow::Result<()> {
     #[cfg(unix)]
     {
         if is_zip {
             bail!("ZIP archives are not supported on Unix targets");
         }
-        extract_tar_gz_binary(archive_bytes, dest)
+        extract_tar_gz_binary_with_limit(archive_bytes, dest, max_bytes)
     }
     #[cfg(windows)]
     {
         if !is_zip {
             bail!("tar.gz archives are not supported on Windows targets");
         }
-        extract_zip_binary(archive_bytes, dest)
+        extract_zip_binary_with_limit(archive_bytes, dest, max_bytes)
     }
 }
 
 #[cfg(unix)]
-fn extract_tar_gz_binary(archive_bytes: &[u8], dest: &Path) -> anyhow::Result<()> {
+fn extract_tar_gz_binary_with_limit(
+    archive_bytes: &[u8],
+    dest: &Path,
+    max_bytes: u64,
+) -> anyhow::Result<()> {
     let decoder = flate2::read::GzDecoder::new(io::Cursor::new(archive_bytes));
     let mut archive = tar::Archive::new(decoder);
 
     for entry_res in archive.entries()? {
-        let mut entry = entry_res?;
+        let entry = entry_res?;
         let path = entry.path()?.into_owned();
         if path.components().any(|c| {
             matches!(
@@ -738,9 +931,13 @@ fn extract_tar_gz_binary(archive_bytes: &[u8], dest: &Path) -> anyhow::Result<()
                 .with_context(|| {
                     format!("failed writing extracted binary to {}", dest.display())
                 })?;
-            let written = io::copy(&mut entry, &mut out)?;
+            let mut limited = entry.take(max_bytes + 1);
+            let written = io::copy(&mut limited, &mut out)?;
             if written == 0 {
                 bail!("extracted binary in archive is empty");
+            }
+            if written > max_bytes {
+                bail!("extracted binary exceeds {max_bytes} byte limit");
             }
             return Ok(());
         }
@@ -750,13 +947,17 @@ fn extract_tar_gz_binary(archive_bytes: &[u8], dest: &Path) -> anyhow::Result<()
 }
 
 #[cfg(windows)]
-fn extract_zip_binary(archive_bytes: &[u8], dest: &Path) -> anyhow::Result<()> {
+fn extract_zip_binary_with_limit(
+    archive_bytes: &[u8],
+    dest: &Path,
+    max_bytes: u64,
+) -> anyhow::Result<()> {
     let mut archive = zip::ZipArchive::new(io::Cursor::new(archive_bytes))
         .context("failed to read release ZIP archive")?;
 
     for idx in 0..archive.len() {
-        let mut file = archive.by_index(idx)?;
-        if file.is_dir() {
+        let file = archive.by_index(idx)?;
+        if !file.is_file() {
             continue;
         }
         let Some(safe_path) = file.enclosed_name() else {
@@ -771,9 +972,13 @@ fn extract_zip_binary(archive_bytes: &[u8], dest: &Path) -> anyhow::Result<()> {
                 .with_context(|| {
                     format!("failed writing extracted binary to {}", dest.display())
                 })?;
-            let written = io::copy(&mut file, &mut out)?;
+            let mut limited = file.take(max_bytes + 1);
+            let written = io::copy(&mut limited, &mut out)?;
             if written == 0 {
                 bail!("extracted binary in archive is empty");
+            }
+            if written > max_bytes {
+                bail!("extracted binary exceeds {max_bytes} byte limit");
             }
             return Ok(());
         }
@@ -794,18 +999,49 @@ mod tests {
     fn semver_parse_and_ordering() {
         let stable_old = SemVer::parse("v0.4.0").unwrap();
         let stable_new = SemVer::parse("0.5.0").unwrap();
+        let alpha_1 = SemVer::parse("0.5.0-1").unwrap();
         let alpha_2 = SemVer::parse("0.5.0-alpha.2").unwrap();
         let alpha_10 = SemVer::parse("0.5.0-alpha.10").unwrap();
         let with_build = SemVer::parse("v0.5.0+build123").unwrap();
 
         assert!(stable_old < stable_new);
+        assert!(alpha_1 < alpha_2);
         assert!(alpha_2 < alpha_10);
         assert!(alpha_10 < stable_new);
         assert_eq!(stable_new, with_build);
+        assert_eq!(stable_new.cmp(&with_build), Ordering::Equal);
 
-        assert!(SemVer::parse("not-a-version").is_none());
-        assert!(SemVer::parse("1.2").is_none());
-        assert!(SemVer::parse("1.2.3-").is_none());
+        // Strict SemVer rejection of leading zeros, signs, empty segments, URL chars, empty build
+        for bad in [
+            "not-a-version",
+            "1.2",
+            "1.2.3-",
+            "1.2.3+",
+            "+1.2.3",
+            "01.2.3",
+            "1.02.3",
+            "1.2.03",
+            "1.2.3-alpha.01",
+            "1.2.3-a..b",
+            "1.2.3-a/b",
+            "1.2.3-a?x=1",
+        ] {
+            assert!(SemVer::parse(bad).is_none(), "expected rejection for {bad}");
+        }
+    }
+
+    #[test]
+    fn prerelease_version_matching() {
+        let pre_target = SemVer::parse("0.5.1-alpha.1").unwrap();
+        assert!(version_matches_target("tokemon 0.5.1", &pre_target).is_ok());
+        assert!(version_matches_target("tokemon 0.5.1-alpha.1", &pre_target).is_ok());
+        assert!(version_matches_target("tokemon 0.5.1-beta.1", &pre_target).is_err());
+        assert!(version_matches_target("tokemon 0.5.2", &pre_target).is_err());
+
+        let stable_target = SemVer::parse("0.5.0").unwrap();
+        assert!(version_matches_target("tokemon 0.5.0", &stable_target).is_ok());
+        assert!(version_matches_target("tokemon 0.5.0-rc.1", &stable_target).is_err());
+        assert!(version_matches_target("tokemon 0.5.1", &stable_target).is_err());
     }
 
     #[test]
@@ -822,6 +1058,12 @@ mod tests {
         );
         assert_eq!(
             detect_install_method(Path::new("/Users/dev/tokemon/target/release/tokemon")),
+            InstallMethod::DevBuild
+        );
+        assert_eq!(
+            detect_install_method(Path::new(
+                "/Users/dev/tokemon/target/aarch64-apple-darwin/release/tokemon"
+            )),
             InstallMethod::DevBuild
         );
         assert_eq!(
@@ -860,7 +1102,6 @@ mod tests {
                 header.set_size(bytes.len() as u64);
                 header.set_mode(0o755);
                 header.set_cksum();
-                // Write raw bytes for traversal tests as well as normal entries
                 builder.append_data(&mut header, *name, *bytes).unwrap();
             }
             builder.finish().unwrap();
@@ -895,7 +1136,7 @@ mod tests {
     }
 
     #[test]
-    fn extract_binary_and_rejects_traversal() {
+    fn extract_binary_limits_and_rejects_unsafe_entries() {
         let bin_name = if cfg!(windows) {
             "tokemon.exe"
         } else {
@@ -907,10 +1148,28 @@ mod tests {
         extract_binary(&valid_archive, is_zip, &dest).unwrap();
         assert_eq!(fs::read(&dest).unwrap(), b"binary-bytes");
 
+        // Decompression bomb / oversized binary limit
+        let oversize_err =
+            extract_binary_with_limit(&valid_archive, is_zip, &dir.path().join("over"), 5)
+                .unwrap_err();
+        assert!(oversize_err.to_string().contains("byte limit"));
+
+        // Empty binary rejected
+        let (empty_archive, _) = build_test_archive(&[(bin_name, b"")]);
+        assert!(extract_binary(&empty_archive, is_zip, &dir.path().join("empty")).is_err());
+
+        // Missing expected binary or nested unrelated path rejected
         let (missing_archive, _) = build_test_archive(&[("README.md", b"docs")]);
         assert!(extract_binary(&missing_archive, is_zip, &dir.path().join("missing")).is_err());
+        let nested_name = if cfg!(windows) {
+            "nested/tokemon.exe"
+        } else {
+            "nested/tokemon"
+        };
+        let (nested_archive, _) = build_test_archive(&[(nested_name, b"binary-bytes")]);
+        assert!(extract_binary(&nested_archive, is_zip, &dir.path().join("nested")).is_err());
 
-        // Reject archives containing parent directory traversal entries
+        // Reject traversal entries and symlinks in Unix tar.gz
         #[cfg(unix)]
         {
             let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
@@ -928,6 +1187,23 @@ mod tests {
             }
             let traversal_gz = gz.finish().unwrap();
             assert!(extract_binary(&traversal_gz, false, &dir.path().join("trav")).is_err());
+
+            let mut link_gz =
+                flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+            {
+                let mut builder = tar::Builder::new(&mut link_gz);
+                let mut header = tar::Header::new_gnu();
+                header.set_entry_type(tar::EntryType::Symlink);
+                header.set_size(0);
+                header.set_link_name("/etc/passwd").unwrap();
+                header.set_cksum();
+                builder
+                    .append_data(&mut header, "tokemon", &[][..])
+                    .unwrap();
+                builder.finish().unwrap();
+            }
+            let sym_archive = link_gz.finish().unwrap();
+            assert!(extract_binary(&sym_archive, false, &dir.path().join("sym")).is_err());
         }
     }
 
@@ -969,7 +1245,12 @@ mod tests {
                         b"{\"message\":\"Not Found\"}".to_vec(),
                     )
                 });
-                let reason = if status == 200 { "OK" } else { "Not Found" };
+                let reason = match status {
+                    200 => "OK",
+                    401 => "Unauthorized",
+                    403 => "Forbidden",
+                    _ => "Not Found",
+                };
                 let header = format!(
                     "HTTP/1.1 {status} {reason}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                     body.len()
@@ -983,7 +1264,7 @@ mod tests {
     }
 
     #[test]
-    fn mock_server_check_and_checksum_mismatch_and_self_replace() {
+    fn mock_server_paths_guards_and_self_replace() {
         let Some(target) = current_target() else {
             return;
         };
@@ -1010,24 +1291,33 @@ mod tests {
         });
         fs::write(&target_exe, b"old-binary").unwrap();
 
-        let make_routes = |base: &str,
-                           sums_text: String|
-         -> HashMap<String, (u16, String, Vec<u8>)> {
+        let make_routes = |base: &str, sums_opt: Option<String>, draft: bool| {
+            let mut assets = vec![serde_json::json!({
+                "name": asset_name,
+                "browser_download_url": format!("{base}/download/{asset_name}")
+            })];
+            if sums_opt.is_some() {
+                assets.push(serde_json::json!({
+                    "name": CHECKSUMS_FILENAME,
+                    "browser_download_url": format!("{base}/download/{CHECKSUMS_FILENAME}")
+                }));
+            }
             let release_json = serde_json::json!({
                 "tag_name": "v99.0.0",
                 "prerelease": false,
-                "draft": false,
+                "draft": draft,
                 "html_url": format!("{base}/releases/v99.0.0"),
-                "assets": [
-                    { "name": asset_name, "browser_download_url": format!("{base}/download/{asset_name}") },
-                    { "name": CHECKSUMS_FILENAME, "browser_download_url": format!("{base}/download/{CHECKSUMS_FILENAME}") }
-                ]
+                "assets": assets,
             })
             .to_string()
             .into_bytes();
             let mut m = HashMap::new();
             m.insert(
                 "/releases/latest".to_string(),
+                (200, "application/json".to_string(), release_json.clone()),
+            );
+            m.insert(
+                "/releases/tags/v99.0.0".to_string(),
                 (200, "application/json".to_string(), release_json),
             );
             m.insert(
@@ -1038,16 +1328,18 @@ mod tests {
                     archive_bytes.clone(),
                 ),
             );
-            m.insert(
-                format!("/download/{CHECKSUMS_FILENAME}"),
-                (200, "text/plain".to_string(), sums_text.into_bytes()),
-            );
+            if let Some(sums) = sums_opt {
+                m.insert(
+                    format!("/download/{CHECKSUMS_FILENAME}"),
+                    (200, "text/plain".to_string(), sums.into_bytes()),
+                );
+            }
             m
         };
 
         // 1. Check mode (--check)
         let (base_a, handle_a) = spawn_mock_server(
-            |base| make_routes(base, format!("{good_sha}  {asset_name}\n")),
+            |base| make_routes(base, Some(format!("{good_sha}  {asset_name}\n")), false),
             1,
         );
         let check_opts = UpdateOptions {
@@ -1063,29 +1355,118 @@ mod tests {
         handle_a.join().unwrap();
         assert_eq!(fs::read(&target_exe).unwrap(), b"old-binary");
 
-        // 2. Checksum mismatch preserves existing file
-        let (base_b, handle_b) = spawn_mock_server(
-            |base| make_routes(base, format!("{bad_sha}  {asset_name}\n")),
-            3,
-        );
+        // 2. Fail fast when SHA256SUMS.txt is absent without --allow-unverified (only 1 API call, no archive download!)
+        let (base_miss, handle_miss) = spawn_mock_server(|base| make_routes(base, None, false), 1);
         let install_opts = UpdateOptions {
             check: false,
-            ..check_opts
+            ..check_opts.clone()
         };
+        let miss_err = run_with_api_base(&install_opts, &base_miss, &target_exe).unwrap_err();
+        handle_miss.join().unwrap();
+        assert!(miss_err.to_string().contains(CHECKSUMS_FILENAME));
+
+        // 3. Reject draft release even when requested via --version
+        let (base_draft, handle_draft) = spawn_mock_server(|base| make_routes(base, None, true), 1);
+        let draft_opts = UpdateOptions {
+            version: Some("99.0.0".to_string()),
+            ..install_opts.clone()
+        };
+        let draft_err = run_with_api_base(&draft_opts, &base_draft, &target_exe).unwrap_err();
+        handle_draft.join().unwrap();
+        assert!(draft_err.to_string().contains("draft"));
+
+        // 4. --prerelease selects highest non-draft SemVer release
+        let (base_pre, handle_pre) = spawn_mock_server(
+            |base| {
+                let mut m = HashMap::new();
+                let list = serde_json::json!([
+                    {
+                        "tag_name": "v99.9.0",
+                        "prerelease": false,
+                        "draft": true,
+                        "html_url": format!("{base}/draft"),
+                        "assets": []
+                    },
+                    {
+                        "tag_name": "v99.0.0-alpha.2",
+                        "prerelease": true,
+                        "draft": false,
+                        "html_url": format!("{base}/a2"),
+                        "assets": []
+                    },
+                    {
+                        "tag_name": "v99.0.0-alpha.10",
+                        "prerelease": true,
+                        "draft": false,
+                        "html_url": format!("{base}/a10"),
+                        "assets": []
+                    }
+                ])
+                .to_string()
+                .into_bytes();
+                m.insert(
+                    "/releases?per_page=100".to_string(),
+                    (200, "application/json".to_string(), list),
+                );
+                m
+            },
+            1,
+        );
+        let pre_opts = UpdateOptions {
+            check: true,
+            prerelease: true,
+            ..check_opts.clone()
+        };
+        run_with_api_base(&pre_opts, &base_pre, &target_exe).unwrap();
+        handle_pre.join().unwrap();
+
+        // 5. Checksum mismatch preserves existing binary
+        let (base_b, handle_b) = spawn_mock_server(
+            |base| make_routes(base, Some(format!("{bad_sha}  {asset_name}\n")), false),
+            3,
+        );
         let err = run_with_api_base(&install_opts, &base_b, &target_exe).unwrap_err();
         handle_b.join().unwrap();
         assert!(err.to_string().contains("SHA-256 mismatch"), "{err}");
         assert_eq!(fs::read(&target_exe).unwrap(), b"old-binary");
 
-        // 3. Full Unix atomic replacement with executable verification
+        // 6. HTTP 401/403 surface clear error diagnostics
+        let (base_401, handle_401) = spawn_mock_server(
+            |_| {
+                let mut m = HashMap::new();
+                m.insert(
+                    "/releases/latest".to_string(),
+                    (401, "application/json".to_string(), b"{}".to_vec()),
+                );
+                m
+            },
+            1,
+        );
+        let err_401 = run_with_api_base(&check_opts, &base_401, &target_exe).unwrap_err();
+        handle_401.join().unwrap();
+        assert!(err_401.to_string().contains("401"));
+
+        // 7. Full Unix atomic replacement with executable verification and --allow-unverified option
         #[cfg(unix)]
         {
             let (base_c, handle_c) = spawn_mock_server(
-                |base| make_routes(base, format!("{good_sha}  {asset_name}\n")),
+                |base| make_routes(base, Some(format!("{good_sha}  {asset_name}\n")), false),
                 3,
             );
             run_with_api_base(&install_opts, &base_c, &target_exe).unwrap();
             handle_c.join().unwrap();
+            assert_eq!(fs::read(&target_exe).unwrap(), script_bytes);
+
+            // Reset to dummy and verify --allow-unverified works when checksums file is absent
+            fs::write(&target_exe, b"old-binary").unwrap();
+            let (base_d, handle_d) = spawn_mock_server(|base| make_routes(base, None, false), 2);
+            let unverified_opts = UpdateOptions {
+                allow_unverified: true,
+                json: false,
+                ..install_opts
+            };
+            run_with_api_base(&unverified_opts, &base_d, &target_exe).unwrap();
+            handle_d.join().unwrap();
             assert_eq!(fs::read(&target_exe).unwrap(), script_bytes);
         }
     }

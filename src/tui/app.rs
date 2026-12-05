@@ -9,8 +9,8 @@ use ratatui::layout::Rect;
 use crate::config::Config;
 use crate::render::{self, format_tokens_short};
 use crate::source::SourceSet;
-use crate::types::{GroupBy, ModelUsage, PeriodSummary, Record};
-use crate::{cache, cost, dedup, rollup};
+use crate::types::{GroupBy, ModelUsage, PeriodSummary, Record, SessionSummary};
+use crate::{cache, cost, dedup, pacemaker, rollup};
 
 use super::diff::{self, RowKey};
 use super::event::Event;
@@ -66,13 +66,13 @@ impl Scope {
         }
     }
 
-    /// Return the start date for this scope.
+    /// Return the start date for this scope in `tz`.
     #[must_use]
-    pub fn since(self) -> NaiveDate {
+    pub fn since_in(self, tz: crate::config::TimezoneMode) -> NaiveDate {
         match self {
-            Self::Today => timestamp::start_of_today(),
-            Self::Week => timestamp::start_of_week(),
-            Self::Month => timestamp::start_of_month(),
+            Self::Today => timestamp::today_in(tz),
+            Self::Week => timestamp::start_of_week_in(tz),
+            Self::Month => timestamp::start_of_month_in(tz),
             Self::AllTime => NaiveDate::from_ymd_opt(2000, 1, 1).unwrap(),
         }
     }
@@ -231,8 +231,12 @@ pub struct App {
     pub group_by: GroupBy,
     /// Whether history mode is toggled on.
     pub show_history: bool,
+    /// Whether sessions mode is toggled on.
+    pub show_sessions: bool,
     /// Summary cards: Today, This Week, This Month, All Time.
     pub cards: [CardData; 4],
+    /// Rolling 60-minute burn rate.
+    pub burn_rate: pacemaker::BurnRate,
     /// Which summary cards are visible for this TUI session.
     pub card_visibility: SummaryCardVisibility,
     /// Detail table rows for the selected scope.
@@ -248,6 +252,8 @@ pub struct App {
     pub detail_total_thinking: u64,
     /// Historical summaries (populated when `show_history` is true).
     pub history_summaries: Vec<PeriodSummary>,
+    /// Session summaries (populated when `show_sessions` is true).
+    pub detail_sessions: Vec<SessionSummary>,
     /// Scroll offset for the detail table.
     pub scroll_offset: u16,
     /// Whether the app should quit.
@@ -318,6 +324,9 @@ pub struct App {
     /// window). Computed once at startup. When the user views the All Time
     /// scope, these are merged with current-window aggregations.
     all_time_base_models: Vec<ModelUsage>,
+    /// Weekly summaries for historical records (before the in-memory window),
+    /// merged into `history_summaries` when viewing `Scope::AllTime`.
+    all_time_base_weekly: Vec<PeriodSummary>,
 }
 
 impl App {
@@ -327,6 +336,7 @@ impl App {
             scope: initial_scope,
             group_by: GroupBy::ModelClient,
             show_history: false,
+            show_sessions: false,
             cards: [
                 CardData {
                     label: "Today",
@@ -358,6 +368,7 @@ impl App {
                 },
             ],
             card_visibility: SummaryCardVisibility::default(),
+            burn_rate: pacemaker::BurnRate::default(),
             detail_models: Vec::new(),
             detail_total_cost: 0.0,
             detail_total_tokens: 0,
@@ -368,6 +379,7 @@ impl App {
             detail_total_cache_write: 0,
             detail_total_thinking: 0,
             history_summaries: Vec::new(),
+            detail_sessions: Vec::new(),
             scroll_offset: 0,
             should_quit: false,
             show_help: false,
@@ -397,6 +409,7 @@ impl App {
             all_time_base_sparkline: Vec::new(),
             all_time_base_start_week: None,
             all_time_base_models: Vec::new(),
+            all_time_base_weekly: Vec::new(),
         };
         // Load pricing engine once. Online loading already uses a fresh cache
         // without fetching, and refreshes stale data before falling back to it.
@@ -693,6 +706,19 @@ impl App {
             }
             KeyCode::Char('h') => {
                 self.show_history = !self.show_history;
+                if self.show_history {
+                    self.show_sessions = false;
+                }
+                self.scroll_offset = 0;
+                self.recompute_detail();
+                true
+            }
+            KeyCode::Char('e') => {
+                self.show_sessions = !self.show_sessions;
+                if self.show_sessions {
+                    self.show_history = false;
+                }
+                self.scroll_offset = 0;
                 self.recompute_detail();
                 true
             }
@@ -905,19 +931,13 @@ impl App {
     }
 
     fn save_settings(&mut self) -> bool {
-        let old_metric = self.config.sparkline_metric;
+        let old_config = self.config.clone();
         match self.settings_state.draft.save() {
             Ok(()) => {
-                self.config = self.settings_state.draft.clone();
-                self.no_cost = self.settings_state.draft.no_cost;
+                self.apply_saved_config(&old_config, true);
                 self.settings_state.unsaved = false;
                 self.settings_state.confirming_save = false;
                 self.settings_state.flash_message = Some(("Saved!".to_string(), Instant::now()));
-                if self.config.sparkline_metric != old_metric {
-                    if let Err(e) = self.compute_all_time_base() {
-                        self.set_warning(format!("History refresh failed: {e}"));
-                    }
-                }
             }
             Err(error) => {
                 self.settings_state.confirming_save = false;
@@ -928,17 +948,57 @@ impl App {
         true
     }
 
+    fn apply_saved_config(&mut self, old_config: &Config, load_io: bool) {
+        self.config = self.settings_state.draft.clone();
+        self.no_cost = self.settings_state.draft.no_cost;
+
+        let pricing_toggled_on = old_config.no_cost && !self.no_cost;
+        if pricing_toggled_on && self.pricing.is_none() && load_io {
+            if let Ok(engine) = cost::PricingEngine::load(self.config.offline) {
+                self.pricing = Some(engine);
+            }
+        }
+
+        let base_changed = self.config.sparkline_metric != old_config.sparkline_metric
+            || self.config.timezone != old_config.timezone
+            || self.config.providers != old_config.providers
+            || self.no_cost != old_config.no_cost;
+
+        if load_io && base_changed {
+            if let Err(e) = self.compute_all_time_base() {
+                self.set_warning(format!("History refresh failed: {e}"));
+            }
+        }
+
+        let cache_filter_changed = self.config.timezone != old_config.timezone
+            || self.config.providers != old_config.providers
+            || self.no_cost != old_config.no_cost;
+
+        if load_io && cache_filter_changed {
+            self.dirty |= self.reload_from_cache();
+        } else {
+            self.recompute_cards();
+            self.recompute_detail();
+            self.dirty = true;
+        }
+        if load_io || self.fullscreen == FullscreenView::SpikeChart {
+            self.refresh_active_visual();
+        }
+    }
+
     /// Load all records older than the in-memory window, apply pricing,
     /// and compute base totals and weekly sparkline for the All Time card.
     /// Called once at startup.
     fn compute_all_time_base(&mut self) -> crate::error::Result<()> {
-        let cutoff = Scope::Month.since() - Duration::days(30);
+        let tz = self.config.timezone;
+        let cutoff = Scope::Month.since_in(tz) - Duration::days(30);
         let Some(cutoff_pred) = cutoff.pred_opt() else {
             return Ok(());
         };
 
         let cache = cache::Cache::open_read_only_with_busy_timeout(TUI_CACHE_BUSY_TIMEOUT)?;
-        let mut historical = cache.load_entries_filtered(None, Some(cutoff_pred), &[])?;
+        let mut historical =
+            cache.load_entries_filtered(None, Some(cutoff_pred), &self.config.providers)?;
 
         if historical.is_empty() {
             self.all_time_base_cost = 0.0;
@@ -946,12 +1006,15 @@ impl App {
             self.all_time_base_sparkline.clear();
             self.all_time_base_start_week = None;
             self.all_time_base_models.clear();
+            self.all_time_base_weekly.clear();
             return Ok(());
         }
 
         // Apply pricing to historical records.
-        if let Some(engine) = self.pricing.as_ref() {
-            engine.apply_costs(&mut historical);
+        if !self.no_cost {
+            if let Some(engine) = self.pricing.as_ref() {
+                engine.apply_costs(&mut historical);
+            }
         }
 
         let all_time_base_cost = historical.iter().map(|r| r.cost_usd.unwrap_or(0.0)).sum();
@@ -963,17 +1026,20 @@ impl App {
         // Build weekly sparkline from historical records.
         let use_cost = self.config.sparkline_metric == crate::config::SparklineMetric::Cost;
         let (all_time_base_sparkline, all_time_base_start_week) =
-            build_weekly_sparkline_data(&historical, use_cost);
+            build_weekly_sparkline_data(&historical, use_cost, tz);
 
-        // Aggregate into model-level breakdown for the detail table.
-        let summaries = rollup::aggregate_daily(&historical);
+        // Aggregate into model-level breakdown for the detail table, plus weekly
+        // summaries so History mode under All Time includes older periods.
+        let summaries = rollup::aggregate_daily_in(&historical, tz);
         let all_time_base_models = aggregate_summaries_to_models(&summaries, self.group_by);
+        let all_time_base_weekly = rollup::aggregate_weekly_in(&historical, tz);
 
         self.all_time_base_cost = all_time_base_cost;
         self.all_time_base_tokens = all_time_base_tokens;
         self.all_time_base_sparkline = all_time_base_sparkline;
         self.all_time_base_start_week = all_time_base_start_week;
         self.all_time_base_models = all_time_base_models;
+        self.all_time_base_weekly = all_time_base_weekly;
         Ok(())
     }
 
@@ -986,12 +1052,19 @@ impl App {
     /// mtimes are re-parsed, so the cost is negligible when nothing changed.
     fn poll_sources(&mut self) -> crate::error::Result<()> {
         let mut cache = cache::Cache::open_with_busy_timeout(TUI_CACHE_BUSY_TIMEOUT)?;
-        let cached_mtimes = cache.cached_file_mtimes()?;
+        let providers = self.registry.available();
+        for provider in &providers {
+            let _ = cache.sync_parser_version(provider.name(), provider.parser_version());
+        }
+        let cached_mtimes = if self.config.reparse && !self.initial_load_done {
+            HashMap::new()
+        } else {
+            cache.cached_file_mtimes()?
+        };
 
         // Collect parsed results with owned PathBufs.
         let mut parsed: Vec<(std::path::PathBuf, i64, Vec<crate::types::Record>)> = Vec::new();
         let parse_warning = {
-            let providers = self.registry.available();
             let mut warning = None;
 
             for provider in &providers {
@@ -1043,13 +1116,19 @@ impl App {
     /// in-memory aggregations. File discovery and parsing are handled
     /// by the background watcher thread.
     fn reload_from_cache(&mut self) -> bool {
-        let records = match load_records_from_cache(self.pricing.as_ref()) {
-            Ok(records) => records,
-            Err(e) => {
-                self.set_warning(format!("Usage cache unavailable: {e}"));
-                return false;
-            }
+        let pricing = if self.no_cost {
+            None
+        } else {
+            self.pricing.as_ref()
         };
+        let records =
+            match load_records_from_cache(pricing, &self.config.providers, self.config.timezone) {
+                Ok(records) => records,
+                Err(e) => {
+                    self.set_warning(format!("Usage cache unavailable: {e}"));
+                    return false;
+                }
+            };
         self.cached_records = records;
 
         // Snapshot cards before recomputing to detect card-only changes.
@@ -1130,29 +1209,32 @@ impl App {
         table_row_count(
             &self.detail_models,
             &self.history_summaries,
+            &self.detail_sessions,
             self.show_history,
+            self.show_sessions,
         )
     }
 
     fn recompute_cards(&mut self) {
-        let today = Utc::now().date_naive();
+        let tz = self.config.timezone;
+        let today = timestamp::today_in(tz);
         let use_cost = self.config.sparkline_metric == crate::config::SparklineMetric::Cost;
 
         // Today card
         let today_records: Vec<&Record> = self
             .cached_records
             .iter()
-            .filter(|r| r.timestamp.date_naive() == today)
+            .filter(|r| timestamp::date_for(r.timestamp, tz) == today)
             .collect();
         self.cards[0].cost = sum_cost(&today_records);
         self.cards[0].tokens = sum_tokens(&today_records);
 
         // This week card
-        let week_start = Scope::Week.since();
+        let week_start = Scope::Week.since_in(tz);
         let week_records: Vec<&Record> = self
             .cached_records
             .iter()
-            .filter(|r| r.timestamp.date_naive() >= week_start)
+            .filter(|r| timestamp::date_for(r.timestamp, tz) >= week_start)
             .collect();
         self.cards[1].cost = sum_cost(&week_records);
         self.cards[1].tokens = sum_tokens(&week_records);
@@ -1165,14 +1247,15 @@ impl App {
             week_start,
             week_bucket_hours,
             use_cost,
+            tz,
         );
 
         // This month card
-        let month_start = Scope::Month.since();
+        let month_start = Scope::Month.since_in(tz);
         let month_records: Vec<&Record> = self
             .cached_records
             .iter()
-            .filter(|r| r.timestamp.date_naive() >= month_start)
+            .filter(|r| timestamp::date_for(r.timestamp, tz) >= month_start)
             .collect();
         self.cards[2].cost = sum_cost(&month_records);
         self.cards[2].tokens = sum_tokens(&month_records);
@@ -1185,13 +1268,14 @@ impl App {
             month_start,
             month_bucket_days,
             use_cost,
+            tz,
         );
 
         // Today sparkline: N-minute buckets
         #[allow(clippy::cast_possible_truncation)]
         let today_bucket_mins = self.config.today_bucket_mins as u32;
         self.cards[0].sparkline =
-            build_minute_sparkline(&self.cached_records, today_bucket_mins, use_cost);
+            build_minute_sparkline(&self.cached_records, today_bucket_mins, use_cost, tz);
 
         // All Time card: base (historical) + current window
         let window_cost: f64 = self
@@ -1211,12 +1295,15 @@ impl App {
             self.all_time_base_start_week,
             &self.cached_records,
             use_cost,
+            tz,
         );
 
         // Compute trends from sparkline data
         for card in &mut self.cards {
             card.trend = compute_trend(&card.sparkline);
         }
+
+        self.burn_rate = pacemaker::compute_burn_rate(&self.cached_records);
     }
 
     #[allow(clippy::too_many_lines)]
@@ -1230,16 +1317,17 @@ impl App {
     }
 
     fn recompute_detail(&mut self) {
-        let since = self.scope.since();
+        let tz = self.config.timezone;
+        let since = self.scope.since_in(tz);
         let filtered: Vec<Record> = self
             .cached_records
             .iter()
-            .filter(|r| r.timestamp.date_naive() >= since)
+            .filter(|r| timestamp::date_for(r.timestamp, tz) >= since)
             .cloned()
             .collect();
 
         // Aggregate into model-level breakdown for the selected scope
-        let summaries = rollup::aggregate_daily(&filtered);
+        let summaries = rollup::aggregate_daily_in(&filtered, tz);
         let window_models = aggregate_summaries_to_models(&summaries, self.group_by);
 
         // For All Time, merge historical base models with current window.
@@ -1250,15 +1338,10 @@ impl App {
         };
 
         // Apply provider/model filter if set
-        if !self.applied_filter.is_empty() {
-            let filter_lower = self.applied_filter.to_lowercase();
-            models.retain(|m| {
-                m.model.to_lowercase().contains(&filter_lower)
-                    || m.provider.to_lowercase().contains(&filter_lower)
-                    || crate::display::infer_api_provider(&m.model)
-                        .to_lowercase()
-                        .contains(&filter_lower)
-            });
+        let filter_lower =
+            (!self.applied_filter.is_empty()).then(|| self.applied_filter.to_lowercase());
+        if let Some(ref fl) = filter_lower {
+            models.retain(|m| matches_model_filter(m, fl));
         }
 
         // Apply current sort order (stable sort to prevent shuffling of equal rows)
@@ -1281,24 +1364,55 @@ impl App {
         // Historical summaries for the history view
         if self.show_history {
             self.history_summaries = match self.scope {
-                Scope::Today | Scope::Week => rollup::aggregate_daily(&filtered),
-                Scope::Month | Scope::AllTime => rollup::aggregate_weekly(&filtered),
+                Scope::Today | Scope::Week => rollup::aggregate_daily_in(&filtered, tz),
+                Scope::Month => rollup::aggregate_weekly_in(&filtered, tz),
+                Scope::AllTime => {
+                    let window_weekly = rollup::aggregate_weekly_in(&filtered, tz);
+                    merge_period_summaries(&self.all_time_base_weekly, &window_weekly)
+                }
             };
 
-            // Sort dates descending so newest periods appear at the top
-            self.history_summaries
-                .sort_by_key(|summary| std::cmp::Reverse(summary.date));
-
-            // Regroup and sort models within each period based on current settings
+            // Regroup, filter, and sort models within each period based on current settings
             for summary in &mut self.history_summaries {
                 summary.models = rollup::aggregate_summaries_to_models(
                     std::slice::from_ref(summary),
                     self.group_by,
                 );
+                if let Some(ref fl) = filter_lower {
+                    summary.models.retain(|m| matches_model_filter(m, fl));
+                    recompute_summary_totals(summary);
+                }
                 sort_models(&mut summary.models, self.sort_order);
             }
+            if filter_lower.is_some() {
+                self.history_summaries.retain(|s| !s.models.is_empty());
+            }
+
+            // Sort dates descending so newest periods appear at the top
+            self.history_summaries
+                .sort_by_key(|summary| std::cmp::Reverse(summary.date));
         } else {
             self.history_summaries.clear();
+        }
+
+        if self.show_sessions {
+            let mut sessions = rollup::aggregate_by_session_in(&filtered, tz);
+            if let Some(ref fl) = filter_lower {
+                sessions.retain(|s| matches_session_filter(s, fl));
+            }
+            sort_sessions(&mut sessions, self.sort_order);
+
+            self.detail_total_cost = sessions.iter().map(|s| s.cost).sum();
+            self.detail_total_tokens = sessions.iter().map(|s| s.total_tokens).sum();
+            self.detail_total_requests = 0;
+            self.detail_total_input = sessions.iter().map(|s| s.input_tokens).sum();
+            self.detail_total_output = sessions.iter().map(|s| s.output_tokens).sum();
+            self.detail_total_cache_read = sessions.iter().map(|s| s.cache_read_tokens).sum();
+            self.detail_total_cache_write = sessions.iter().map(|s| s.cache_creation_tokens).sum();
+            self.detail_total_thinking = sessions.iter().map(|s| s.thinking_tokens).sum();
+            self.detail_sessions = sessions;
+        } else {
+            self.detail_sessions.clear();
         }
     }
 
@@ -1312,12 +1426,13 @@ impl App {
     }
 
     fn recompute_heatmap(&mut self) {
-        let since = Utc::now().date_naive() - Duration::days(364);
-        match cache::Cache::open()
-            .and_then(|cache| cache.load_entries_filtered(Some(since), None, &[]))
-        {
+        let tz = self.config.timezone;
+        let since = timestamp::today_in(tz) - Duration::days(365);
+        match cache::Cache::open_read_only_with_busy_timeout(TUI_CACHE_BUSY_TIMEOUT).and_then(
+            |cache| cache.load_entries_filtered(Some(since), None, &self.config.providers),
+        ) {
             Ok(records) => {
-                self.heatmap_data = heatmap::build_heatmap_data(&records);
+                self.heatmap_data = heatmap::build_heatmap_data_in(&records, tz);
             }
             Err(error) => {
                 self.heatmap_data.clear();
@@ -1331,7 +1446,7 @@ impl App {
 
     fn recompute_spike_chart(&mut self) {
         let now = Utc::now();
-        let start = spike_chart::start_of_day(now);
+        let start = timestamp::start_of_day_in(now, self.config.timezone);
         self.spike_data = Some(spike_chart::build_spike_data(
             &self.cached_records,
             start,
@@ -1342,6 +1457,82 @@ impl App {
 }
 
 // ── Helpers ───────────────────────────────────────────────────────────────
+
+fn matches_model_filter(m: &ModelUsage, filter_lower: &str) -> bool {
+    m.model.to_lowercase().contains(filter_lower)
+        || m.provider.to_lowercase().contains(filter_lower)
+        || crate::display::infer_api_provider(m.effective_raw_model())
+            .to_lowercase()
+            .contains(filter_lower)
+}
+
+fn matches_session_filter(s: &SessionSummary, filter_lower: &str) -> bool {
+    s.session_id.to_lowercase().contains(filter_lower)
+        || s.client.to_lowercase().contains(filter_lower)
+        || crate::display::display_client(&s.client)
+            .to_lowercase()
+            .contains(filter_lower)
+        || s.dominant_model.to_lowercase().contains(filter_lower)
+        || crate::display::display_model(&s.dominant_model)
+            .to_lowercase()
+            .contains(filter_lower)
+}
+
+fn sort_sessions(sessions: &mut [SessionSummary], order: SortOrder) {
+    match order {
+        SortOrder::CostDesc => {
+            sessions.sort_by(|a, b| {
+                b.cost
+                    .total_cmp(&a.cost)
+                    .then_with(|| b.total_tokens.cmp(&a.total_tokens))
+                    .then_with(|| a.session_id.cmp(&b.session_id))
+            });
+        }
+        SortOrder::TokensDesc => {
+            sessions.sort_by(|a, b| {
+                b.total_tokens
+                    .cmp(&a.total_tokens)
+                    .then_with(|| a.session_id.cmp(&b.session_id))
+            });
+        }
+        SortOrder::NameAsc => {
+            sessions.sort_by(|a, b| a.session_id.cmp(&b.session_id));
+        }
+        SortOrder::RequestsDesc => {
+            sessions.sort_by(|a, b| {
+                b.date
+                    .cmp(&a.date)
+                    .then_with(|| b.cost.total_cmp(&a.cost))
+                    .then_with(|| a.session_id.cmp(&b.session_id))
+            });
+        }
+    }
+}
+
+fn recompute_summary_totals(summary: &mut PeriodSummary) {
+    summary.total_input = summary.models.iter().map(|m| m.input_tokens).sum();
+    summary.total_output = summary.models.iter().map(|m| m.output_tokens).sum();
+    summary.total_thinking = summary.models.iter().map(|m| m.thinking_tokens).sum();
+    summary.total_cost = summary.models.iter().map(|m| m.cost_usd).sum();
+    summary.total_requests = summary.models.iter().map(|m| m.request_count).sum();
+}
+
+/// Merge two sets of period summaries (e.g. historical All Time base + current
+/// in-memory window), combining any overlapping boundary period.
+fn merge_period_summaries(base: &[PeriodSummary], recent: &[PeriodSummary]) -> Vec<PeriodSummary> {
+    let mut by_date: std::collections::BTreeMap<NaiveDate, PeriodSummary> =
+        std::collections::BTreeMap::new();
+    for s in base.iter().chain(recent.iter()) {
+        by_date
+            .entry(s.date)
+            .and_modify(|existing| {
+                existing.models = merge_model_usages(&existing.models, &s.models);
+                recompute_summary_totals(existing);
+            })
+            .or_insert_with(|| s.clone());
+    }
+    by_date.into_values().collect()
+}
 
 fn sort_models(models: &mut [ModelUsage], order: SortOrder) {
     match order {
@@ -1376,13 +1567,15 @@ fn sort_models(models: &mut [ModelUsage], order: SortOrder) {
 
 fn load_records_from_cache(
     pricing: Option<&cost::PricingEngine>,
+    providers: &[String],
+    tz: crate::config::TimezoneMode,
 ) -> crate::error::Result<Vec<Record>> {
     let c = cache::Cache::open_read_only_with_busy_timeout(TUI_CACHE_BUSY_TIMEOUT)?;
 
     // Load everything — the TUI filters in memory for card summaries.
     // We load the last ~60 days to keep things bounded.
-    let since = Scope::Month.since() - chrono::Duration::days(30);
-    let mut entries = c.load_entries_filtered(Some(since), None, &[])?;
+    let since = Scope::Month.since_in(tz) - chrono::Duration::days(30);
+    let mut entries = c.load_entries_filtered(Some(since), None, providers)?;
 
     // Apply pricing from pre-loaded engine (no disk I/O here).
     if let Some(engine) = pricing {
@@ -1397,9 +1590,13 @@ fn load_records_from_cache(
 fn table_row_count(
     detail_models: &[ModelUsage],
     history_summaries: &[PeriodSummary],
+    detail_sessions: &[SessionSummary],
     show_history: bool,
+    show_sessions: bool,
 ) -> usize {
-    let data_rows = if show_history && !history_summaries.is_empty() {
+    let data_rows = if show_sessions && !detail_sessions.is_empty() {
+        detail_sessions.len()
+    } else if show_history && !history_summaries.is_empty() {
         history_summaries
             .iter()
             .map(|summary| 1usize.saturating_add(summary.models.len()))
@@ -1430,14 +1627,54 @@ mod tests {
     #[test]
     fn table_row_count_includes_history_headers_models_and_total() {
         let history = vec![summary(2), summary(3)];
-        assert_eq!(table_row_count(&[], &history, true), 8);
+        assert_eq!(table_row_count(&[], &history, &[], true, false), 8);
     }
 
     #[test]
     fn table_row_count_uses_detail_rows_outside_history_mode() {
         let details = vec![ModelUsage::default(); 4];
         let history = vec![summary(2)];
-        assert_eq!(table_row_count(&details, &history, false), 5);
+        assert_eq!(table_row_count(&details, &history, &[], false, false), 5);
+    }
+
+    #[test]
+    fn table_row_count_uses_session_rows_in_sessions_mode() {
+        let details = vec![ModelUsage::default(); 4];
+        let sessions = vec![
+            SessionSummary {
+                session_id: "s1".to_string(),
+                date: NaiveDate::from_ymd_opt(2026, 6, 1).expect("valid date"),
+                client: "claude-code".to_string(),
+                dominant_model: "claude-sonnet-4-6".to_string(),
+                input_tokens: 10,
+                output_tokens: 5,
+                cache_read_tokens: 0,
+                cache_creation_tokens: 0,
+                thinking_tokens: 0,
+                total_tokens: 15,
+                cost: 0.01,
+            },
+            SessionSummary {
+                session_id: "s2".to_string(),
+                date: NaiveDate::from_ymd_opt(2026, 6, 2).expect("valid date"),
+                client: "codex".to_string(),
+                dominant_model: "gpt-5".to_string(),
+                input_tokens: 20,
+                output_tokens: 10,
+                cache_read_tokens: 0,
+                cache_creation_tokens: 0,
+                thinking_tokens: 0,
+                total_tokens: 30,
+                cost: 0.02,
+            },
+        ];
+        assert_eq!(table_row_count(&details, &[], &sessions, false, true), 3);
+
+        let mut sorted = sessions;
+        sort_sessions(&mut sorted, SortOrder::CostDesc);
+        assert_eq!(sorted[0].session_id, "s2");
+        assert!(matches_session_filter(&sorted[0], "codex"));
+        assert!(!matches_session_filter(&sorted[0], "claude"));
     }
 
     #[test]
@@ -1482,5 +1719,168 @@ mod tests {
         assert_eq!(Scope::from_card_toggle_key('t'), None);
         assert_eq!(Scope::from_card_toggle_key('w'), None);
         assert_eq!(Scope::from_card_toggle_key('x'), None);
+    }
+
+    #[test]
+    fn merge_period_summaries_combines_boundary_week_and_keeps_older_weeks() {
+        let old_week = PeriodSummary {
+            date: NaiveDate::from_ymd_opt(2026, 1, 5).expect("valid date"),
+            label: "2026-W02".to_string(),
+            models: vec![ModelUsage {
+                model: "m1".to_string(),
+                provider: "codex".to_string(),
+                input_tokens: 100,
+                request_count: 1,
+                ..Default::default()
+            }],
+            total_input: 100,
+            total_output: 0,
+            total_thinking: 0,
+            total_cost: 0.5,
+            total_requests: 1,
+        };
+        let boundary_base = PeriodSummary {
+            date: NaiveDate::from_ymd_opt(2026, 2, 2).expect("valid date"),
+            label: "2026-W06".to_string(),
+            models: vec![ModelUsage {
+                model: "m1".to_string(),
+                provider: "codex".to_string(),
+                input_tokens: 200,
+                request_count: 2,
+                ..Default::default()
+            }],
+            total_input: 200,
+            total_output: 0,
+            total_thinking: 0,
+            total_cost: 1.0,
+            total_requests: 2,
+        };
+        let boundary_recent = PeriodSummary {
+            date: NaiveDate::from_ymd_opt(2026, 2, 2).expect("valid date"),
+            label: "2026-W06".to_string(),
+            models: vec![ModelUsage {
+                model: "m1".to_string(),
+                provider: "codex".to_string(),
+                input_tokens: 300,
+                request_count: 3,
+                ..Default::default()
+            }],
+            total_input: 300,
+            total_output: 0,
+            total_thinking: 0,
+            total_cost: 1.5,
+            total_requests: 3,
+        };
+
+        let merged = merge_period_summaries(&[old_week, boundary_base], &[boundary_recent]);
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged[0].total_input, 100);
+        assert_eq!(merged[1].total_input, 500);
+        assert_eq!(merged[1].total_requests, 5);
+    }
+
+    #[test]
+    fn matches_model_filter_checks_model_provider_and_inferred_api() {
+        let mu = ModelUsage {
+            model: "gemini-4-hydrogen".to_string(),
+            raw_model: "gemini-4-hydrogen".to_string(),
+            provider: "antigravity".to_string(),
+            ..Default::default()
+        };
+        assert!(matches_model_filter(&mu, "hydrogen"));
+        assert!(matches_model_filter(&mu, "antigravity"));
+        assert!(matches_model_filter(&mu, "google"));
+        assert!(!matches_model_filter(&mu, "codex"));
+    }
+
+    #[test]
+    fn apply_saved_config_refreshes_sparklines_and_burn_rate() {
+        let mut cfg = Config {
+            today_bucket_mins: 10,
+            ..Default::default()
+        };
+        let now = Utc::now();
+        let rec = Record {
+            timestamp: now - Duration::minutes(5),
+            provider: std::borrow::Cow::Borrowed("claude-code"),
+            model: Some("claude-sonnet-4-6".to_string()),
+            input_tokens: 120,
+            output_tokens: 30,
+            cache_read_tokens: 0,
+            cache_creation_tokens: 0,
+            thinking_tokens: 0,
+            cost_usd: Some(0.5),
+            message_id: None,
+            request_id: None,
+            session_id: Some("sess-1".to_string()),
+        };
+
+        let mut app = App {
+            scope: Scope::Today,
+            group_by: GroupBy::ModelClient,
+            show_history: false,
+            show_sessions: false,
+            cards: std::array::from_fn(|i| CardData {
+                label: Scope::ALL[i].label(),
+                cost: 0.0,
+                tokens: 0,
+                sparkline: Vec::new(),
+                trend: 0,
+            }),
+            burn_rate: pacemaker::BurnRate::default(),
+            card_visibility: SummaryCardVisibility::default(),
+            detail_models: Vec::new(),
+            detail_total_cost: 0.0,
+            detail_total_tokens: 0,
+            detail_total_requests: 0,
+            detail_total_input: 0,
+            detail_total_output: 0,
+            detail_total_cache_read: 0,
+            detail_total_cache_write: 0,
+            detail_total_thinking: 0,
+            history_summaries: Vec::new(),
+            detail_sessions: Vec::new(),
+            scroll_offset: 0,
+            should_quit: false,
+            show_help: false,
+            filter_active: false,
+            filter_text: String::new(),
+            applied_filter: String::new(),
+            sort_order: SortOrder::CostDesc,
+            highlight_map: HashMap::new(),
+            hovered: None,
+            last_warning: None,
+            fullscreen: FullscreenView::None,
+            heatmap_data: Vec::new(),
+            spike_data: None,
+            show_settings: false,
+            config_only: false,
+            settings_state: SettingsState::new(&cfg),
+            dirty: false,
+            config: cfg.clone(),
+            pricing: None,
+            registry: SourceSet::new(),
+            no_cost: false,
+            cached_records: vec![rec],
+            prev_models: Vec::new(),
+            initial_load_done: true,
+            all_time_base_cost: 0.0,
+            all_time_base_tokens: 0,
+            all_time_base_sparkline: Vec::new(),
+            all_time_base_start_week: None,
+            all_time_base_models: Vec::new(),
+            all_time_base_weekly: Vec::new(),
+        };
+
+        cfg.today_bucket_mins = 60;
+        app.settings_state.draft = cfg;
+        let old = app.config.clone();
+        app.apply_saved_config(&old, false);
+
+        assert!(app.dirty);
+        assert_eq!(app.config.today_bucket_mins, 60);
+        assert_eq!(app.detail_total_tokens, 150);
+        assert!(app.burn_rate.is_active());
+        assert_eq!(app.cards[0].sparkline.iter().sum::<u64>(), 150);
     }
 }

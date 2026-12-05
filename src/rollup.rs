@@ -2,22 +2,36 @@ use std::collections::{BTreeMap, HashMap};
 
 use chrono::{Datelike, NaiveDate};
 
+use crate::config::TimezoneMode;
 use crate::display;
+use crate::timestamp;
 use crate::types::{GroupBy, ModelUsage, PeriodSummary, Record, SessionSummary};
 
-/// Group entries by date, then by model within each date
+/// Group entries by date in `Utc`, then by model within each date.
+#[allow(dead_code)]
 pub fn aggregate_daily(entries: &[Record]) -> Vec<PeriodSummary> {
+    aggregate_daily_in(entries, TimezoneMode::Utc)
+}
+
+/// Group entries by date in `tz`, then by model within each date.
+pub fn aggregate_daily_in(entries: &[Record], tz: TimezoneMode) -> Vec<PeriodSummary> {
     let grouped = group_by_date(entries, |e| {
-        let date = e.timestamp.date_naive();
+        let date = timestamp::date_for(e.timestamp, tz);
         (date, date.format("%Y-%m-%d").to_string())
     });
     build_summaries(grouped)
 }
 
-/// Group entries by ISO week
+/// Group entries by ISO week in `Utc`.
+#[allow(dead_code)]
 pub fn aggregate_weekly(entries: &[Record]) -> Vec<PeriodSummary> {
+    aggregate_weekly_in(entries, TimezoneMode::Utc)
+}
+
+/// Group entries by ISO week in `tz`.
+pub fn aggregate_weekly_in(entries: &[Record], tz: TimezoneMode) -> Vec<PeriodSummary> {
     let grouped = group_by_date(entries, |e| {
-        let date = e.timestamp.date_naive();
+        let date = timestamp::date_for(e.timestamp, tz);
         let iso = date.iso_week();
         let year = iso.year();
         let week = iso.week();
@@ -36,10 +50,16 @@ pub fn aggregate_weekly(entries: &[Record]) -> Vec<PeriodSummary> {
     build_summaries(grouped)
 }
 
-/// Group entries by month
+/// Group entries by month in `Utc`.
+#[allow(dead_code)]
 pub fn aggregate_monthly(entries: &[Record]) -> Vec<PeriodSummary> {
+    aggregate_monthly_in(entries, TimezoneMode::Utc)
+}
+
+/// Group entries by month in `tz`.
+pub fn aggregate_monthly_in(entries: &[Record], tz: TimezoneMode) -> Vec<PeriodSummary> {
     let grouped = group_by_date(entries, |e| {
-        let date = e.timestamp.date_naive();
+        let date = timestamp::date_for(e.timestamp, tz);
         let first = NaiveDate::from_ymd_opt(date.year(), date.month(), 1).unwrap_or(date);
         let label = date.format("%B %Y").to_string();
         (first, label)
@@ -47,23 +67,40 @@ pub fn aggregate_monthly(entries: &[Record]) -> Vec<PeriodSummary> {
     build_summaries(grouped)
 }
 
-/// Apply date range filter
+/// Apply date range filter in `Utc`.
+#[allow(dead_code)]
 pub fn filter_by_date(
     entries: Vec<Record>,
     since: Option<NaiveDate>,
     until: Option<NaiveDate>,
 ) -> Vec<Record> {
+    filter_by_date_in(entries, since, until, TimezoneMode::Utc)
+}
+
+/// Apply date range filter in `tz`.
+pub fn filter_by_date_in(
+    entries: Vec<Record>,
+    since: Option<NaiveDate>,
+    until: Option<NaiveDate>,
+    tz: TimezoneMode,
+) -> Vec<Record> {
     entries
         .into_iter()
         .filter(|e| {
-            let date = e.timestamp.date_naive();
+            let date = timestamp::date_for(e.timestamp, tz);
             since.is_none_or(|s| date >= s) && until.is_none_or(|u| date <= u)
         })
         .collect()
 }
 
-/// Group entries by session_id, compute totals per session
+/// Group entries by session_id, compute totals per session in `Utc`.
+#[allow(dead_code)]
 pub fn aggregate_by_session(entries: &[Record]) -> Vec<SessionSummary> {
+    aggregate_by_session_in(entries, TimezoneMode::Utc)
+}
+
+/// Group entries by session_id, compute totals per session in `tz`.
+pub fn aggregate_by_session_in(entries: &[Record], tz: TimezoneMode) -> Vec<SessionSummary> {
     let mut grouped: HashMap<&str, Vec<&Record>> = HashMap::new();
 
     for entry in entries {
@@ -111,7 +148,7 @@ pub fn aggregate_by_session(entries: &[Record]) -> Vec<SessionSummary> {
 
             SessionSummary {
                 session_id: sid.to_string(),
-                date: earliest.date_naive(),
+                date: timestamp::date_for(earliest, tz),
                 client: display::display_client(client).into_owned(),
                 dominant_model: display::display_model(dominant_model),
                 input_tokens: input,
@@ -125,8 +162,13 @@ pub fn aggregate_by_session(entries: &[Record]) -> Vec<SessionSummary> {
         })
         .collect();
 
-    // Sort by cost descending
-    sessions.sort_unstable_by(|a, b| b.cost.total_cmp(&a.cost));
+    // Sort by cost descending, with deterministic tiebreakers for equal/zero cost
+    sessions.sort_unstable_by(|a, b| {
+        b.cost
+            .total_cmp(&a.cost)
+            .then_with(|| b.total_tokens.cmp(&a.total_tokens))
+            .then_with(|| a.session_id.cmp(&b.session_id))
+    });
     sessions
 }
 

@@ -196,10 +196,14 @@ fn handle_tools_call(id: &Value, request: &Value, cli: &Cli, config: &Config) ->
 // anyway. Converting via `.map_err(|e| e.to_string())` is the correct
 // boundary between internal `anyhow::Error` and the MCP wire format.
 fn tool_usage_today(cli: &Cli, config: &Config) -> Result<String, String> {
-    let today = chrono::Utc::now().date_naive();
+    let today = crate::timestamp::today_in(config.timezone);
+    let query_since = match config.timezone {
+        crate::config::TimezoneMode::Utc => Some(today),
+        crate::config::TimezoneMode::Local => today.pred_opt().or(Some(today)),
+    };
     let entries = crate::pipeline::load_and_price(
         &crate::pipeline::PipelineOptions {
-            since: Some(today),
+            since: query_since,
             ..crate::pipeline::PipelineOptions::from_cli_config(cli, config)
         },
         true,
@@ -209,7 +213,7 @@ fn tool_usage_today(cli: &Cli, config: &Config) -> Result<String, String> {
     let mut total_cost = 0.0f64;
 
     for e in &entries {
-        if e.timestamp.date_naive() == today {
+        if crate::timestamp::date_for(e.timestamp, config.timezone) == today {
             total_tokens += e.total_tokens();
             total_cost += e.cost_usd.unwrap_or(0.0);
         }
@@ -252,7 +256,13 @@ fn tool_usage_period(cli: &Cli, config: &Config, args: &Value) -> Result<String,
     )
     .map_err(|e| e.to_string())?;
 
-    let entries = rollup::filter_by_date(entries, since, until);
+    let entries = rollup::filter_by_date_in(entries, since, until, config.timezone);
+    let providers_found: Vec<String> = entries
+        .iter()
+        .map(|e| e.provider.to_string())
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
 
     let period = args
         .get("period")
@@ -260,9 +270,9 @@ fn tool_usage_period(cli: &Cli, config: &Config, args: &Value) -> Result<String,
         .unwrap_or("daily");
 
     let summaries = match period {
-        "weekly" => rollup::aggregate_weekly(&entries),
-        "monthly" => rollup::aggregate_monthly(&entries),
-        _ => rollup::aggregate_daily(&entries),
+        "weekly" => rollup::aggregate_weekly_in(&entries, config.timezone),
+        "monthly" => rollup::aggregate_monthly_in(&entries, config.timezone),
+        _ => rollup::aggregate_daily_in(&entries, config.timezone),
     };
 
     let total_cost: f64 = summaries.iter().map(|s| s.total_cost).sum();
@@ -271,7 +281,7 @@ fn tool_usage_period(cli: &Cli, config: &Config, args: &Value) -> Result<String,
     let report = crate::types::Report {
         period: period.to_string(),
         generated_at: chrono::Utc::now(),
-        providers_found: Vec::new(),
+        providers_found,
         summaries,
         total_cost,
         total_tokens,
@@ -290,7 +300,7 @@ fn tool_budget_status(cli: &Cli, config: &Config) -> Result<String, String> {
         true,
     )
     .map_err(|e| e.to_string())?;
-    let status = crate::pacemaker::evaluate(&entries, &config.budget);
+    let status = crate::pacemaker::evaluate_in(&entries, &config.budget, config.timezone);
 
     let to_json = |bp: &crate::pacemaker::BudgetPeriod| {
         let pct = if bp.limit > 0.0 {
@@ -324,7 +334,7 @@ fn tool_session_cost(cli: &Cli, config: &Config, args: &Value) -> Result<String,
         true,
     )
     .map_err(|e| e.to_string())?;
-    let sessions = rollup::aggregate_by_session(&entries);
+    let sessions = rollup::aggregate_by_session_in(&entries, config.timezone);
 
     let matched: Vec<_> = sessions
         .into_iter()

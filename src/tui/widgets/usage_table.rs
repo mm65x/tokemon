@@ -6,7 +6,7 @@ use ratatui::Frame;
 
 use crate::config::ColumnConfig;
 use crate::display;
-use crate::render::{format_cost, format_tokens_short};
+use crate::render::{format_cache_hit, format_cost, format_tokens_short};
 use crate::tui::app::{App, HoverTarget};
 use crate::tui::diff::RowKey;
 use crate::tui::theme;
@@ -14,13 +14,17 @@ use crate::tui::theme;
 /// Render the main usage detail table.
 #[allow(clippy::too_many_lines)]
 pub fn render(frame: &mut Frame, area: Rect, app: &App) {
+    let title = if app.show_sessions {
+        format!(" {} · Sessions ", app.scope.label())
+    } else if app.show_history {
+        format!(" {} · History ", app.scope.label())
+    } else {
+        format!(" {} ", app.scope.label())
+    };
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(theme::border())
-        .title(Span::styled(
-            format!(" {} ", app.scope.label()),
-            theme::header(),
-        ))
+        .title(Span::styled(title, theme::header()))
         .style(theme::text());
 
     let inner = block.inner(area);
@@ -31,9 +35,20 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
     }
 
     // Empty state
-    if app.detail_models.is_empty() && app.history_summaries.is_empty() {
+    let is_empty = if app.show_sessions {
+        app.detail_sessions.is_empty()
+    } else {
+        app.detail_models.is_empty() && app.history_summaries.is_empty()
+    };
+    if is_empty {
         let msg = if app.applied_filter.is_empty() {
-            "No usage data found for this period".to_string()
+            if app.show_sessions {
+                "No sessions found for this period".to_string()
+            } else {
+                "No usage data found for this period".to_string()
+            }
+        } else if app.show_sessions {
+            format!("No sessions matching \"{}\"", app.applied_filter)
         } else {
             format!("No models matching \"{}\"", app.applied_filter)
         };
@@ -61,9 +76,37 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
     // Build data rows
     let mut rows: Vec<Row> = Vec::new();
 
-    if app.show_history && !app.history_summaries.is_empty() {
+    if app.show_sessions && !app.detail_sessions.is_empty() {
+        for sess in &app.detail_sessions {
+            let name_col = format!(
+                "{} · {} ({})",
+                sess.date.format("%m-%d"),
+                sess.session_id,
+                display::display_model(&sess.dominant_model)
+            );
+            let api_col = display::infer_api_provider(&sess.dominant_model).to_string();
+            let client_col = display::display_client(&sess.client).into_owned();
+            let cells = cols.build_row(
+                &name_col,
+                &api_col,
+                &client_col,
+                0,
+                sess.input_tokens,
+                sess.output_tokens,
+                sess.cache_read_tokens,
+                sess.cache_creation_tokens,
+                sess.thinking_tokens,
+                sess.total_tokens,
+                sess.cost,
+                theme::text(),
+                false,
+                0.0,
+            );
+            rows.push(Row::new(cells).height(1));
+        }
+    } else if app.show_history && !app.history_summaries.is_empty() {
         // History mode: show per-period summaries with sub-rows
-        let today = chrono::Utc::now().date_naive();
+        let today = crate::timestamp::today_in(app.config.timezone);
         for summary in &app.history_summaries {
             let is_current = match app.scope {
                 crate::tui::app::Scope::Today | crate::tui::app::Scope::Week => {
@@ -257,6 +300,7 @@ pub(crate) fn row_at(area: Rect, app: &App, column: u16, row: u16) -> Option<Row
     let inner = Block::default().borders(Borders::ALL).inner(area);
     if inner.height < 3
         || inner.width < 20
+        || app.show_sessions
         || (app.detail_models.is_empty() && app.history_summaries.is_empty())
         || column < inner.x
         || column >= inner.x.saturating_add(inner.width)
@@ -277,7 +321,9 @@ fn body_row_index(inner: Rect, scroll_offset: u16, row: u16) -> Option<usize> {
 }
 
 fn row_keys(app: &App) -> Vec<Option<RowKey>> {
-    let mut rows: Vec<Option<RowKey>> = if app.show_history && !app.history_summaries.is_empty() {
+    let mut rows: Vec<Option<RowKey>> = if app.show_sessions && !app.detail_sessions.is_empty() {
+        vec![None; app.detail_sessions.len()]
+    } else if app.show_history && !app.history_summaries.is_empty() {
         app.history_summaries
             .iter()
             .flat_map(|summary| {
@@ -307,6 +353,7 @@ struct ColumnSet {
     show_output: bool,
     show_cache_read: bool,
     show_cache_write: bool,
+    show_cache_hit: bool,
     show_thinking: bool,
     show_requests: bool,
     show_total: bool,
@@ -325,6 +372,7 @@ impl ColumnSet {
             show_output: self.show_output && cfg.output,
             show_cache_read: self.show_cache_read && cfg.cache_read,
             show_cache_write: self.show_cache_write && cfg.cache_write,
+            show_cache_hit: self.show_cache_hit && cfg.cache_hit,
             show_thinking: self.show_thinking && cfg.thinking,
             show_total: self.show_total && cfg.total_tokens,
             show_cost: self.show_cost && cfg.cost,
@@ -353,6 +401,9 @@ impl ColumnSet {
         }
         if self.show_cache_write {
             h.push("C.Write".to_string());
+        }
+        if self.show_cache_hit {
+            h.push("Cache%".to_string());
         }
         if self.show_thinking {
             h.push("Think".to_string());
@@ -388,6 +439,9 @@ impl ColumnSet {
         }
         if self.show_cache_write {
             w.push(Constraint::Length(8));
+        }
+        if self.show_cache_hit {
+            w.push(Constraint::Length(7));
         }
         if self.show_thinking {
             w.push(Constraint::Length(8));
@@ -490,6 +544,11 @@ impl ColumnSet {
             let style = apply_highlight(normal_style, highlight_intensity);
             cells.push(Cell::from(Span::styled(s, style)));
         }
+        if self.show_cache_hit {
+            let s = format_cache_hit(input, cache_read, cache_write);
+            let style = apply_highlight(base_style, highlight_intensity);
+            cells.push(Cell::from(Span::styled(s, style)));
+        }
         if self.show_thinking {
             let s = format_tokens_short(thinking);
             let normal_style = if use_color {
@@ -576,6 +635,12 @@ impl ColumnSet {
                 style,
             )));
         }
+        if self.show_cache_hit {
+            cells.push(Cell::from(Span::styled(
+                format_cache_hit(total_input, total_cache_read, total_cache_write),
+                style,
+            )));
+        }
         if self.show_thinking {
             cells.push(Cell::from(Span::styled(
                 format_tokens_short(total_thinking),
@@ -597,8 +662,8 @@ impl ColumnSet {
 
 /// Choose which columns to display based on terminal width.
 fn choose_columns(width: usize) -> ColumnSet {
-    if width >= 110 {
-        // All columns including cache and thinking
+    if width >= 118 {
+        // All columns including cache, cache hit %, and thinking
         ColumnSet {
             show_api: true,
             show_client: true,
@@ -607,7 +672,22 @@ fn choose_columns(width: usize) -> ColumnSet {
             show_output: true,
             show_cache_read: true,
             show_cache_write: true,
+            show_cache_hit: true,
             show_thinking: true,
+            show_total: true,
+            show_cost: true,
+        }
+    } else if width >= 94 {
+        ColumnSet {
+            show_api: true,
+            show_client: true,
+            show_requests: true,
+            show_input: true,
+            show_output: true,
+            show_cache_read: false,
+            show_cache_write: false,
+            show_cache_hit: true,
+            show_thinking: false,
             show_total: true,
             show_cost: true,
         }
@@ -620,6 +700,7 @@ fn choose_columns(width: usize) -> ColumnSet {
             show_output: true,
             show_cache_read: false,
             show_cache_write: false,
+            show_cache_hit: false,
             show_thinking: false,
             show_total: true,
             show_cost: true,
@@ -633,6 +714,7 @@ fn choose_columns(width: usize) -> ColumnSet {
             show_output: true,
             show_cache_read: false,
             show_cache_write: false,
+            show_cache_hit: false,
             show_thinking: false,
             show_total: true,
             show_cost: true,
@@ -646,6 +728,7 @@ fn choose_columns(width: usize) -> ColumnSet {
             show_output: true,
             show_cache_read: false,
             show_cache_write: false,
+            show_cache_hit: false,
             show_thinking: false,
             show_total: true,
             show_cost: true,
@@ -659,6 +742,7 @@ fn choose_columns(width: usize) -> ColumnSet {
             show_output: false,
             show_cache_read: false,
             show_cache_write: false,
+            show_cache_hit: false,
             show_thinking: false,
             show_total: true,
             show_cost: true,
@@ -672,6 +756,7 @@ fn choose_columns(width: usize) -> ColumnSet {
             show_output: false,
             show_cache_read: false,
             show_cache_write: false,
+            show_cache_hit: false,
             show_thinking: false,
             show_total: true,
             show_cost: true,
@@ -715,7 +800,7 @@ mod tests {
 
         assert_eq!(
             columns.headers(),
-            ["Model", "API", "Client", "Input", "Output"]
+            ["Model", "API", "Client", "Input", "Output", "Cache%"]
         );
         assert_eq!(columns.headers().len(), columns.widths().len());
     }
@@ -767,8 +852,8 @@ mod tests {
         assert_eq!(
             columns.headers(),
             [
-                "Model", "API", "Client", "Reqs", "Input", "Output", "C.Read", "C.Write", "Think",
-                "Total", "Cost"
+                "Model", "API", "Client", "Reqs", "Input", "Output", "C.Read", "C.Write", "Cache%",
+                "Think", "Total", "Cost"
             ]
         );
         assert_eq!(columns.headers().len(), columns.widths().len());

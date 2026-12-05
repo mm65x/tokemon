@@ -33,8 +33,8 @@ mod tui;
 mod types;
 
 use cache::Cache;
-use cli::{Cli, Commands, Frequency, SourceCommands};
-use config::Config;
+use cli::{Cli, Commands, Frequency, OutputFormat, SourceCommands};
+use config::{Config, TimezoneMode};
 use pipeline::load_and_price;
 use source::{Source, SourceSet};
 use types::{Report, SessionReport, StatusCapabilities, StatusReport, StatusScope};
@@ -53,20 +53,14 @@ fn main() -> anyhow::Result<()> {
         Commands::Init => cmd_init(),
         Commands::Source { command } => cmd_source(command),
         Commands::Config => tui::run_config(&config, cli.offline || config.offline),
-        Commands::Statusline => cmd_statusline(&cli, &config),
+        Commands::Statusline { burn_rate } => cmd_statusline(&cli, &config, *burn_rate),
         Commands::Budget => cmd_budget(&cli, &config),
         Commands::Sessions { top } => cmd_sessions(&cli, &config, *top),
         Commands::Prune { before } => cmd_prune(*before),
         Commands::Mcp => mcp::run(&cli, &config),
         Commands::Top { view, interval } => {
-            // CLI --interval overrides config, config overrides hardcoded default
-            let tick = if *interval > 0 {
-                *interval
-            } else {
-                config.tick_interval
-            };
-            let offline = cli.offline || config.offline;
-            tui::run(&config, view, tick, offline)
+            let (effective_config, tick, offline) = resolve_top_config(&cli, &config, *interval);
+            tui::run(&effective_config, view, tick, offline)
         }
     }
 }
@@ -145,12 +139,38 @@ fn cmd_source(command: &SourceCommands) -> anyhow::Result<()> {
 
 /// Compute the start date for a given frequency.
 #[must_use]
-fn frequency_since(freq: Frequency) -> NaiveDate {
+fn frequency_since(freq: Frequency, tz: TimezoneMode) -> NaiveDate {
     match freq {
-        Frequency::Daily => timestamp::start_of_today(),
-        Frequency::Weekly => timestamp::start_of_week(),
-        Frequency::Monthly => timestamp::start_of_month(),
+        Frequency::Daily => timestamp::today_in(tz),
+        Frequency::Weekly => timestamp::start_of_week_in(tz),
+        Frequency::Monthly => timestamp::start_of_month_in(tz),
     }
+}
+
+/// Resolve effective TUI config, tick interval, and offline mode from CLI + config.
+#[must_use]
+fn resolve_top_config(cli: &Cli, config: &Config, interval: u64) -> (Config, u64, bool) {
+    let mut effective_config = config.clone();
+    if !cli.providers.is_empty() {
+        effective_config.providers.clone_from(&cli.providers);
+    }
+    if cli.no_cost {
+        effective_config.no_cost = true;
+    }
+    if cli.refresh {
+        effective_config.refresh = true;
+    }
+    if cli.reparse {
+        effective_config.reparse = true;
+    }
+    // CLI --interval overrides config, config overrides hardcoded default
+    let tick = if interval > 0 {
+        interval
+    } else {
+        effective_config.tick_interval
+    };
+    let offline = cli.offline || effective_config.offline;
+    (effective_config, tick, offline)
 }
 
 /// Merge two optional dates, taking the later of the two.
@@ -165,7 +185,8 @@ fn merge_since(a: Option<NaiveDate>, b: Option<NaiveDate>) -> Option<NaiveDate> 
 // --- Command handlers ---
 
 fn cmd_report(cli: &Cli, config: &Config) -> anyhow::Result<()> {
-    let freq = cli.frequency;
+    let freq = cli.frequency(config);
+    let output_format = cli.output_format(config);
     let period = match freq {
         Frequency::Daily => "daily",
         Frequency::Weekly => "weekly",
@@ -185,20 +206,22 @@ fn cmd_report(cli: &Cli, config: &Config) -> anyhow::Result<()> {
             total_cost: 0.0,
             total_tokens: 0,
         };
-        if cli.json {
-            render::print_json(&empty_report);
-        } else if cli.csv {
-            let breakdown = cli.display_mode(config) == cli::DisplayMode::Breakdown;
-            if breakdown {
-                render::print_csv_breakdown(&empty_report);
-            } else {
-                render::print_csv_compact(&empty_report);
+        match output_format {
+            OutputFormat::Json => render::print_json(&empty_report),
+            OutputFormat::Csv => {
+                let breakdown = cli.display_mode(config) == cli::DisplayMode::Breakdown;
+                if breakdown {
+                    render::print_csv_breakdown(&empty_report);
+                } else {
+                    render::print_csv_compact(&empty_report);
+                }
             }
-        } else {
-            println!("No usage data found.");
-            let pipeline_opts = pipeline::PipelineOptions::from_cli_config(cli, config);
-            if pipeline_opts.providers.is_empty() {
-                println!("Run `tokemon discover` to see which providers are available.");
+            OutputFormat::Table => {
+                println!("No usage data found.");
+                let pipeline_opts = pipeline::PipelineOptions::from_cli_config(cli, config);
+                if pipeline_opts.providers.is_empty() {
+                    println!("Run `tokemon discover` to see which providers are available.");
+                }
             }
         }
         return Ok(());
@@ -212,9 +235,9 @@ fn cmd_report(cli: &Cli, config: &Config) -> anyhow::Result<()> {
         .collect();
 
     let mut summaries = match freq {
-        Frequency::Weekly => rollup::aggregate_weekly(&entries),
-        Frequency::Monthly => rollup::aggregate_monthly(&entries),
-        Frequency::Daily => rollup::aggregate_daily(&entries),
+        Frequency::Weekly => rollup::aggregate_weekly_in(&entries, config.timezone),
+        Frequency::Monthly => rollup::aggregate_monthly_in(&entries, config.timezone),
+        Frequency::Daily => rollup::aggregate_daily_in(&entries, config.timezone),
     };
 
     if cli.is_desc(config) {
@@ -233,25 +256,27 @@ fn cmd_report(cli: &Cli, config: &Config) -> anyhow::Result<()> {
         total_tokens,
     };
 
-    if cli.json {
-        render::print_json(&report);
-    } else if cli.csv {
-        let breakdown = cli.display_mode(config) == cli::DisplayMode::Breakdown;
-        if breakdown {
-            render::print_csv_breakdown(&report);
-        } else {
-            render::print_csv_compact(&report);
+    match output_format {
+        OutputFormat::Json => render::print_json(&report),
+        OutputFormat::Csv => {
+            let breakdown = cli.display_mode(config) == cli::DisplayMode::Breakdown;
+            if breakdown {
+                render::print_csv_breakdown(&report);
+            } else {
+                render::print_csv_compact(&report);
+            }
         }
-    } else {
-        let breakdown = cli.display_mode(config) == cli::DisplayMode::Breakdown;
-        render::print_table(&report, breakdown, &config.columns);
+        OutputFormat::Table => {
+            let breakdown = cli.display_mode(config) == cli::DisplayMode::Breakdown;
+            render::print_table(&report, breakdown, &config.columns);
+        }
     }
 
     Ok(())
 }
 
 fn cmd_status(cli: &Cli, config: &Config) -> anyhow::Result<()> {
-    let freq = cli.frequency;
+    let freq = cli.frequency(config);
     let pipeline::LoadedEntries {
         entries,
         pricing_available,
@@ -261,9 +286,9 @@ fn cmd_status(cli: &Cli, config: &Config) -> anyhow::Result<()> {
     )?;
 
     let mut summaries = match freq {
-        Frequency::Weekly => rollup::aggregate_weekly(&entries),
-        Frequency::Monthly => rollup::aggregate_monthly(&entries),
-        Frequency::Daily => rollup::aggregate_daily(&entries),
+        Frequency::Weekly => rollup::aggregate_weekly_in(&entries, config.timezone),
+        Frequency::Monthly => rollup::aggregate_monthly_in(&entries, config.timezone),
+        Frequency::Daily => rollup::aggregate_daily_in(&entries, config.timezone),
     };
     summaries.sort_unstable_by_key(|summary| summary.date);
 
@@ -308,13 +333,20 @@ fn cmd_status(cli: &Cli, config: &Config) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn cmd_statusline(cli: &Cli, config: &Config) -> anyhow::Result<()> {
-    let freq = cli.frequency;
-    let since = frequency_since(freq);
+fn cmd_statusline(cli: &Cli, config: &Config, show_burn_rate: bool) -> anyhow::Result<()> {
+    let freq = cli.frequency(config);
+    let since = frequency_since(freq, config.timezone);
     let effective_since = merge_since(cli.since, Some(since));
+    let load_since = if show_burn_rate {
+        effective_since
+            .and_then(|d| d.pred_opt())
+            .or(effective_since)
+    } else {
+        effective_since
+    };
     let entries = load_and_price(
         &pipeline::PipelineOptions {
-            since: effective_since,
+            since: load_since,
             ..pipeline::PipelineOptions::from_cli_config(cli, config)
         },
         true,
@@ -328,7 +360,10 @@ fn cmd_statusline(cli: &Cli, config: &Config) -> anyhow::Result<()> {
     let mut providers_seen = std::collections::HashSet::new();
     let (total_cost, total_tokens) = entries
         .iter()
-        .filter(|e| e.timestamp.date_naive() >= since)
+        .filter(|e| {
+            let d = timestamp::date_for(e.timestamp, config.timezone);
+            effective_since.is_none_or(|s| d >= s) && cli.until.is_none_or(|u| d <= u)
+        })
         .fold((0.0f64, 0u64), |(cost, tokens), e| {
             providers_seen.insert(&*e.provider);
             (cost + e.cost_usd.unwrap_or(0.0), tokens + e.total_tokens())
@@ -340,7 +375,7 @@ fn cmd_statusline(cli: &Cli, config: &Config) -> anyhow::Result<()> {
         || config.budget.weekly.is_some()
         || config.budget.monthly.is_some()
     {
-        let status = pacemaker::evaluate(&entries, &config.budget);
+        let status = pacemaker::evaluate_in(&entries, &config.budget, config.timezone);
         match freq {
             Frequency::Daily => status.daily.map(|b| format_budget_short(b.spent, b.limit)),
             Frequency::Weekly => status.weekly.map(|b| format_budget_short(b.spent, b.limit)),
@@ -352,8 +387,20 @@ fn cmd_statusline(cli: &Cli, config: &Config) -> anyhow::Result<()> {
         None
     };
 
-    match budget_str {
-        Some(bs) => println!(
+    let burn_suffix = show_burn_rate
+        .then(|| pacemaker::format_burn_rate(&pacemaker::compute_burn_rate(&entries)));
+
+    match (budget_str, burn_suffix) {
+        (Some(bs), Some(br)) => println!(
+            "${:.2} | {} | {} | {} | {} | {}",
+            total_cost,
+            render::format_tokens_short(total_tokens),
+            format_provider_count(provider_count),
+            period_label,
+            bs,
+            br
+        ),
+        (Some(bs), None) => println!(
             "${:.2} | {} | {} | {} | {}",
             total_cost,
             render::format_tokens_short(total_tokens),
@@ -361,7 +408,17 @@ fn cmd_statusline(cli: &Cli, config: &Config) -> anyhow::Result<()> {
             period_label,
             bs
         ),
-        None => render::print_statusline(total_cost, total_tokens, provider_count, period_label),
+        (None, Some(br)) => println!(
+            "{} | {} | {} | {} | {}",
+            render::format_cost(total_cost),
+            render::format_tokens_short(total_tokens),
+            format_provider_count(provider_count),
+            period_label,
+            br
+        ),
+        (None, None) => {
+            render::print_statusline(total_cost, total_tokens, provider_count, period_label);
+        }
     }
 
     Ok(())
@@ -372,12 +429,13 @@ fn cmd_budget(cli: &Cli, config: &Config) -> anyhow::Result<()> {
         &pipeline::PipelineOptions::from_cli_config(cli, config),
         false,
     )?;
-    let status = pacemaker::evaluate(&entries, &config.budget);
+    let status = pacemaker::evaluate_in(&entries, &config.budget, config.timezone);
     render::print_budget(&status);
     Ok(())
 }
 
 fn cmd_sessions(cli: &Cli, config: &Config, top: usize) -> anyhow::Result<()> {
+    let output_format = cli.output_format(config);
     let entries = load_and_price(
         &pipeline::PipelineOptions::from_cli_config(cli, config),
         false,
@@ -390,17 +448,15 @@ fn cmd_sessions(cli: &Cli, config: &Config, top: usize) -> anyhow::Result<()> {
             total_cost: 0.0,
             total_tokens: 0,
         };
-        if cli.json {
-            render::print_sessions_json(&empty_report);
-        } else if cli.csv {
-            render::print_csv_sessions(&empty_report);
-        } else {
-            println!("No usage data found.");
+        match output_format {
+            OutputFormat::Json => render::print_sessions_json(&empty_report),
+            OutputFormat::Csv => render::print_csv_sessions(&empty_report),
+            OutputFormat::Table => println!("No usage data found."),
         }
         return Ok(());
     }
 
-    let mut sessions = rollup::aggregate_by_session(&entries);
+    let mut sessions = rollup::aggregate_by_session_in(&entries, config.timezone);
     sessions.truncate(top);
 
     let total_cost: f64 = sessions.iter().map(|s| s.cost).sum();
@@ -413,12 +469,10 @@ fn cmd_sessions(cli: &Cli, config: &Config, top: usize) -> anyhow::Result<()> {
         total_tokens,
     };
 
-    if cli.json {
-        render::print_sessions_json(&report);
-    } else if cli.csv {
-        render::print_csv_sessions(&report);
-    } else {
-        render::print_sessions_table(&report);
+    match output_format {
+        OutputFormat::Json => render::print_sessions_json(&report),
+        OutputFormat::Csv => render::print_csv_sessions(&report),
+        OutputFormat::Table => render::print_sessions_table(&report),
     }
 
     Ok(())
@@ -459,5 +513,55 @@ fn frequency_label(freq: Frequency) -> &'static str {
         Frequency::Daily => "daily",
         Frequency::Weekly => "weekly",
         Frequency::Monthly => "monthly",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_top_config_forwards_global_cli_flags() {
+        let mut config = Config::default();
+        config.tick_interval = 5;
+
+        let cli = Cli::try_parse_from([
+            "tokemon",
+            "-p",
+            "codex",
+            "-p",
+            "antigravity",
+            "--no-cost",
+            "--offline",
+            "--refresh",
+            "--reparse",
+            "top",
+            "--interval",
+            "10",
+        ])
+        .expect("parse top cli");
+
+        let (effective, tick, offline) = resolve_top_config(&cli, &config, 10);
+        assert_eq!(effective.providers, ["codex", "antigravity"]);
+        assert!(effective.no_cost);
+        assert!(effective.refresh);
+        assert!(effective.reparse);
+        assert_eq!(tick, 10);
+        assert!(offline);
+    }
+
+    #[test]
+    fn resolve_top_config_falls_back_to_config_when_flags_omitted() {
+        let mut config = Config::default();
+        config.providers = vec!["gemini".to_string()];
+        config.tick_interval = 7;
+        config.offline = true;
+
+        let cli = Cli::try_parse_from(["tokemon", "top"]).expect("parse top cli");
+        let (effective, tick, offline) = resolve_top_config(&cli, &config, 0);
+        assert_eq!(effective.providers, ["gemini"]);
+        assert!(!effective.no_cost);
+        assert_eq!(tick, 7);
+        assert!(offline);
     }
 }

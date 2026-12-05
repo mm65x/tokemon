@@ -8,6 +8,7 @@ use crate::config::Config;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SettingField {
     TickInterval,
+    Timezone,
     DefaultCommand,
     DefaultFormat,
     Breakdown,
@@ -33,6 +34,7 @@ pub(crate) enum SettingField {
     ColOutput,
     ColCacheWrite,
     ColCacheRead,
+    ColCacheHit,
     ColThinking,
     ColRequests,
     ColTotalTokens,
@@ -41,7 +43,7 @@ pub(crate) enum SettingField {
 
 impl SettingField {
     /// Total number of settings fields.
-    pub const COUNT: usize = 30;
+    pub const COUNT: usize = 32;
 
     /// All fields in display order.
     pub const ALL: [Self; Self::COUNT] = [
@@ -54,6 +56,7 @@ impl SettingField {
         Self::Refresh,
         Self::Reparse,
         Self::SortOrder,
+        Self::Timezone,
         Self::ShowSparklines,
         Self::SparklineMetric,
         Self::TodayBucketMins,
@@ -71,6 +74,7 @@ impl SettingField {
         Self::ColOutput,
         Self::ColCacheWrite,
         Self::ColCacheRead,
+        Self::ColCacheHit,
         Self::ColThinking,
         Self::ColRequests,
         Self::ColTotalTokens,
@@ -82,6 +86,7 @@ impl SettingField {
     pub fn label(self) -> &'static str {
         match self {
             Self::TickInterval => "Tick Interval (s) *",
+            Self::Timezone => "Timezone",
             Self::DefaultCommand => "Default Command",
             Self::DefaultFormat => "Default Format",
             Self::Breakdown => "Model Breakdown",
@@ -107,6 +112,7 @@ impl SettingField {
             Self::ColOutput => "Output Tokens",
             Self::ColCacheWrite => "Cache Write",
             Self::ColCacheRead => "Cache Read",
+            Self::ColCacheHit => "Cache Hit %",
             Self::ColThinking => "Thinking",
             Self::ColRequests => "Requests",
             Self::ColTotalTokens => "Total Tokens",
@@ -147,6 +153,7 @@ impl SettingField {
                 | Self::ColOutput
                 | Self::ColCacheWrite
                 | Self::ColCacheRead
+                | Self::ColCacheHit
                 | Self::ColThinking
                 | Self::ColRequests
                 | Self::ColTotalTokens
@@ -159,7 +166,11 @@ impl SettingField {
     pub fn is_enum(self) -> bool {
         matches!(
             self,
-            Self::DefaultCommand | Self::DefaultFormat | Self::SortOrder | Self::SparklineMetric
+            Self::Timezone
+                | Self::DefaultCommand
+                | Self::DefaultFormat
+                | Self::SortOrder
+                | Self::SparklineMetric
         )
     }
 
@@ -181,6 +192,7 @@ impl SettingField {
                     v.to_string()
                 }
             }
+            Self::Timezone => config.timezone.to_string(),
             Self::DefaultCommand => config.default_command.to_string(),
             Self::DefaultFormat => config.default_format.clone(),
             Self::Breakdown => bool_display(config.breakdown),
@@ -221,6 +233,7 @@ impl SettingField {
             Self::ColOutput => bool_display(config.columns.output),
             Self::ColCacheWrite => bool_display(config.columns.cache_write),
             Self::ColCacheRead => bool_display(config.columns.cache_read),
+            Self::ColCacheHit => bool_display(config.columns.cache_hit),
             Self::ColThinking => bool_display(config.columns.thinking),
             Self::ColRequests => bool_display(config.columns.requests),
             Self::ColTotalTokens => bool_display(config.columns.total_tokens),
@@ -245,6 +258,7 @@ impl SettingField {
             Self::ColOutput => config.columns.output = !config.columns.output,
             Self::ColCacheWrite => config.columns.cache_write = !config.columns.cache_write,
             Self::ColCacheRead => config.columns.cache_read = !config.columns.cache_read,
+            Self::ColCacheHit => config.columns.cache_hit = !config.columns.cache_hit,
             Self::ColThinking => config.columns.thinking = !config.columns.thinking,
             Self::ColRequests => config.columns.requests = !config.columns.requests,
             Self::ColTotalTokens => config.columns.total_tokens = !config.columns.total_tokens,
@@ -256,6 +270,9 @@ impl SettingField {
     /// Cycle an enum field to its next value. No-op for non-enum fields.
     pub fn cycle_enum(self, config: &mut Config) {
         match self {
+            Self::Timezone => {
+                config.timezone = config.timezone.next();
+            }
             Self::DefaultCommand => {
                 config.default_command = config.default_command.next();
             }

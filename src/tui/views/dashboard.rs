@@ -40,9 +40,19 @@ pub fn render(frame: &mut Frame, app: &App) {
         .split(area);
         header::render(frame, layout[0], app);
         match app.fullscreen {
-            FullscreenView::Heatmap => heatmap::render(frame, layout[1], &app.heatmap_data),
+            FullscreenView::Heatmap => heatmap::render_in(
+                frame,
+                layout[1],
+                &app.heatmap_data,
+                crate::timestamp::today_in(app.config.timezone),
+            ),
             FullscreenView::SpikeChart => {
-                spike_chart::render(frame, layout[1], app.spike_data.as_ref());
+                spike_chart::render_in(
+                    frame,
+                    layout[1],
+                    app.spike_data.as_ref(),
+                    app.config.timezone,
+                );
             }
             FullscreenView::None => {}
         }

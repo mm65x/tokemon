@@ -8,6 +8,7 @@ final class StatusModelsTests: XCTestCase {
             """
             {
               "schema_version": 1,
+              "version": "0.4.0",
               "generated_at": "2026-08-11T12:00:00Z",
               "state": "populated",
               "scope": {"frequency": "daily", "since": "2026-08-11", "until": "2026-08-11"},
@@ -52,6 +53,7 @@ final class StatusModelsTests: XCTestCase {
         let report = try StatusDecoder.decode(data)
 
         XCTAssertEqual(report.schemaVersion, 1)
+        XCTAssertEqual(report.version, "0.4.0")
         XCTAssertEqual(report.state, "populated")
         XCTAssertEqual(report.totalTokens, 15)
         XCTAssertEqual(report.summaries.count, 1)
@@ -102,6 +104,7 @@ final class StatusModelsTests: XCTestCase {
         let report = try StatusDecoder.decode(data)
 
         XCTAssertEqual(report.state, "empty")
+        XCTAssertNil(report.version)
         XCTAssertFalse(report.capabilities.cost)
         XCTAssertTrue(report.summaries.isEmpty)
     }

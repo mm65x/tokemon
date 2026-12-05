@@ -116,11 +116,25 @@ impl SourceSet {
         Self { providers }
     }
 
+    #[allow(dead_code)]
     pub fn available(&self) -> Vec<&dyn Source> {
         self.providers
             .iter()
             .filter(|p| !p.discover_files().is_empty())
             .map(std::convert::AsRef::as_ref)
+            .collect()
+    }
+
+    /// Discover files for every registered provider in a single pass, returning
+    /// only providers that have at least one discovered file.
+    #[must_use]
+    pub fn discover_all(&self) -> Vec<(&dyn Source, Vec<PathBuf>)> {
+        self.providers
+            .iter()
+            .filter_map(|p| {
+                let files = p.discover_files();
+                (!files.is_empty()).then_some((p.as_ref(), files))
+            })
             .collect()
     }
 

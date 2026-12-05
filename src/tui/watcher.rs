@@ -1,14 +1,18 @@
-//! File watcher for live data updates.
+//! File watcher and background poller for live data updates.
 //!
-//! Uses the `notify` crate to watch source data directories for changes.
-//! When a file changes, it re-parses that file and writes the updated
-//! records to the `SQLite` cache. The TUI is then notified via the event
-//! channel to re-poll the cache.
+//! Uses the `notify` crate to watch source data directories for changes and
+//! falls back to bounded `recv_timeout(poll_interval)` polling so writes that
+//! bypass filesystem notifications (such as SQLite WAL appends) are still
+//! detected. Updated records are written to the cache off the UI thread and
+//! the UI is notified via [`Event::DataChanged`].
 
+use std::collections::HashSet;
 use std::path::PathBuf;
+use std::sync::mpsc::RecvTimeoutError;
 use std::time::Duration;
 
 use notify_debouncer_mini::{new_debouncer, DebouncedEventKind};
+use rayon::prelude::*;
 use tokio::sync::mpsc;
 
 use crate::source::SourceSet;
@@ -18,19 +22,13 @@ use super::event::Event;
 
 /// Start the file watcher in the background.
 ///
-/// This spawns a thread that watches all available source data directories
-/// for file changes. When changes are detected (debounced to 500ms), it
-/// re-parses the changed files and updates the `SQLite` cache, then sends
-/// an [`Event::DataChanged`] through the event channel.
-///
-/// # Arguments
-///
-/// * `event_tx` — channel to notify the TUI of data changes and warnings
-pub fn start(event_tx: mpsc::UnboundedSender<Event>) {
+/// This spawns a thread that watches source data directories for file changes
+/// and periodically polls at `poll_interval`. When changes are detected, it
+/// re-parses only the modified files, updates the cache off the UI thread,
+/// and sends [`Event::DataChanged`] through the event channel.
+pub fn start(event_tx: mpsc::UnboundedSender<Event>, poll_interval: Duration) {
     std::thread::spawn(move || {
-        if let Err(e) = run_watcher(&event_tx) {
-            let _ = event_tx.send(Event::Warning(format!("File watcher failed: {e}")));
-        }
+        run_watcher(&event_tx, poll_interval);
     });
 }
 
@@ -40,16 +38,55 @@ fn warn(tx: &mpsc::UnboundedSender<Event>, msg: String) {
     let _ = tx.send(Event::Warning(msg));
 }
 
-fn run_watcher(event_tx: &mpsc::UnboundedSender<Event>) -> anyhow::Result<()> {
-    let registry = SourceSet::new();
-    let available = registry.available();
-
-    if available.is_empty() {
-        return Ok(());
+fn run_poll_cycle(
+    registry: &SourceSet,
+    cache: &mut Option<cache::Cache>,
+    versions_synced: &mut bool,
+    event_tx: &mpsc::UnboundedSender<Event>,
+) -> bool {
+    if cache.is_none() {
+        match cache::Cache::open_with_busy_timeout(Duration::from_secs(2)) {
+            Ok(c) => {
+                *cache = Some(c);
+                *versions_synced = false;
+            }
+            Err(e) => {
+                warn(event_tx, format!("Incremental update failed: {e}"));
+                return false;
+            }
+        }
     }
 
-    // Collect unique data directories to watch
-    let mut watch_dirs: Vec<PathBuf> = available
+    let Some(c) = cache.as_mut() else {
+        return false;
+    };
+
+    if !*versions_synced {
+        for provider in registry.all() {
+            let _ = c.sync_parser_version(provider.name(), provider.parser_version());
+        }
+        *versions_synced = true;
+    }
+
+    match incremental_update(registry, c, event_tx) {
+        Ok(changed) => changed,
+        Err(e) => {
+            *cache = None;
+            *versions_synced = false;
+            warn(event_tx, format!("Incremental update failed: {e}"));
+            false
+        }
+    }
+}
+
+fn run_watcher(event_tx: &mpsc::UnboundedSender<Event>, poll_interval: Duration) {
+    let registry = SourceSet::new();
+    let poll_interval = poll_interval.max(Duration::from_millis(250));
+
+    // Collect unique data directories to watch across all registered sources so
+    // directories created later still get picked up by periodic polling.
+    let mut watch_dirs: Vec<PathBuf> = registry
+        .all()
         .iter()
         .map(|s| s.data_dir())
         .filter(|d| d.exists())
@@ -57,117 +94,142 @@ fn run_watcher(event_tx: &mpsc::UnboundedSender<Event>) -> anyhow::Result<()> {
     watch_dirs.sort();
     watch_dirs.dedup();
 
-    if watch_dirs.is_empty() {
-        return Ok(());
-    }
+    // Keep one persistent Cache connection across polls so opening a writable
+    // cache does not repeat `verify_writable()` and bump `PRAGMA data_version`
+    // on the UI thread when no source files changed.
+    let mut cache: Option<cache::Cache> = None;
+    let mut versions_synced = false;
 
-    // Channel for debounced file events
     let (tx, rx) = std::sync::mpsc::channel();
-
-    // Create a debouncer with 500ms delay
-    let mut debouncer = new_debouncer(Duration::from_millis(500), tx)?;
-
-    // Watch each data directory recursively
-    for dir in &watch_dirs {
-        if let Err(e) = debouncer
-            .watcher()
-            .watch(dir, notify::RecursiveMode::Recursive)
-        {
-            warn(event_tx, format!("Could not watch {}: {e}", dir.display()));
+    let debouncer = if watch_dirs.is_empty() {
+        None
+    } else {
+        match new_debouncer(Duration::from_millis(500), tx) {
+            Ok(mut debouncer) => {
+                for dir in &watch_dirs {
+                    if let Err(e) = debouncer
+                        .watcher()
+                        .watch(dir, notify::RecursiveMode::Recursive)
+                    {
+                        warn(event_tx, format!("Could not watch {}: {e}", dir.display()));
+                    }
+                }
+                Some(debouncer)
+            }
+            Err(e) => {
+                warn(
+                    event_tx,
+                    format!("Filesystem watcher unavailable ({e}); falling back to polling"),
+                );
+                None
+            }
         }
+    };
+
+    if debouncer.is_none() {
+        while !event_tx.is_closed() {
+            std::thread::sleep(poll_interval);
+            if event_tx.is_closed() {
+                break;
+            }
+            if run_poll_cycle(&registry, &mut cache, &mut versions_synced, event_tx)
+                && event_tx.send(Event::DataChanged).is_err()
+            {
+                break;
+            }
+        }
+        return;
     }
 
-    // Process debounced events
+    // Process debounced events and wake on `poll_interval` to catch SQLite WAL
+    // writes or newly created source directories.
     loop {
-        match rx.recv() {
+        if event_tx.is_closed() {
+            break;
+        }
+        match rx.recv_timeout(poll_interval) {
             Ok(Ok(events)) => {
-                // Only process if there are actual file changes (not just metadata)
                 let has_changes = events
                     .iter()
                     .any(|e| matches!(e.kind, DebouncedEventKind::Any));
 
-                if has_changes {
-                    // Re-parse changed files and update the cache
-                    if let Err(e) = incremental_update(&registry, event_tx) {
-                        warn(event_tx, format!("Incremental update failed: {e}"));
-                    }
-
-                    // Notify the TUI
-                    if event_tx.send(Event::DataChanged).is_err() {
-                        // TUI has been dropped, stop watching
-                        break;
-                    }
+                if has_changes
+                    && run_poll_cycle(&registry, &mut cache, &mut versions_synced, event_tx)
+                    && event_tx.send(Event::DataChanged).is_err()
+                {
+                    break;
                 }
             }
             Ok(Err(errors)) => {
                 warn(event_tx, format!("Watch error: {errors}"));
             }
-            Err(_) => {
-                // Channel closed, debouncer dropped
-                break;
+            Err(RecvTimeoutError::Timeout) => {
+                if run_poll_cycle(&registry, &mut cache, &mut versions_synced, event_tx)
+                    && event_tx.send(Event::DataChanged).is_err()
+                {
+                    break;
+                }
             }
+            Err(RecvTimeoutError::Disconnected) => break,
         }
     }
-
-    Ok(())
 }
 
-/// Re-discover files, parse any that have changed, and update the cache.
-///
-/// This mirrors the logic in `main.rs::parse_with_cache` but is designed
-/// to run from a background thread. It only re-parses files whose
-/// modification time has changed since the last cache write.
+/// Re-discover files, parse any that have changed, and write them to the cache.
+/// Returns `Ok(true)` when at least one changed file was written.
 fn incremental_update(
     registry: &SourceSet,
+    cache: &mut cache::Cache,
     event_tx: &mpsc::UnboundedSender<Event>,
-) -> anyhow::Result<()> {
-    let mut cache = cache::Cache::open()?;
+) -> anyhow::Result<bool> {
     let cached_mtimes = cache.cached_file_mtimes()?;
+    let discovered = registry.discover_all();
 
-    let providers = registry.available();
-
-    // Discover all files and find changed ones.
-    // Use WAL-aware mtime for .db files.
+    let mut discovered_files = HashSet::new();
     let mut files_to_parse: Vec<(&dyn crate::source::Source, PathBuf, i64)> = Vec::new();
-    for provider in &providers {
-        for file in provider.discover_files() {
-            let mtime = cache::file_mtime_secs_for_db(&file).unwrap_or(0);
+    for (provider, files) in discovered {
+        for file in files {
             let file_key = file.display().to_string();
-            if cached_mtimes.get(&file_key) == Some(&mtime) {
-                continue;
+            let mtime = cache::file_mtime_secs_for_db(&file).unwrap_or(0);
+            let up_to_date = cached_mtimes.get(&file_key) == Some(&mtime);
+            discovered_files.insert(file_key);
+            if !up_to_date {
+                files_to_parse.push((provider, file, mtime));
             }
-            files_to_parse.push((*provider, file, mtime));
         }
     }
+
+    let _ = cache.mark_preserved(&discovered_files);
 
     if files_to_parse.is_empty() {
-        return Ok(());
+        return Ok(false);
     }
 
-    // Parse changed files and collect results
-    let mut parsed_files: Vec<(&std::path::Path, i64, Vec<crate::types::Record>)> = Vec::new();
+    let parsed_results: Vec<_> = files_to_parse
+        .par_iter()
+        .map(|(provider, file, mtime)| match provider.parse_file(file) {
+            Ok(entries) => Ok((
+                provider.name(),
+                file.as_path(),
+                *mtime,
+                dedup::deduplicate(entries),
+            )),
+            Err(e) => Err(format!("failed to parse {}: {e}", file.display())),
+        })
+        .collect();
 
-    for (provider, file, mtime) in &files_to_parse {
-        match provider.parse_file(file) {
-            Ok(entries) => {
-                // Don't apply pricing here — the cache stores raw source
-                // data. Pricing is applied at read time in
-                // load_records_from_cache(), matching the CLI path.
-                let entries = dedup::deduplicate(entries);
-                parsed_files.push((file.as_path(), *mtime, entries));
-            }
-            Err(e) => {
-                // Log but continue — don't let one bad file block others.
-                // This will be reported via Event::Warning by the caller.
-                warn(event_tx, format!("failed to parse {}: {e}", file.display()));
-            }
+    let mut parsed_files = Vec::new();
+    for res in parsed_results {
+        match res {
+            Ok(item) => parsed_files.push(item),
+            Err(msg) => warn(event_tx, msg),
         }
     }
 
-    // Write all results in a single transaction
-    if !parsed_files.is_empty() {
-        cache.write_entries(&parsed_files)?;
+    if parsed_files.is_empty() {
+        return Ok(false);
     }
 
-    Ok(())
+    cache.write_file_entries(&parsed_files)?;
+    Ok(true)
 }

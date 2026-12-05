@@ -1,11 +1,12 @@
+use std::borrow::Cow;
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use chrono::{DateTime, NaiveDate};
+use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
 use rusqlite::{params, types::Value, Connection, OpenFlags, Row};
-
-use std::borrow::Cow;
 
 use crate::dedup;
 use crate::paths;
@@ -13,6 +14,8 @@ use crate::types::Record;
 
 const DB_FILENAME: &str = "usage.db";
 const DEFAULT_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+
+static INITIALIZED_PATHS: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
 
 pub struct Cache {
     conn: Connection,
@@ -43,8 +46,16 @@ impl Cache {
     }
 
     fn open_writable_path(db_path: &Path, busy_timeout: Duration) -> crate::error::Result<Self> {
-        if let Some(parent) = db_path.parent() {
-            fs::create_dir_all(parent)?;
+        let already_initialized = INITIALIZED_PATHS
+            .get_or_init(|| Mutex::new(HashSet::new()))
+            .lock()
+            .is_ok_and(|set| set.contains(db_path))
+            && db_path.exists();
+
+        if !already_initialized {
+            if let Some(parent) = db_path.parent() {
+                fs::create_dir_all(parent)?;
+            }
         }
         let conn = Connection::open(db_path)?;
 
@@ -52,31 +63,46 @@ impl Cache {
         // encounter a lock held by another process (e.g. the watcher thread).
         conn.busy_timeout(busy_timeout)?;
 
-        // Configure PRAGMAs individually so each one is fully processed.
-        // PRAGMA journal_mode returns a result row — use pragma_update
-        // which handles this correctly in rusqlite.
-        conn.pragma_update(None, "journal_mode", "wal")?;
         conn.pragma_update(None, "synchronous", "normal")?;
         conn.pragma_update(None, "cache_size", -10_000_i32)?;
         conn.pragma_update(None, "temp_store", "memory")?;
         conn.pragma_update(None, "mmap_size", 268_435_456_i64)?;
 
-        // Verify WAL mode actually took effect
-        let mode: String = conn.pragma_query_value(None, "journal_mode", |row| row.get(0))?;
-        if mode != "wal" {
-            eprintln!(
-                "[tokemon] Warning: requested WAL journal mode but got '{mode}'; \
-                 writes may be slower"
-            );
+        let cache = Self { conn };
+        if !already_initialized {
+            cache.conn.pragma_update(None, "journal_mode", "wal")?;
+            let mode: String = cache
+                .conn
+                .pragma_query_value(None, "journal_mode", |row| row.get(0))?;
+            if mode != "wal" {
+                eprintln!(
+                    "[tokemon] Warning: requested WAL journal mode but got '{mode}'; \
+                     writes may be slower"
+                );
+            }
+            cache.init_schema()?;
+            if let Ok(mut set) = INITIALIZED_PATHS
+                .get_or_init(|| Mutex::new(HashSet::new()))
+                .lock()
+            {
+                set.insert(db_path.to_path_buf());
+            }
         }
 
-        let cache = Self { conn };
-        cache.init_schema()?;
-
-        // Verify writes actually work — a canary test.
+        // Verify writes actually work — a canary test (also enforces busy_timeout
+        // behavior when another writer holds BEGIN IMMEDIATE).
         cache.verify_writable()?;
 
         Ok(cache)
+    }
+
+    /// Return SQLite's `PRAGMA data_version` counter (changes whenever another
+    /// connection commits a write to this database).
+    pub fn data_version(&self) -> crate::error::Result<i64> {
+        let ver: i64 = self
+            .conn
+            .pragma_query_value(None, "data_version", |row| row.get(0))?;
+        Ok(ver)
     }
 
     fn open_read_only_path(db_path: &Path, busy_timeout: Duration) -> crate::error::Result<Self> {
@@ -157,6 +183,44 @@ impl Cache {
             [],
         )?;
 
+        self.conn.execute(
+            "CREATE TABLE IF NOT EXISTS source_files (
+                source_file TEXT PRIMARY KEY,
+                provider TEXT NOT NULL,
+                source_mtime INTEGER NOT NULL,
+                preserved INTEGER NOT NULL DEFAULT 0
+            )",
+            [],
+        )?;
+        self.conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_source_files_provider ON source_files(provider)",
+            [],
+        )?;
+
+        let backfilled: bool = self
+            .conn
+            .query_row(
+                "SELECT value FROM cache_meta WHERE key = 'source_files_backfilled'",
+                [],
+                |row| row.get::<_, String>(0),
+            )
+            .ok()
+            .as_deref()
+            == Some("1");
+        if !backfilled {
+            self.conn.execute(
+                "INSERT OR IGNORE INTO source_files (source_file, provider, source_mtime, preserved)
+                 SELECT source_file, MIN(provider), MAX(source_mtime), MIN(preserved)
+                 FROM usage_entries
+                 GROUP BY source_file",
+                [],
+            )?;
+            self.conn.execute(
+                "INSERT OR REPLACE INTO cache_meta (key, value) VALUES ('source_files_backfilled', '1')",
+                [],
+            )?;
+        }
+
         Ok(())
     }
 
@@ -187,9 +251,9 @@ impl Cache {
         &self,
     ) -> crate::error::Result<std::collections::HashMap<String, i64>> {
         let mut map = std::collections::HashMap::new();
-        let mut stmt = self.conn.prepare(
-            "SELECT source_file, MAX(source_mtime) FROM usage_entries GROUP BY source_file",
-        )?;
+        let mut stmt = self
+            .conn
+            .prepare("SELECT source_file, source_mtime FROM source_files")?;
         let rows = stmt.query_map([], |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
         })?;
@@ -327,6 +391,13 @@ impl Cache {
             ])?;
         }
 
+        let provider = entries.first().map_or("", |e| &*e.provider);
+        self.conn.execute(
+            "INSERT OR REPLACE INTO source_files (source_file, provider, source_mtime, preserved)
+             VALUES (?1, ?2, ?3, 0)",
+            params![path_str, provider, mtime_secs],
+        )?;
+
         Ok(())
     }
 
@@ -336,9 +407,38 @@ impl Cache {
     /// semantics. On success, also updates the discovery timestamp.
     ///
     /// Returns the total number of entries written.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn write_entries(
         &mut self,
         files: &[(&Path, i64, Vec<Record>)],
+    ) -> crate::error::Result<usize> {
+        let borrowed: Vec<(&str, &Path, i64, &[Record])> = files
+            .iter()
+            .map(|(path, mtime, entries)| {
+                let provider = entries.first().map_or("", |e| &*e.provider);
+                (provider, *path, *mtime, entries.as_slice())
+            })
+            .collect();
+        self.write_file_entries_slices(&borrowed)
+    }
+
+    /// Write entries for multiple files with explicit provider names in one
+    /// transaction, recording empty files in `source_files` so 0-record logs
+    /// are not re-parsed on every run.
+    pub fn write_file_entries(
+        &mut self,
+        files: &[(&str, &Path, i64, Vec<Record>)],
+    ) -> crate::error::Result<usize> {
+        let borrowed: Vec<(&str, &Path, i64, &[Record])> = files
+            .iter()
+            .map(|(provider, path, mtime, entries)| (*provider, *path, *mtime, entries.as_slice()))
+            .collect();
+        self.write_file_entries_slices(&borrowed)
+    }
+
+    fn write_file_entries_slices(
+        &mut self,
+        files: &[(&str, &Path, i64, &[Record])],
     ) -> crate::error::Result<usize> {
         if files.is_empty() {
             return Ok(0);
@@ -347,15 +447,14 @@ impl Cache {
         let tx = self.conn.transaction()?;
         let mut total = 0;
 
-        for (path, mtime, entries) in files {
-            let path_str = path.display().to_string();
-
-            tx.execute(
-                "DELETE FROM usage_entries WHERE source_file = ?1",
-                params![path_str],
+        {
+            let mut del_stmt =
+                tx.prepare_cached("DELETE FROM usage_entries WHERE source_file = ?1")?;
+            let mut sf_stmt = tx.prepare_cached(
+                "INSERT OR REPLACE INTO source_files (source_file, provider, source_mtime, preserved)
+                 VALUES (?1, ?2, ?3, 0)",
             )?;
-
-            let mut stmt = tx.prepare_cached(
+            let mut ins_stmt = tx.prepare_cached(
                 "INSERT INTO usage_entries (
                     provider, source_file, source_mtime, timestamp, model,
                     input_tokens, output_tokens, cache_read_tokens,
@@ -364,25 +463,36 @@ impl Cache {
                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
             )?;
 
-            for entry in entries {
-                stmt.execute(params![
-                    &*entry.provider,
-                    path_str,
-                    *mtime,
-                    entry.timestamp.to_rfc3339(),
-                    entry.model,
-                    entry.input_tokens,
-                    entry.output_tokens,
-                    entry.cache_read_tokens,
-                    entry.cache_creation_tokens,
-                    entry.thinking_tokens,
-                    entry.cost_usd,
-                    entry.message_id,
-                    entry.request_id,
-                    entry.session_id,
-                    Some(entry.dedup_key()),
-                ])?;
-                total += 1;
+            for &(provider, path, mtime, entries) in files {
+                let path_str = path.display().to_string();
+                del_stmt.execute(params![path_str])?;
+                let effective_provider = if provider.is_empty() {
+                    entries.first().map_or("", |e| &*e.provider)
+                } else {
+                    provider
+                };
+                sf_stmt.execute(params![path_str, effective_provider, mtime])?;
+
+                for entry in entries {
+                    ins_stmt.execute(params![
+                        &*entry.provider,
+                        path_str,
+                        mtime,
+                        entry.timestamp.to_rfc3339(),
+                        entry.model,
+                        entry.input_tokens,
+                        entry.output_tokens,
+                        entry.cache_read_tokens,
+                        entry.cache_creation_tokens,
+                        entry.thinking_tokens,
+                        entry.cost_usd,
+                        entry.message_id,
+                        entry.request_id,
+                        entry.session_id,
+                        Some(entry.dedup_key()),
+                    ])?;
+                    total += 1;
+                }
             }
         }
 
@@ -458,6 +568,10 @@ impl Cache {
             "UPDATE usage_entries SET source_mtime = -1 WHERE provider = ?1",
             params![provider],
         )?;
+        tx.execute(
+            "UPDATE source_files SET source_mtime = -1 WHERE provider = ?1",
+            params![provider],
+        )?;
         tx.execute("DELETE FROM cache_meta WHERE key = 'last_discovery_at'", [])?;
         tx.execute(
             "INSERT OR REPLACE INTO cache_meta (key, value) VALUES (?1, ?2)",
@@ -486,18 +600,19 @@ impl Cache {
         &self,
         discovered_files: &std::collections::HashSet<String>,
     ) -> crate::error::Result<()> {
-        // Get all distinct source files in the cache
-        let mut stmt = self
-            .conn
-            .prepare("SELECT DISTINCT source_file FROM usage_entries WHERE preserved = 0")?;
-        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
-
-        let mut skipped = 0u64;
         let mut cached_files = Vec::new();
-        for row in rows {
-            match row {
-                Ok(file) => cached_files.push(file),
-                Err(_) => skipped += 1,
+        let mut skipped = 0u64;
+        {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT source_file FROM source_files WHERE preserved = 0")?;
+            let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+
+            for row in rows {
+                match row {
+                    Ok(file) => cached_files.push(file),
+                    Err(_) => skipped += 1,
+                }
             }
         }
         if skipped > 0 {
@@ -505,14 +620,28 @@ impl Cache {
                 "[tokemon] Warning: skipped {skipped} cached rows while checking preserved files"
             );
         }
-        for file in &cached_files {
-            if !discovered_files.contains(file) {
-                self.conn.execute(
-                    "UPDATE usage_entries SET preserved = 1 WHERE source_file = ?1 AND preserved = 0",
-                    params![file],
-                )?;
+
+        let missing: Vec<&String> = cached_files
+            .iter()
+            .filter(|file| !discovered_files.contains(*file))
+            .collect();
+        if missing.is_empty() {
+            return Ok(());
+        }
+
+        let tx = self.conn.unchecked_transaction()?;
+        {
+            let mut upd_entries = tx.prepare_cached(
+                "UPDATE usage_entries SET preserved = 1 WHERE source_file = ?1 AND preserved = 0",
+            )?;
+            let mut upd_files =
+                tx.prepare_cached("UPDATE source_files SET preserved = 1 WHERE source_file = ?1")?;
+            for file in missing {
+                upd_entries.execute(params![file])?;
+                upd_files.execute(params![file])?;
             }
         }
+        tx.commit()?;
         Ok(())
     }
 
@@ -527,23 +656,27 @@ impl Cache {
     }
 
     /// Single source of truth for mapping a SQLite row to a Record.
-    /// Column order must match ENTRY_COLUMNS.
+    /// Column order must match `ENTRY_COLUMNS`.
     fn row_to_entry(row: &Row) -> rusqlite::Result<Record> {
-        let ts_str: String = row.get(1)?;
-        let timestamp = DateTime::parse_from_rfc3339(&ts_str)
-            .map(|dt| dt.to_utc())
-            .map_err(|e| {
-                rusqlite::Error::FromSqlConversionFailure(
-                    1,
-                    rusqlite::types::Type::Text,
-                    Box::new(e),
-                )
-            })?;
+        let provider = static_provider(row.get_ref(0)?.as_str()?);
+        let ts_str = row.get_ref(1)?.as_str()?;
+        let timestamp = if let Some(ts) = parse_rfc3339_utc_fast(ts_str) {
+            ts
+        } else {
+            DateTime::parse_from_rfc3339(ts_str)
+                .map(|dt| dt.to_utc())
+                .map_err(|e| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        1,
+                        rusqlite::types::Type::Text,
+                        Box::new(e),
+                    )
+                })?
+        };
 
-        let provider: String = row.get(0)?;
         Ok(Record {
             timestamp,
-            provider: Cow::Owned(provider),
+            provider,
             model: row.get(2)?,
             input_tokens: row.get::<_, i64>(3)?.max(0) as u64,
             output_tokens: row.get::<_, i64>(4)?.max(0) as u64,
@@ -556,6 +689,110 @@ impl Cache {
             session_id: row.get(11)?,
         })
     }
+}
+
+#[must_use]
+pub(crate) fn static_provider(raw: &str) -> Cow<'static, str> {
+    match raw {
+        "claude-code" => Cow::Borrowed("claude-code"),
+        "codex" => Cow::Borrowed("codex"),
+        "gemini" => Cow::Borrowed("gemini"),
+        "antigravity" => Cow::Borrowed("antigravity"),
+        "opencode" => Cow::Borrowed("opencode"),
+        "amp" => Cow::Borrowed("amp"),
+        "cline" => Cow::Borrowed("cline"),
+        "roo-code" => Cow::Borrowed("roo-code"),
+        "kilo-code" => Cow::Borrowed("kilo-code"),
+        "copilot" => Cow::Borrowed("copilot"),
+        "continue" => Cow::Borrowed("continue"),
+        "pi-agent" => Cow::Borrowed("pi-agent"),
+        "kimi" => Cow::Borrowed("kimi"),
+        "droid" => Cow::Borrowed("droid"),
+        "openclaw" => Cow::Borrowed("openclaw"),
+        "qwen" => Cow::Borrowed("qwen"),
+        "piebald" => Cow::Borrowed("piebald"),
+        "cursor" => Cow::Borrowed("cursor"),
+        other => Cow::Owned(other.to_string()),
+    }
+}
+
+/// Fast-path parser for canonical `DateTime<Utc>::to_rfc3339()` strings
+/// (`YYYY-MM-DDTHH:MM:SS[.frac](Z|+00:00)`), producing exact nanosecond parity
+/// with `DateTime::parse_from_rfc3339` without general-format overhead.
+#[must_use]
+fn parse_rfc3339_utc_fast(s: &str) -> Option<DateTime<Utc>> {
+    let b = s.as_bytes();
+    if b.len() < 20
+        || b[4] != b'-'
+        || b[7] != b'-'
+        || b[10] != b'T'
+        || b[13] != b':'
+        || b[16] != b':'
+    {
+        return None;
+    }
+
+    let year = parse_digits_i32(&b[0..4])?;
+    let month = parse_digits_u32(&b[5..7])?;
+    let day = parse_digits_u32(&b[8..10])?;
+    let hour = parse_digits_u32(&b[11..13])?;
+    let minute = parse_digits_u32(&b[14..16])?;
+    let second = parse_digits_u32(&b[17..19])?;
+
+    let (nanos, rest_idx) = if b[19] == b'.' {
+        let mut idx = 20;
+        let mut ns = 0u32;
+        let mut digits = 0u32;
+        while idx < b.len() && b[idx].is_ascii_digit() {
+            if digits >= 9 {
+                return None;
+            }
+            ns = ns * 10 + u32::from(b[idx] - b'0');
+            digits += 1;
+            idx += 1;
+        }
+        if digits == 0 {
+            return None;
+        }
+        while digits < 9 {
+            ns *= 10;
+            digits += 1;
+        }
+        (ns, idx)
+    } else {
+        (0, 19)
+    };
+
+    let suffix = &b[rest_idx..];
+    if suffix != b"Z" && suffix != b"+00:00" {
+        return None;
+    }
+
+    let date = NaiveDate::from_ymd_opt(year, month, day)?;
+    let time = chrono::NaiveTime::from_hms_nano_opt(hour, minute, second, nanos)?;
+    Some(NaiveDateTime::new(date, time).and_utc())
+}
+
+fn parse_digits_i32(bytes: &[u8]) -> Option<i32> {
+    let mut val = 0i32;
+    for &byte in bytes {
+        if !byte.is_ascii_digit() {
+            return None;
+        }
+        val = val * 10 + i32::from(byte - b'0');
+    }
+    Some(val)
+}
+
+fn parse_digits_u32(bytes: &[u8]) -> Option<u32> {
+    let mut val = 0u32;
+    for &byte in bytes {
+        if !byte.is_ascii_digit() {
+            return None;
+        }
+        val = val * 10 + u32::from(byte - b'0');
+    }
+    Some(val)
 }
 
 /// Get file modification time as seconds since epoch.
@@ -874,5 +1111,55 @@ mod tests {
 
         assert!(Cache::open_read_only_path(&path, Duration::from_millis(50)).is_err());
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn zero_record_files_are_recorded_in_source_files() {
+        let mut cache = test_cache();
+        let empty_path = Path::new("/tmp/empty-session.jsonl");
+        let files = vec![("codex", empty_path, 4242, Vec::new())];
+        assert_eq!(cache.write_file_entries(&files).unwrap(), 0);
+        let mtimes = cache.cached_file_mtimes().unwrap();
+        assert_eq!(mtimes.get("/tmp/empty-session.jsonl"), Some(&4242));
+
+        // Bumping parser version marks empty file stale in source_files too.
+        assert!(cache.sync_parser_version("codex", 2).unwrap());
+        let mtimes_after = cache.cached_file_mtimes().unwrap();
+        assert_eq!(mtimes_after.get("/tmp/empty-session.jsonl"), Some(&-1));
+    }
+
+    #[test]
+    fn fast_rfc3339_matches_chrono_exact_nanoseconds() {
+        let samples = [
+            "2026-02-20T10:00:00Z",
+            "2026-02-20T10:00:00+00:00",
+            "2026-02-20T10:00:00.5Z",
+            "2026-02-20T10:00:00.123456Z",
+            "2026-02-20T10:00:00.123456789+00:00",
+            "2024-02-29T23:59:59.000000001Z",
+        ];
+        for s in samples {
+            let expected = DateTime::parse_from_rfc3339(s).unwrap().to_utc();
+            assert_eq!(parse_rfc3339_utc_fast(s), Some(expected), "failed for {s}");
+        }
+        // Non-UTC offsets and invalid formats cleanly defer to fallback.
+        assert!(parse_rfc3339_utc_fast("2026-02-20T12:00:00+02:00").is_none());
+        assert!(parse_rfc3339_utc_fast("2026-02-20T10:00:00.Z").is_none());
+    }
+
+    #[test]
+    fn data_version_tracks_external_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("usage.db");
+        let mut writer = Cache::open_writable_path(&path, Duration::from_secs(1)).unwrap();
+        let reader = Cache::open_read_only_path(&path, Duration::from_secs(1)).unwrap();
+
+        let v0 = reader.data_version().unwrap();
+        let entries = vec![make_record("codex", "2026-02-20T10:00:00Z", None)];
+        writer
+            .write_file_entries(&[("codex", Path::new("/tmp/a.jsonl"), 100, entries)])
+            .unwrap();
+        let v1 = reader.data_version().unwrap();
+        assert_ne!(v0, v1);
     }
 }

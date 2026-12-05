@@ -25,7 +25,10 @@ pub fn render(frame: &mut Frame) {
     frame.render_widget(Clear, popup_area);
 
     let block = Block::default()
-        .title(Span::styled(" Help ", theme::header()))
+        .title(Span::styled(
+            concat!(" Help · tokemon v", env!("CARGO_PKG_VERSION"), " "),
+            theme::header(),
+        ))
         .borders(Borders::ALL)
         .border_style(theme::border().fg(theme::ACCENT))
         .style(theme::card());

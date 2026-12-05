@@ -83,45 +83,56 @@ async fn run_async(
     app.config_only = config_only;
     app.show_settings = config_only;
 
-    let mut events = EventHandler::new(
-        Duration::from_secs(tick_secs),
-        Duration::from_millis(1000 / RENDER_FPS),
-    );
+    let mut events = EventHandler::new(Duration::from_secs(tick_secs));
     events.start();
 
-    // Start the file watcher in the background.
-    // It will send Event::DataChanged when source files are modified.
+    // Start the file watcher / background poller thread.
+    // It will send Event::DataChanged when changed source files hit the cache.
     let event_tx = events.sender();
-    watcher::start(event_tx);
+    watcher::start(event_tx, Duration::from_secs(tick_secs));
+
+    // Render initial state immediately before waiting on events.
+    terminal.draw(|frame| {
+        views::dashboard::render(frame, &app);
+    })?;
+    app.dirty = false;
 
     // Main loop
-    let mut was_animating = false;
+    let mut was_animating = app.has_active_highlights();
     loop {
-        let Some(mut event) = events.next().await else {
-            break;
+        let next = if was_animating {
+            match tokio::time::timeout(Duration::from_millis(1000 / RENDER_FPS), events.next())
+                .await
+            {
+                Ok(Some(evt)) => Some(evt),
+                Ok(None) => break,
+                Err(_) => None,
+            }
+        } else {
+            match events.next().await {
+                Some(evt) => Some(evt),
+                None => break,
+            }
         };
 
-        loop {
-            match &event {
-                Event::Render => {} // render ticks don't mark state dirty
-                other => {
-                    if let Event::Resize(width, height) = other {
-                        terminal_area = Rect::new(0, 0, *width, *height);
-                    }
-                    app.handle_event(other, terminal_area);
+        if let Some(mut event) = next {
+            loop {
+                if let Event::Resize(width, height) = &event {
+                    terminal_area = Rect::new(0, 0, *width, *height);
                 }
-            }
+                app.handle_event(&event, terminal_area);
 
-            if app.should_quit {
-                break;
-            }
-
-            match events.try_next() {
-                Ok(next_event) => {
-                    event = next_event;
-                }
-                Err(_) => {
+                if app.should_quit {
                     break;
+                }
+
+                match events.try_next() {
+                    Ok(next_event) => {
+                        event = next_event;
+                    }
+                    Err(_) => {
+                        break;
+                    }
                 }
             }
         }

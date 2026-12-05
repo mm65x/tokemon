@@ -18,8 +18,6 @@ pub enum Event {
     Resize(u16, u16),
     /// Tick — time to poll for data updates.
     Tick,
-    /// Render — time to redraw the UI.
-    Render,
     /// The file watcher detected changes and updated the cache.
     DataChanged,
     /// A warning from the background watcher or data loading.
@@ -28,28 +26,21 @@ pub enum Event {
 }
 
 /// Drives the event loop, forwarding crossterm events and emitting periodic
-/// tick / render events through an `mpsc` channel.
+/// tick events through an `mpsc` channel.
 pub struct EventHandler {
     rx: mpsc::UnboundedReceiver<Event>,
     tx: mpsc::UnboundedSender<Event>,
     tick_rate: Duration,
-    render_rate: Duration,
 }
 
 impl EventHandler {
     /// Create a new event handler.
     ///
     /// * `tick_rate` — how often to emit `Event::Tick` (data poll interval).
-    /// * `render_rate` — how often to emit `Event::Render` (frame rate).
     #[must_use]
-    pub fn new(tick_rate: Duration, render_rate: Duration) -> Self {
+    pub fn new(tick_rate: Duration) -> Self {
         let (tx, rx) = mpsc::unbounded_channel();
-        Self {
-            rx,
-            tx,
-            tick_rate,
-            render_rate,
-        }
+        Self { rx, tx, tick_rate }
     }
 
     /// Get a clone of the sender for external use (e.g. file watcher, Phase 2).
@@ -60,19 +51,17 @@ impl EventHandler {
     }
 
     /// Start the background event loop. This spawns a tokio task that
-    /// reads crossterm events and emits tick/render events on intervals.
+    /// reads crossterm events and emits tick events on intervals.
     pub fn start(&self) {
         let tx = self.tx.clone();
         let tick_rate = self.tick_rate;
-        let render_rate = self.render_rate;
 
         tokio::spawn(async move {
             let mut crossterm_events = EventStream::new();
-            let mut tick_interval = tokio::time::interval(tick_rate);
-            let mut render_interval = tokio::time::interval(render_rate);
+            let mut tick_interval =
+                tokio::time::interval_at(tokio::time::Instant::now() + tick_rate, tick_rate);
 
             tick_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            render_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
             loop {
                 let event = tokio::select! {
@@ -87,10 +76,6 @@ impl EventHandler {
                     // Periodic tick for data refresh
                     _ = tick_interval.tick() => {
                         Some(Event::Tick)
-                    }
-                    // Periodic render
-                    _ = render_interval.tick() => {
-                        Some(Event::Render)
                     }
                 };
 

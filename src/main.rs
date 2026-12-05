@@ -31,6 +31,7 @@ mod source;
 mod timestamp;
 mod tui;
 mod types;
+mod update;
 
 use cache::Cache;
 use cli::{Cli, Commands, Frequency, OutputFormat, SourceCommands};
@@ -58,6 +59,21 @@ fn main() -> anyhow::Result<()> {
         Commands::Sessions { top } => cmd_sessions(&cli, &config, *top),
         Commands::Prune { before } => cmd_prune(*before),
         Commands::Mcp => mcp::run(&cli, &config),
+        Commands::Update {
+            check,
+            version,
+            prerelease,
+            force,
+            allow_unverified,
+        } => update::run(&update::UpdateOptions {
+            check: *check,
+            version: version.clone(),
+            prerelease: *prerelease,
+            force: *force,
+            allow_unverified: *allow_unverified,
+            json: cli.json,
+            offline: cli.offline || config.offline,
+        }),
         Commands::Top { view, interval } => {
             let (effective_config, tick, offline) = resolve_top_config(&cli, &config, *interval);
             tui::run(&effective_config, view, tick, offline)

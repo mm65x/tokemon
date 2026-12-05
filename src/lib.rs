@@ -35,3 +35,4 @@ pub mod rollup;
 pub mod source;
 pub mod timestamp;
 pub mod types;
+pub mod update;

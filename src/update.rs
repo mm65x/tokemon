@@ -759,7 +759,7 @@ fn extract_zip_binary(archive_bytes: &[u8], dest: &Path) -> anyhow::Result<()> {
         if file.is_dir() {
             continue;
         }
-        let Some(safe_path) = file.enclosed_name().map(Path::to_path_buf) else {
+        let Some(safe_path) = file.enclosed_name() else {
             bail!("ZIP archive contains unsafe entry path");
         };
         if is_safe_single_binary_path(&safe_path, "tokemon.exe") {

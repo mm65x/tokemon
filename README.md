@@ -171,6 +171,7 @@ Commands:
   discover     List auto-detected providers
   init         Generate default config file
   prune        Delete old preserved data from the cache
+  update       Check for or install the latest tokemon release (`--check`, `--version`, `--force`)
   mcp          Start MCP (Model Context Protocol) server over stdio
 
 Options:

@@ -181,6 +181,24 @@ pub enum Commands {
     },
     /// Start MCP (Model Context Protocol) server over stdio
     Mcp,
+    /// Check for or install the latest tokemon release
+    Update {
+        /// Check for available updates without installing
+        #[arg(long)]
+        check: bool,
+        /// Install a specific version (e.g. 0.5.0)
+        #[arg(long)]
+        version: Option<String>,
+        /// Include pre-release versions
+        #[arg(long)]
+        prerelease: bool,
+        /// Reinstall even if already on the target or newer version, or override install-path guard
+        #[arg(long)]
+        force: bool,
+        /// Allow installing a release that does not publish SHA256SUMS.txt
+        #[arg(long)]
+        allow_unverified: bool,
+    },
     /// Live monitoring dashboard
     Top {
         /// Initial view: today, week, or month

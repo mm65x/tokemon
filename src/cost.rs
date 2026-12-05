@@ -1,9 +1,10 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::sync::OnceLock;
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::error::{Result, TokemonError};
 use crate::paths;
@@ -12,20 +13,49 @@ use crate::types::Record;
 const PRICING_URL: &str =
     "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json";
 const CACHE_TTL_SECS: u64 = 3600; // 1 hour
+const COMPACT_PRICING_FILENAME: &str = "pricing_compact.json";
+const COMPACT_FORMAT_VERSION: u32 = 1;
 const PRICING_OVERRIDE_FILENAME: &str = "pricing_override.json";
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct ModelPricing {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input_cost_per_token: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_cost_per_token: Option<f64>,
-    #[serde(alias = "cache_read_input_token_cost")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        alias = "cache_read_input_token_cost"
+    )]
     pub cache_read_cost: Option<f64>,
-    #[serde(alias = "cache_creation_input_token_cost")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        alias = "cache_creation_input_token_cost"
+    )]
     pub cache_creation_cost: Option<f64>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+struct CompactPricingCache {
+    version: u32,
+    source_mtime_secs: u64,
+    source_mtime_nanos: u32,
+    source_len: u64,
+    models: HashMap<String, ModelPricing>,
+}
+
+struct PrefixEntry {
+    key: String,
+    normalized_key: String,
+    key_route: Option<&'static str>,
+    pricing: ModelPricing,
 }
 
 pub struct PricingEngine {
     models: HashMap<String, ModelPricing>,
+    prefix_index: OnceLock<Vec<PrefixEntry>>,
 }
 
 impl PricingEngine {
@@ -46,15 +76,16 @@ impl PricingEngine {
 
     fn load_base(offline: bool) -> Result<Self> {
         let cache_path = Self::cache_path();
+        let compact_path = Self::compact_cache_path();
 
         // Check if cache is fresh
-        if let Some(data) = Self::read_cache(&cache_path) {
-            return Self::parse_pricing(&data);
+        if Self::is_cache_fresh(&cache_path) {
+            return Self::load_cached_or_parse(&cache_path, &compact_path);
         }
 
         if offline {
-            if let Some(data) = Self::read_stale_cache(&cache_path) {
-                if let Ok(engine) = Self::parse_pricing(&data) {
+            if cache_path.exists() {
+                if let Ok(engine) = Self::load_cached_or_parse(&cache_path, &compact_path) {
                     return Ok(engine);
                 }
                 eprintln!("[tokemon] Warning: cached pricing data corrupt; no base prices loaded");
@@ -63,9 +94,7 @@ impl PricingEngine {
                 "[tokemon] Warning: no cached pricing data and --offline specified; \
                  no base prices loaded"
             );
-            return Ok(Self {
-                models: HashMap::new(),
-            });
+            return Ok(Self::empty());
         }
 
         // Fetch from remote
@@ -77,13 +106,17 @@ impl PricingEngine {
                         if let Some(parent) = cache_path.parent() {
                             let _ = fs::create_dir_all(parent);
                         }
-                        let _ = fs::write(&cache_path, &data);
+                        if fs::write(&cache_path, &data).is_ok() {
+                            Self::write_compact_cache(&cache_path, &compact_path, &engine.models);
+                        }
                         Ok(engine)
                     }
                     Err(e) => {
                         // Fall back to stale cache if available
-                        if let Some(data) = Self::read_stale_cache(&cache_path) {
-                            if let Ok(engine) = Self::parse_pricing(&data) {
+                        if cache_path.exists() {
+                            if let Ok(engine) =
+                                Self::load_cached_or_parse(&cache_path, &compact_path)
+                            {
                                 eprintln!(
                                     "[tokemon] Warning: failed to parse remote pricing: {e}; using cached prices"
                                 );
@@ -94,16 +127,14 @@ impl PricingEngine {
                             "[tokemon] Warning: failed to parse remote pricing: {e}; \
                              no base prices loaded"
                         );
-                        Ok(Self {
-                            models: HashMap::new(),
-                        })
+                        Ok(Self::empty())
                     }
                 }
             }
             Err(e) => {
                 // Fall back to stale cache if available
-                if let Some(data) = Self::read_stale_cache(&cache_path) {
-                    if let Ok(engine) = Self::parse_pricing(&data) {
+                if cache_path.exists() {
+                    if let Ok(engine) = Self::load_cached_or_parse(&cache_path, &compact_path) {
                         eprintln!(
                             "[tokemon] Warning: failed to fetch pricing: {e}; using cached prices"
                         );
@@ -111,10 +142,15 @@ impl PricingEngine {
                     }
                 }
                 eprintln!("[tokemon] Warning: failed to fetch pricing: {e}; no base prices loaded");
-                Ok(Self {
-                    models: HashMap::new(),
-                })
+                Ok(Self::empty())
             }
+        }
+    }
+
+    fn empty() -> Self {
+        Self {
+            models: HashMap::new(),
+            prefix_index: OnceLock::new(),
         }
     }
 
@@ -185,20 +221,32 @@ impl PricingEngine {
             }
         }
 
-        // Fall back to a deterministic longest-prefix match. Provider rank
-        // breaks ties so an explicit route cannot select another provider's
-        // otherwise-equivalent entry.
-        let mut matches: Vec<(&str, &ModelPricing, usize, usize)> = self
-            .models
+        // Fall back to a deterministic longest-prefix match using cached normalized
+        // keys. Provider rank breaks ties so an explicit route cannot select
+        // another provider's otherwise-equivalent entry.
+        let index = self.prefix_index.get_or_init(|| {
+            self.models
+                .iter()
+                .map(|(key, pricing)| {
+                    let (key_route, plain_key) = split_pricing_route(key);
+                    PrefixEntry {
+                        key: key.clone(),
+                        normalized_key: normalize_model_name(plain_key),
+                        key_route,
+                        pricing: pricing.clone(),
+                    }
+                })
+                .collect()
+        });
+
+        let mut matches: Vec<(&str, &ModelPricing, usize, usize)> = index
             .iter()
-            .filter_map(|(key, pricing)| {
-                let (key_route, plain_key) = split_pricing_route(key);
-                let normalized_key = normalize_model_name(plain_key);
-                model_prefix_matches(&normalized, &normalized_key).then_some((
-                    key.as_str(),
-                    pricing,
-                    normalized_key.len(),
-                    provider_rank(route, &normalized, key_route),
+            .filter_map(|entry| {
+                model_prefix_matches(&normalized, &entry.normalized_key).then_some((
+                    entry.key.as_str(),
+                    &entry.pricing,
+                    entry.normalized_key.len(),
+                    provider_rank(route, &normalized, entry.key_route),
                 ))
             })
             .collect();
@@ -212,6 +260,10 @@ impl PricingEngine {
 
     fn cache_path() -> PathBuf {
         paths::cache_dir().join("pricing.json")
+    }
+
+    fn compact_cache_path() -> PathBuf {
+        paths::cache_dir().join(COMPACT_PRICING_FILENAME)
     }
 
     fn override_path() -> PathBuf {
@@ -249,21 +301,67 @@ impl PricingEngine {
                 self.models.insert(model, override_pricing);
             }
         }
+        self.prefix_index.take();
     }
 
-    fn read_cache(path: &Path) -> Option<String> {
+    fn is_cache_fresh(path: &Path) -> bool {
         fs::metadata(path)
-            .ok()?
-            .modified()
             .ok()
+            .and_then(|meta| meta.modified().ok())
             .and_then(|modified| SystemTime::now().duration_since(modified).ok())
-            .filter(|age| age.as_secs() <= CACHE_TTL_SECS)
-            .and_then(|_| fs::read_to_string(path).ok())
+            .is_some_and(|age| age.as_secs() <= CACHE_TTL_SECS)
     }
 
-    /// Read cache regardless of age — used as fallback when remote fetch fails.
-    fn read_stale_cache(path: &Path) -> Option<String> {
-        fs::read_to_string(path).ok()
+    fn file_stamp(path: &Path) -> Option<(u64, u32, u64)> {
+        let meta = fs::metadata(path).ok()?;
+        let modified = meta.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;
+        Some((modified.as_secs(), modified.subsec_nanos(), meta.len()))
+    }
+
+    fn load_cached_or_parse(cache_path: &Path, compact_path: &Path) -> Result<Self> {
+        if let Some((secs, nanos, len)) = Self::file_stamp(cache_path) {
+            if let Ok(compact_data) = fs::read_to_string(compact_path) {
+                if let Ok(compact) = serde_json::from_str::<CompactPricingCache>(&compact_data) {
+                    if compact.version == COMPACT_FORMAT_VERSION
+                        && compact.source_mtime_secs == secs
+                        && compact.source_mtime_nanos == nanos
+                        && compact.source_len == len
+                    {
+                        return Ok(Self {
+                            models: compact.models,
+                            prefix_index: OnceLock::new(),
+                        });
+                    }
+                }
+            }
+        }
+
+        let raw = fs::read_to_string(cache_path)?;
+        let engine = Self::parse_pricing(&raw)?;
+        Self::write_compact_cache(cache_path, compact_path, &engine.models);
+        Ok(engine)
+    }
+
+    fn write_compact_cache(
+        cache_path: &Path,
+        compact_path: &Path,
+        models: &HashMap<String, ModelPricing>,
+    ) {
+        let Some((source_mtime_secs, source_mtime_nanos, source_len)) =
+            Self::file_stamp(cache_path)
+        else {
+            return;
+        };
+        let compact = CompactPricingCache {
+            version: COMPACT_FORMAT_VERSION,
+            source_mtime_secs,
+            source_mtime_nanos,
+            source_len,
+            models: models.clone(),
+        };
+        if let Ok(encoded) = serde_json::to_string(&compact) {
+            let _ = fs::write(compact_path, encoded);
+        }
     }
 
     fn fetch_remote() -> Result<String> {
@@ -285,7 +383,10 @@ impl PricingEngine {
     fn parse_pricing(data: &str) -> Result<Self> {
         let models: HashMap<String, ModelPricing> = serde_json::from_str(data)
             .map_err(|e| TokemonError::Pricing(format!("failed to parse pricing JSON: {e}")))?;
-        Ok(Self { models })
+        Ok(Self {
+            models,
+            prefix_index: OnceLock::new(),
+        })
     }
 }
 
@@ -314,7 +415,7 @@ fn normalize_model_name(model: &str) -> String {
 
 const PRICING_PROVIDERS: [&str; 4] = ["anthropic", "openai", "google", "vertex_ai"];
 
-fn split_pricing_route(model: &str) -> (Option<&str>, &str) {
+fn split_pricing_route(model: &str) -> (Option<&'static str>, &str) {
     let route =
         (model.starts_with("vertexai.") || model.starts_with("vertex_ai/")).then_some("vertex_ai");
     (route, crate::display::strip_routing_prefix(model))
@@ -471,6 +572,7 @@ mod tests {
 
         let empty = PricingEngine {
             models: HashMap::new(),
+            prefix_index: OnceLock::new(),
         };
         assert!(!empty.has_prices());
     }
@@ -824,5 +926,48 @@ mod tests {
             Some(expected_cost),
             "record with cost_usd=None should be priced"
         );
+    }
+
+    #[test]
+    fn compact_pricing_cache_preserves_lookup_and_invalidates_on_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache_path = dir.path().join("pricing.json");
+        let compact_path = dir.path().join("pricing_compact.json");
+
+        fs::write(&cache_path, DUMMY_JSON).unwrap();
+        let first = PricingEngine::load_cached_or_parse(&cache_path, &compact_path).unwrap();
+        assert!(compact_path.exists());
+        assert_eq!(
+            first
+                .find_pricing("claude-3-5-sonnet")
+                .unwrap()
+                .input_cost_per_token,
+            Some(0.003)
+        );
+
+        // Overwrite pricing.json cleanly and verify compact cache invalidates instead of
+        // serving stale entries, while reusing fast path when unchanged.
+        let reloaded = PricingEngine::load_cached_or_parse(&cache_path, &compact_path).unwrap();
+        assert_eq!(
+            reloaded
+                .find_pricing("model-a")
+                .unwrap()
+                .input_cost_per_token,
+            Some(0.001)
+        );
+
+        let updated_json = r#"{
+            "model-a": { "input_cost_per_token": 0.009, "output_cost_per_token": 0.018 }
+        }"#;
+        fs::write(&cache_path, updated_json).unwrap();
+        let refreshed = PricingEngine::load_cached_or_parse(&cache_path, &compact_path).unwrap();
+        assert_eq!(
+            refreshed
+                .find_pricing("model-a")
+                .unwrap()
+                .input_cost_per_token,
+            Some(0.009)
+        );
+        assert!(refreshed.find_pricing("gpt-4o-mini").is_none());
     }
 }

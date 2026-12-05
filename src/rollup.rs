@@ -1,74 +1,107 @@
 use std::collections::{BTreeMap, HashMap};
 
-use chrono::{Datelike, NaiveDate};
+use chrono::{DateTime, Datelike, NaiveDate, Utc};
 
 use crate::config::TimezoneMode;
 use crate::display;
 use crate::timestamp;
 use crate::types::{GroupBy, ModelUsage, PeriodSummary, Record, SessionSummary};
 
+fn daily_bucket(date: NaiveDate) -> NaiveDate {
+    date
+}
+
+fn daily_label(date: NaiveDate) -> String {
+    date.format("%Y-%m-%d").to_string()
+}
+
+fn weekly_bucket(date: NaiveDate) -> NaiveDate {
+    let iso = date.iso_week();
+    // Use Monday of the ISO week as the representative date
+    NaiveDate::from_isoywd_opt(iso.year(), iso.week(), chrono::Weekday::Mon).unwrap_or(date)
+}
+
+fn weekly_label(monday: NaiveDate) -> String {
+    let iso = monday.iso_week();
+    let sunday = monday + chrono::Duration::days(6);
+    format!(
+        "{}-W{:02} ({} - {})",
+        iso.year(),
+        iso.week(),
+        monday.format("%b %d"),
+        sunday.format("%b %d")
+    )
+}
+
+fn monthly_bucket(date: NaiveDate) -> NaiveDate {
+    NaiveDate::from_ymd_opt(date.year(), date.month(), 1).unwrap_or(date)
+}
+
+fn monthly_label(first: NaiveDate) -> String {
+    first.format("%B %Y").to_string()
+}
+
 /// Group entries by date in `Utc`, then by model within each date.
 #[allow(dead_code)]
+#[must_use]
 pub fn aggregate_daily(entries: &[Record]) -> Vec<PeriodSummary> {
     aggregate_daily_in(entries, TimezoneMode::Utc)
 }
 
 /// Group entries by date in `tz`, then by model within each date.
+#[must_use]
 pub fn aggregate_daily_in(entries: &[Record], tz: TimezoneMode) -> Vec<PeriodSummary> {
-    let grouped = group_by_date(entries, |e| {
-        let date = timestamp::date_for(e.timestamp, tz);
-        (date, date.format("%Y-%m-%d").to_string())
-    });
-    build_summaries(grouped)
+    aggregate_periods_iter(entries.iter(), tz, daily_bucket, daily_label)
+}
+
+/// Group borrowed record references by date in `tz`, then by model within each date.
+#[must_use]
+pub fn aggregate_daily_refs_in(entries: &[&Record], tz: TimezoneMode) -> Vec<PeriodSummary> {
+    aggregate_periods_iter(entries.iter().copied(), tz, daily_bucket, daily_label)
 }
 
 /// Group entries by ISO week in `Utc`.
 #[allow(dead_code)]
+#[must_use]
 pub fn aggregate_weekly(entries: &[Record]) -> Vec<PeriodSummary> {
     aggregate_weekly_in(entries, TimezoneMode::Utc)
 }
 
 /// Group entries by ISO week in `tz`.
+#[must_use]
 pub fn aggregate_weekly_in(entries: &[Record], tz: TimezoneMode) -> Vec<PeriodSummary> {
-    let grouped = group_by_date(entries, |e| {
-        let date = timestamp::date_for(e.timestamp, tz);
-        let iso = date.iso_week();
-        let year = iso.year();
-        let week = iso.week();
-        // Use Monday of the ISO week as the representative date
-        let monday = NaiveDate::from_isoywd_opt(year, week, chrono::Weekday::Mon).unwrap_or(date);
-        let sunday = monday + chrono::Duration::days(6);
-        let label = format!(
-            "{}-W{:02} ({} - {})",
-            year,
-            week,
-            monday.format("%b %d"),
-            sunday.format("%b %d")
-        );
-        (monday, label)
-    });
-    build_summaries(grouped)
+    aggregate_periods_iter(entries.iter(), tz, weekly_bucket, weekly_label)
+}
+
+/// Group borrowed record references by ISO week in `tz`.
+#[must_use]
+pub fn aggregate_weekly_refs_in(entries: &[&Record], tz: TimezoneMode) -> Vec<PeriodSummary> {
+    aggregate_periods_iter(entries.iter().copied(), tz, weekly_bucket, weekly_label)
 }
 
 /// Group entries by month in `Utc`.
 #[allow(dead_code)]
+#[must_use]
 pub fn aggregate_monthly(entries: &[Record]) -> Vec<PeriodSummary> {
     aggregate_monthly_in(entries, TimezoneMode::Utc)
 }
 
 /// Group entries by month in `tz`.
+#[must_use]
 pub fn aggregate_monthly_in(entries: &[Record], tz: TimezoneMode) -> Vec<PeriodSummary> {
-    let grouped = group_by_date(entries, |e| {
-        let date = timestamp::date_for(e.timestamp, tz);
-        let first = NaiveDate::from_ymd_opt(date.year(), date.month(), 1).unwrap_or(date);
-        let label = date.format("%B %Y").to_string();
-        (first, label)
-    });
-    build_summaries(grouped)
+    aggregate_periods_iter(entries.iter(), tz, monthly_bucket, monthly_label)
+}
+
+/// Group borrowed record references by month in `tz`.
+#[allow(dead_code)]
+#[must_use]
+pub fn aggregate_monthly_refs_in(entries: &[&Record], tz: TimezoneMode) -> Vec<PeriodSummary> {
+    aggregate_periods_iter(entries.iter().copied(), tz, monthly_bucket, monthly_label)
 }
 
 /// Apply date range filter in `Utc`.
 #[allow(dead_code)]
+#[must_use]
 pub fn filter_by_date(
     entries: Vec<Record>,
     since: Option<NaiveDate>,
@@ -78,6 +111,7 @@ pub fn filter_by_date(
 }
 
 /// Apply date range filter in `tz`.
+#[must_use]
 pub fn filter_by_date_in(
     entries: Vec<Record>,
     since: Option<NaiveDate>,
@@ -95,69 +129,100 @@ pub fn filter_by_date_in(
 
 /// Group entries by session_id, compute totals per session in `Utc`.
 #[allow(dead_code)]
+#[must_use]
 pub fn aggregate_by_session(entries: &[Record]) -> Vec<SessionSummary> {
     aggregate_by_session_in(entries, TimezoneMode::Utc)
 }
 
 /// Group entries by session_id, compute totals per session in `tz`.
+#[must_use]
 pub fn aggregate_by_session_in(entries: &[Record], tz: TimezoneMode) -> Vec<SessionSummary> {
-    let mut grouped: HashMap<&str, Vec<&Record>> = HashMap::new();
+    aggregate_by_session_iter(entries.iter(), tz)
+}
 
-    for entry in entries {
-        if let Some(ref sid) = entry.session_id {
-            grouped.entry(sid.as_str()).or_default().push(entry);
+/// Group borrowed record references by session_id, compute totals per session in `tz`.
+#[must_use]
+pub fn aggregate_by_session_refs_in(entries: &[&Record], tz: TimezoneMode) -> Vec<SessionSummary> {
+    aggregate_by_session_iter(entries.iter().copied(), tz)
+}
+
+struct SessionAccum<'a> {
+    input_tokens: u64,
+    output_tokens: u64,
+    cache_read_tokens: u64,
+    cache_creation_tokens: u64,
+    thinking_tokens: u64,
+    cost: f64,
+    model_tokens: HashMap<&'a str, u64>,
+    earliest: DateTime<Utc>,
+    client: &'a str,
+}
+
+fn aggregate_by_session_iter<'a, I>(entries: I, tz: TimezoneMode) -> Vec<SessionSummary>
+where
+    I: IntoIterator<Item = &'a Record>,
+{
+    let mut grouped: HashMap<&'a str, SessionAccum<'a>> = HashMap::new();
+
+    for r in entries {
+        let Some(ref sid) = r.session_id else {
+            continue;
+        };
+        let acc = grouped.entry(sid.as_str()).or_insert_with(|| SessionAccum {
+            input_tokens: 0,
+            output_tokens: 0,
+            cache_read_tokens: 0,
+            cache_creation_tokens: 0,
+            thinking_tokens: 0,
+            cost: 0.0,
+            model_tokens: HashMap::new(),
+            earliest: r.timestamp,
+            client: r.provider.as_ref(),
+        });
+
+        acc.input_tokens += r.input_tokens;
+        acc.output_tokens += r.output_tokens;
+        acc.cache_read_tokens += r.cache_read_tokens;
+        acc.cache_creation_tokens += r.cache_creation_tokens;
+        acc.thinking_tokens += r.thinking_tokens;
+        acc.cost += r.cost_usd.unwrap_or(0.0);
+
+        let model = r.model.as_deref().unwrap_or("unknown");
+        *acc.model_tokens.entry(model).or_default() += r.total_tokens();
+
+        if r.timestamp < acc.earliest {
+            acc.earliest = r.timestamp;
+            acc.client = r.provider.as_ref();
         }
     }
 
     let mut sessions: Vec<SessionSummary> = grouped
         .into_iter()
-        .map(|(sid, records)| {
-            let mut input = 0u64;
-            let mut output = 0u64;
-            let mut cache_read = 0u64;
-            let mut cache_creation = 0u64;
-            let mut thinking = 0u64;
-            let mut cost = 0.0f64;
-            let mut model_tokens: HashMap<&str, u64> = HashMap::new();
-            let mut earliest = records[0].timestamp;
-            let mut client: &str = &records[0].provider;
+        .map(|(sid, acc)| {
+            let total = acc.input_tokens
+                + acc.output_tokens
+                + acc.cache_read_tokens
+                + acc.cache_creation_tokens
+                + acc.thinking_tokens;
 
-            for r in &records {
-                input += r.input_tokens;
-                output += r.output_tokens;
-                cache_read += r.cache_read_tokens;
-                cache_creation += r.cache_creation_tokens;
-                thinking += r.thinking_tokens;
-                cost += r.cost_usd.unwrap_or(0.0);
-
-                let model = r.model.as_deref().unwrap_or("unknown");
-                *model_tokens.entry(model).or_default() += r.total_tokens();
-
-                if r.timestamp < earliest {
-                    earliest = r.timestamp;
-                    client = &r.provider;
-                }
-            }
-
-            let total = input + output + cache_read + cache_creation + thinking;
-
-            let dominant_model = model_tokens
+            let dominant_model = acc
+                .model_tokens
                 .into_iter()
                 .max_by_key(|(_, tokens)| *tokens)
                 .map_or("unknown", |(m, _)| m);
 
             SessionSummary {
                 session_id: sid.to_string(),
-                date: timestamp::date_for(earliest, tz),
-                client: display::display_client(client).into_owned(),
+                date: timestamp::date_for(acc.earliest, tz),
+                client: display::display_client(acc.client).into_owned(),
                 dominant_model: display::display_model(dominant_model),
-                input_tokens: input,
-                output_tokens: output,
-                cache_read_tokens: cache_read,
-                cache_creation_tokens: cache_creation,
-                thinking_tokens: thinking,
+                input_tokens: acc.input_tokens,
+                output_tokens: acc.output_tokens,
+                cache_read_tokens: acc.cache_read_tokens,
+                cache_creation_tokens: acc.cache_creation_tokens,
+                thinking_tokens: acc.thinking_tokens,
                 total_tokens: total,
-                cost,
+                cost: acc.cost,
             }
         })
         .collect();
@@ -170,22 +235,6 @@ pub fn aggregate_by_session_in(entries: &[Record], tz: TimezoneMode) -> Vec<Sess
             .then_with(|| a.session_id.cmp(&b.session_id))
     });
     sessions
-}
-
-fn group_by_date<F>(entries: &[Record], key_fn: F) -> BTreeMap<NaiveDate, (String, Vec<&Record>)>
-where
-    F: Fn(&Record) -> (NaiveDate, String),
-{
-    let mut grouped: BTreeMap<NaiveDate, (String, Vec<&Record>)> = BTreeMap::new();
-    for entry in entries {
-        let (date, label) = key_fn(entry);
-        grouped
-            .entry(date)
-            .or_insert_with(|| (label, Vec::new()))
-            .1
-            .push(entry);
-    }
-    grouped
 }
 
 /// Aggregate `PeriodSummary` model usages into a flat `Vec<ModelUsage>`
@@ -249,62 +298,96 @@ pub fn merge_model_usages(base: &[ModelUsage], window: &[ModelUsage]) -> Vec<Mod
     map.into_values().collect()
 }
 
-fn build_summaries(grouped: BTreeMap<NaiveDate, (String, Vec<&Record>)>) -> Vec<PeriodSummary> {
-    let mut summaries = Vec::new();
+struct PeriodAccum<'a> {
+    label: String,
+    model_map: HashMap<(&'a str, usize), ModelUsage>,
+}
 
-    for (date, (label, entries)) in grouped {
+fn aggregate_periods_iter<'a, I, B, L>(
+    entries: I,
+    tz: TimezoneMode,
+    bucket_fn: B,
+    label_fn: L,
+) -> Vec<PeriodSummary>
+where
+    I: IntoIterator<Item = &'a Record>,
+    B: Fn(NaiveDate) -> NaiveDate,
+    L: Fn(NaiveDate) -> String,
+{
+    let mut raw_to_norm_id: HashMap<&'a str, usize> = HashMap::new();
+    let mut norm_to_id: HashMap<String, usize> = HashMap::new();
+    let mut norms: Vec<String> = Vec::new();
+    let mut grouped: BTreeMap<NaiveDate, PeriodAccum<'a>> = BTreeMap::new();
+
+    for entry in entries {
+        let date = timestamp::date_for(entry.timestamp, tz);
+        let bucket = bucket_fn(date);
+        let period = grouped.entry(bucket).or_insert_with(|| PeriodAccum {
+            label: label_fn(bucket),
+            model_map: HashMap::new(),
+        });
+
+        let raw_model = entry.model.as_deref().unwrap_or("unknown");
+        let norm_id = *raw_to_norm_id.entry(raw_model).or_insert_with(|| {
+            let norm = display::normalize_model(raw_model);
+            if let Some(&id) = norm_to_id.get(&norm) {
+                id
+            } else {
+                let id = norms.len();
+                norm_to_id.insert(norm.clone(), id);
+                norms.push(norm);
+                id
+            }
+        });
+
         // Key by (provider, normalized_model) so the same model used via
         // different routing prefixes (e.g., "vertexai.claude-opus-4-6"
         // from OpenCode vs "claude-opus-4-6" from Claude Code) still
         // aggregates as separate rows per client, but doesn't create
         // duplicate model entries within the same client.
-        let mut model_map: HashMap<(String, String), ModelUsage> = HashMap::new();
-
-        for entry in &entries {
-            let raw_model = entry.model.as_deref().unwrap_or("unknown");
-            let norm = display::normalize_model(raw_model);
-            let key = (entry.provider.to_string(), norm.clone());
-
-            let mu = model_map.entry(key).or_insert_with(|| ModelUsage {
-                model: norm,
+        let provider: &'a str = entry.provider.as_ref();
+        let mu = period
+            .model_map
+            .entry((provider, norm_id))
+            .or_insert_with(|| ModelUsage {
+                model: norms[norm_id].clone(),
                 raw_model: raw_model.to_string(),
-                provider: entry.provider.to_string(),
+                provider: provider.to_string(),
                 ..Default::default()
             });
 
-            mu.accumulate(&ModelUsage {
-                input_tokens: entry.input_tokens,
-                output_tokens: entry.output_tokens,
-                cache_read_tokens: entry.cache_read_tokens,
-                cache_creation_tokens: entry.cache_creation_tokens,
-                thinking_tokens: entry.thinking_tokens,
-                cost_usd: entry.cost_usd.unwrap_or(0.0),
-                request_count: 1,
-                ..Default::default()
-            });
-        }
-
-        let models: Vec<ModelUsage> = model_map.into_values().collect();
-
-        let total_input: u64 = models.iter().map(|m| m.input_tokens).sum();
-        let total_output: u64 = models.iter().map(|m| m.output_tokens).sum();
-        let total_thinking: u64 = models.iter().map(|m| m.thinking_tokens).sum();
-        let total_cost: f64 = models.iter().map(|m| m.cost_usd).sum();
-        let total_requests: u64 = models.iter().map(|m| m.request_count).sum();
-
-        summaries.push(PeriodSummary {
-            date,
-            label,
-            models,
-            total_input,
-            total_output,
-            total_thinking,
-            total_cost,
-            total_requests,
-        });
+        mu.input_tokens += entry.input_tokens;
+        mu.output_tokens += entry.output_tokens;
+        mu.cache_read_tokens += entry.cache_read_tokens;
+        mu.cache_creation_tokens += entry.cache_creation_tokens;
+        mu.thinking_tokens += entry.thinking_tokens;
+        mu.cost_usd += entry.cost_usd.unwrap_or(0.0);
+        mu.request_count += 1;
     }
 
-    summaries
+    grouped
+        .into_iter()
+        .map(|(date, period)| {
+            let models: Vec<ModelUsage> = period.model_map.into_values().collect();
+
+            let total_input: u64 = models.iter().map(|m| m.input_tokens).sum();
+            let total_output: u64 = models.iter().map(|m| m.output_tokens).sum();
+            let total_thinking: u64 = models.iter().map(|m| m.thinking_tokens).sum();
+            let total_cost: f64 = models.iter().map(|m| m.cost_usd).sum();
+            let total_requests: u64 = models.iter().map(|m| m.request_count).sum();
+
+            PeriodSummary {
+                date,
+                label: period.label,
+                models,
+                total_input,
+                total_output,
+                total_thinking,
+                total_cost,
+                total_requests,
+            }
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -459,5 +542,48 @@ mod tests {
         assert_eq!(by_client.len(), 2); // p1 and p2
         let p1_agg = by_client.iter().find(|m| m.provider == "p1").unwrap();
         assert_eq!(p1_agg.input_tokens, 40); // m1 (10) + m2 (30)
+    }
+
+    #[test]
+    fn refs_aggregations_match_slice_aggregations() {
+        let mut r1 = make_record(
+            1_672_531_200,
+            "claude-opus-4-6-20260101",
+            "claude-code",
+            10,
+            5,
+        );
+        r1.session_id = Some("s1".to_string());
+        let mut r2 = make_record(1_672_534_800, "claude-opus-4-6", "claude-code", 20, 10);
+        r2.session_id = Some("s1".to_string());
+        let mut r3 = make_record(1_673_136_000, "gpt-5", "codex", 30, 15);
+        r3.session_id = Some("s2".to_string());
+
+        let records = vec![r1, r2, r3];
+        let refs: Vec<&Record> = records.iter().collect();
+
+        let daily = aggregate_daily_in(&records, TimezoneMode::Utc);
+        let daily_refs = aggregate_daily_refs_in(&refs, TimezoneMode::Utc);
+        assert_eq!(daily.len(), daily_refs.len());
+        assert_eq!(daily[0].label, daily_refs[0].label);
+        assert_eq!(daily[0].total_input, daily_refs[0].total_input);
+        assert_eq!(daily[0].models.len(), 1);
+        assert_eq!(daily[0].models[0].raw_model, "claude-opus-4-6-20260101");
+
+        let weekly = aggregate_weekly_in(&records, TimezoneMode::Utc);
+        let weekly_refs = aggregate_weekly_refs_in(&refs, TimezoneMode::Utc);
+        assert_eq!(weekly.len(), weekly_refs.len());
+        assert_eq!(weekly[0].label, weekly_refs[0].label);
+
+        let monthly = aggregate_monthly_in(&records, TimezoneMode::Utc);
+        let monthly_refs = aggregate_monthly_refs_in(&refs, TimezoneMode::Utc);
+        assert_eq!(monthly.len(), monthly_refs.len());
+        assert_eq!(monthly[0].label, monthly_refs[0].label);
+
+        let sessions = aggregate_by_session_in(&records, TimezoneMode::Utc);
+        let sessions_refs = aggregate_by_session_refs_in(&refs, TimezoneMode::Utc);
+        assert_eq!(sessions.len(), sessions_refs.len());
+        assert_eq!(sessions[0].session_id, sessions_refs[0].session_id);
+        assert_eq!(sessions[0].total_tokens, sessions_refs[0].total_tokens);
     }
 }

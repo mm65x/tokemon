@@ -112,11 +112,7 @@ impl State {
         match event {
             Event::Key(key) => self.handle_key(*key),
             Event::Mouse(mouse) => self.handle_mouse(*mouse, area),
-            Event::Tick
-            | Event::Render
-            | Event::Resize(_, _)
-            | Event::DataChanged
-            | Event::Warning(_) => {}
+            Event::Tick | Event::Resize(_, _) | Event::DataChanged | Event::Warning(_) => {}
         }
     }
 
@@ -300,12 +296,10 @@ async fn run_async() -> anyhow::Result<()> {
     let mut terminal = super::terminal::init()?;
     let mut state = State::new();
     let mut area = Rect::from(terminal.size()?);
-    let mut events = super::event::EventHandler::new(
-        std::time::Duration::from_secs(2),
-        std::time::Duration::from_millis(33),
-    );
+    let mut events = super::event::EventHandler::new(std::time::Duration::from_secs(2));
     events.start();
 
+    terminal.draw(|frame| render(frame, &state))?;
     while !state.should_quit() {
         let Some(event) = events.next().await else {
             break;

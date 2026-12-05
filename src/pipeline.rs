@@ -226,7 +226,7 @@ fn parse_with_cache(
         let parsed: Vec<_> = files_to_parse
             .par_iter()
             .filter_map(|(provider, file, mtime)| match provider.parse_file(file) {
-                Ok(entries) => Some((file.as_path(), *mtime, entries)),
+                Ok(entries) => Some((provider.name(), file.as_path(), *mtime, entries)),
                 Err(e) => {
                     eprintln!(
                         "[tokemon] Warning: failed to parse {}: {}",
@@ -240,9 +240,10 @@ fn parse_with_cache(
 
         // Write all parsed results in a single transaction
         if !parsed.is_empty() {
-            match cache.write_entries(&parsed) {
+            let had_records = parsed.iter().any(|(_, _, _, entries)| !entries.is_empty());
+            match cache.write_file_entries(&parsed) {
                 Ok(n) => {
-                    if n == 0 {
+                    if had_records && n == 0 {
                         eprintln!("[tokemon] Warning: parsed files but wrote 0 entries to cache");
                     }
                 }
@@ -252,7 +253,7 @@ fn parse_with_cache(
                     // since they failed to write to the database
                     parsed_fallback = parsed
                         .into_iter()
-                        .flat_map(|(_, _, entries)| entries)
+                        .flat_map(|(_, _, _, entries)| entries)
                         .collect();
                 }
             }

@@ -99,15 +99,19 @@ impl super::Source for ClaudeCodeSource {
 
     fn parse_file(&self, path: &Path) -> Result<Vec<Record>> {
         let file = fs::File::open(path).map_err(TokemonError::Io)?;
-        let reader = BufReader::with_capacity(64 * 1024, file);
+        let mut reader = BufReader::with_capacity(64 * 1024, file);
         let session_id = timestamp::extract_session_id(path);
 
         let mut io_errors = 0u64;
         let mut json_errors = 0u64;
-        let entries = reader
-            .lines()
-            .filter_map(|r| match r {
-                Ok(line) => Some(line),
+        let mut entries = Vec::new();
+        let mut line = String::with_capacity(4096);
+
+        loop {
+            line.clear();
+            match reader.read_line(&mut line) {
+                Ok(0) => break,
+                Ok(_) => {}
                 Err(e) => {
                     if io_errors == 0 {
                         eprintln!(
@@ -117,59 +121,70 @@ impl super::Source for ClaudeCodeSource {
                         );
                     }
                     io_errors += 1;
-                    None
-                }
-            })
-            .filter(|line| line.contains("\"assistant\""))
-            .filter_map(|line| {
-                if let Ok(parsed) = serde_json::from_str::<ClaudeLine>(&line) {
-                    Some(parsed)
-                } else {
-                    json_errors += 1;
-                    None
-                }
-            })
-            .filter(|parsed| parsed.line_type.as_deref() == Some("assistant"))
-            .filter_map(|parsed| {
-                let message = parsed.message?;
-                if message.model.as_deref() == Some("<synthetic>") {
-                    return None;
-                }
-                let usage = message.usage?;
-                let timestamp = parsed
-                    .timestamp
-                    .as_deref()
-                    .and_then(timestamp::parse_timestamp)?;
-
-                // Detect Vertex AI from message ID prefix
-                let model = match message.model {
-                    Some(m)
-                        if message
-                            .id
-                            .as_deref()
-                            .is_some_and(|id| id.starts_with("msg_vrtx_")) =>
-                    {
-                        Some(format!("vertexai.{m}"))
+                    if e.kind() == std::io::ErrorKind::InvalidData {
+                        continue;
                     }
-                    other => other,
-                };
+                    break;
+                }
+            }
 
-                Some(Record {
-                    timestamp,
-                    provider: Cow::Borrowed("claude-code"),
-                    model,
-                    input_tokens: usage.input_tokens.unwrap_or(0),
-                    output_tokens: usage.output_tokens.unwrap_or(0),
-                    cache_read_tokens: usage.cache_read_input_tokens.unwrap_or(0),
-                    cache_creation_tokens: usage.cache_creation_input_tokens.unwrap_or(0),
-                    thinking_tokens: 0,
-                    cost_usd: None,
-                    message_id: message.id,
-                    request_id: parsed.request_id,
-                    session_id: session_id.clone(),
-                })
-            })
-            .collect();
+            if !line.contains("\"assistant\"") {
+                continue;
+            }
+
+            let Ok(parsed) = serde_json::from_str::<ClaudeLine>(&line) else {
+                json_errors += 1;
+                continue;
+            };
+
+            if parsed.line_type.as_deref() != Some("assistant") {
+                continue;
+            }
+            let Some(message) = parsed.message else {
+                continue;
+            };
+            if message.model.as_deref() == Some("<synthetic>") {
+                continue;
+            }
+            let Some(usage) = message.usage else {
+                continue;
+            };
+            let Some(timestamp) = parsed
+                .timestamp
+                .as_deref()
+                .and_then(timestamp::parse_timestamp)
+            else {
+                continue;
+            };
+
+            // Detect Vertex AI from message ID prefix
+            let model = match message.model {
+                Some(m)
+                    if message
+                        .id
+                        .as_deref()
+                        .is_some_and(|id| id.starts_with("msg_vrtx_")) =>
+                {
+                    Some(format!("vertexai.{m}"))
+                }
+                other => other,
+            };
+
+            entries.push(Record {
+                timestamp,
+                provider: Cow::Borrowed("claude-code"),
+                model,
+                input_tokens: usage.input_tokens.unwrap_or(0),
+                output_tokens: usage.output_tokens.unwrap_or(0),
+                cache_read_tokens: usage.cache_read_input_tokens.unwrap_or(0),
+                cache_creation_tokens: usage.cache_creation_input_tokens.unwrap_or(0),
+                thinking_tokens: 0,
+                cost_usd: None,
+                message_id: message.id,
+                request_id: parsed.request_id,
+                session_id: session_id.clone(),
+            });
+        }
 
         if io_errors > 0 {
             eprintln!(

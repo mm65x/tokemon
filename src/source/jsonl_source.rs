@@ -98,15 +98,19 @@ impl<C: JsonlSourceConfig> super::Source for JsonlSource<C> {
 
     fn parse_file(&self, path: &Path) -> Result<Vec<Record>> {
         let file = fs::File::open(path).map_err(TokemonError::Io)?;
-        let reader = BufReader::with_capacity(64 * 1024, file);
+        let mut reader = BufReader::with_capacity(64 * 1024, file);
         let session_id = timestamp::extract_session_id(path);
 
         let mut io_errors = 0u64;
         let mut json_errors = 0u64;
-        let entries = reader
-            .lines()
-            .filter_map(|r| match r {
-                Ok(line) => Some(line),
+        let mut entries = Vec::new();
+        let mut line = String::with_capacity(4096);
+
+        loop {
+            line.clear();
+            match reader.read_line(&mut line) {
+                Ok(0) => break,
+                Ok(_) => {}
                 Err(e) => {
                     if io_errors == 0 {
                         eprintln!(
@@ -116,58 +120,67 @@ impl<C: JsonlSourceConfig> super::Source for JsonlSource<C> {
                         );
                     }
                     io_errors += 1;
-                    None
+                    if e.kind() == std::io::ErrorKind::InvalidData {
+                        continue;
+                    }
+                    break;
                 }
-            })
-            .filter(|line| line.contains("\"assistant\"") || line.contains("\"response\""))
-            .filter_map(|line| {
-                if let Ok(parsed) = serde_json::from_str::<JsonlLine>(&line) {
-                    Some(parsed)
-                } else {
-                    json_errors += 1;
-                    None
-                }
-            })
-            .filter(|parsed| matches!(parsed.line_type.as_deref(), Some("assistant" | "response")))
-            .filter_map(|parsed| {
-                let usage = parsed.usage?;
-                let timestamp = parsed
-                    .timestamp
-                    .as_deref()
-                    .and_then(timestamp::parse_timestamp)?;
+            }
 
-                Some(Record {
-                    timestamp,
-                    provider: Cow::Borrowed(C::NAME),
-                    model: parsed.model,
-                    input_tokens: usage.input_tokens.unwrap_or(0),
-                    output_tokens: usage.output_tokens.unwrap_or(0),
-                    cache_read_tokens: if C::HAS_CACHE_TOKENS {
-                        usage.cache_read_tokens.unwrap_or(0)
-                    } else {
-                        0
-                    },
-                    cache_creation_tokens: if C::HAS_CACHE_TOKENS {
-                        usage.cache_creation_tokens.unwrap_or(0)
-                    } else {
-                        0
-                    },
-                    thinking_tokens: 0,
-                    cost_usd: None,
-                    message_id: if C::HAS_REQUEST_IDS {
-                        parsed.message_id
-                    } else {
-                        None
-                    },
-                    request_id: if C::HAS_REQUEST_IDS {
-                        parsed.request_id
-                    } else {
-                        None
-                    },
-                    session_id: session_id.clone(),
-                })
-            })
-            .collect();
+            if !(line.contains("\"assistant\"") || line.contains("\"response\"")) {
+                continue;
+            }
+
+            let Ok(parsed) = serde_json::from_str::<JsonlLine>(&line) else {
+                json_errors += 1;
+                continue;
+            };
+
+            if !matches!(parsed.line_type.as_deref(), Some("assistant" | "response")) {
+                continue;
+            }
+            let Some(usage) = parsed.usage else {
+                continue;
+            };
+            let Some(timestamp) = parsed
+                .timestamp
+                .as_deref()
+                .and_then(timestamp::parse_timestamp)
+            else {
+                continue;
+            };
+
+            entries.push(Record {
+                timestamp,
+                provider: Cow::Borrowed(C::NAME),
+                model: parsed.model,
+                input_tokens: usage.input_tokens.unwrap_or(0),
+                output_tokens: usage.output_tokens.unwrap_or(0),
+                cache_read_tokens: if C::HAS_CACHE_TOKENS {
+                    usage.cache_read_tokens.unwrap_or(0)
+                } else {
+                    0
+                },
+                cache_creation_tokens: if C::HAS_CACHE_TOKENS {
+                    usage.cache_creation_tokens.unwrap_or(0)
+                } else {
+                    0
+                },
+                thinking_tokens: 0,
+                cost_usd: None,
+                message_id: if C::HAS_REQUEST_IDS {
+                    parsed.message_id
+                } else {
+                    None
+                },
+                request_id: if C::HAS_REQUEST_IDS {
+                    parsed.request_id
+                } else {
+                    None
+                },
+                session_id: session_id.clone(),
+            });
+        }
 
         if io_errors > 0 {
             eprintln!(

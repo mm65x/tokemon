@@ -33,7 +33,21 @@ struct CodexLine {
     #[serde(rename = "type")]
     line_type: Option<String>,
     timestamp: Option<String>,
-    payload: Option<serde_json::Value>,
+    payload: Option<CodexPayload>,
+}
+
+#[derive(Deserialize)]
+struct CodexPayload {
+    #[serde(rename = "type")]
+    payload_type: Option<String>,
+    model: Option<String>,
+    info: Option<CodexTokenInfo>,
+}
+
+#[derive(Deserialize)]
+struct CodexTokenInfo {
+    last_token_usage: Option<TokenUsage>,
+    total_token_usage: Option<TokenUsage>,
 }
 
 #[derive(Deserialize)]
@@ -63,21 +77,28 @@ impl super::Source for CodexSource {
 
     fn parse_file(&self, path: &Path) -> Result<Vec<Record>> {
         let file = fs::File::open(path).map_err(TokemonError::Io)?;
-        let reader = BufReader::with_capacity(64 * 1024, file);
+        let mut reader = BufReader::with_capacity(64 * 1024, file);
         let mut entries = Vec::new();
 
         let session_id = timestamp::extract_session_id(path);
 
         // State machine: track current model from turn_context lines
         let mut current_model: Option<String> = None;
+        let mut line = String::with_capacity(4096);
 
-        for line in reader.lines() {
-            let Ok(line) = line else {
-                continue;
-            };
+        loop {
+            line.clear();
+            match reader.read_line(&mut line) {
+                Ok(0) => break,
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::InvalidData => continue,
+                Err(_) => break,
+            }
 
-            // Pre-filter: skip lines that are neither turn_context nor event_msg
-            if !(line.contains("\"turn_context\"") || line.contains("\"event_msg\"")) {
+            // Pre-filter: skip lines that are neither turn_context nor token_count event_msg
+            if !(line.contains("\"turn_context\"")
+                || (line.contains("\"event_msg\"") && line.contains("\"token_count\"")))
+            {
                 continue;
             }
 
@@ -85,46 +106,32 @@ impl super::Source for CodexSource {
                 continue;
             };
 
-            let line_type = match &parsed.line_type {
-                Some(t) => t.as_str(),
-                None => continue,
+            let Some(line_type) = parsed.line_type.as_deref() else {
+                continue;
             };
 
             match line_type {
                 "turn_context" => {
-                    // Extract model from payload
-                    if let Some(payload) = &parsed.payload {
-                        if let Some(model) = payload.get("model").and_then(|m| m.as_str()) {
-                            current_model = Some(model.to_string());
-                        }
+                    if let Some(model) = parsed.payload.and_then(|p| p.model) {
+                        current_model = Some(model);
                     }
                 }
                 "event_msg" => {
-                    let Some(payload) = &parsed.payload else {
+                    let Some(payload) = parsed.payload else {
                         continue;
                     };
 
-                    // Check if this is a token_count event
-                    let payload_type = payload.get("type").and_then(|t| t.as_str());
-                    if payload_type != Some("token_count") {
+                    if payload.payload_type.as_deref() != Some("token_count") {
                         continue;
                     }
 
-                    let Some(info) = payload.get("info") else {
+                    let Some(info) = payload.info else {
                         continue;
                     };
 
                     // Try last_token_usage first, then total_token_usage
-                    let usage_val = info
-                        .get("last_token_usage")
-                        .or_else(|| info.get("total_token_usage"));
-
-                    let usage: TokenUsage = match usage_val {
-                        Some(v) => match serde_json::from_value(v.clone()) {
-                            Ok(u) => u,
-                            Err(_) => continue,
-                        },
-                        None => continue,
+                    let Some(usage) = info.last_token_usage.or(info.total_token_usage) else {
+                        continue;
                     };
 
                     let Some(timestamp) = parsed

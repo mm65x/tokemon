@@ -304,7 +304,7 @@ impl super::Source for AntigravitySource {
 
     fn parse_file(&self, path: &Path) -> Result<Vec<Record>> {
         let file = fs::File::open(path).map_err(TokemonError::Io)?;
-        let reader = BufReader::with_capacity(64 * 1024, file);
+        let mut reader = BufReader::with_capacity(64 * 1024, file);
 
         // Extract session ID from the brain UUID in the path.
         // Layout: .../brain/{uuid}/.system_generated/logs/transcript.jsonl
@@ -317,40 +317,56 @@ impl super::Source for AntigravitySource {
         let models =
             conversation_db_path(path).map_or_else(HashMap::new, |db| load_step_models(&db));
 
-        let entries = reader
-            .lines()
-            .map_while(std::result::Result::ok)
-            .filter(|line| line.contains("\"PLANNER_RESPONSE\""))
-            .filter_map(|line| serde_json::from_str::<TranscriptLine>(&line).ok())
-            .filter(|parsed| matches!(parsed.line_type.as_deref(), Some("PLANNER_RESPONSE")))
-            .filter_map(|parsed| {
-                // Require at least one token count to exist.
-                let input = parsed.input_tokens?;
-                let timestamp = parsed
-                    .created_at
-                    .as_deref()
-                    .and_then(timestamp::parse_timestamp)?;
-                let model = parsed
-                    .step_index
-                    .and_then(|step| models.get(&step))
-                    .cloned();
+        let mut entries = Vec::new();
+        let mut line = String::with_capacity(4096);
 
-                Some(Record {
-                    timestamp,
-                    provider: Cow::Borrowed("antigravity"),
-                    model,
-                    input_tokens: input,
-                    output_tokens: parsed.output_tokens.unwrap_or(0),
-                    cache_read_tokens: parsed.cache_read_tokens.unwrap_or(0),
-                    cache_creation_tokens: 0,
-                    thinking_tokens: 0,
-                    cost_usd: None,
-                    message_id: None,
-                    request_id: None,
-                    session_id: session_id.clone(),
-                })
-            })
-            .collect();
+        loop {
+            line.clear();
+            match reader.read_line(&mut line) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
+            }
+
+            if !line.contains("\"PLANNER_RESPONSE\"") {
+                continue;
+            }
+            let Ok(parsed) = serde_json::from_str::<TranscriptLine>(&line) else {
+                continue;
+            };
+            if !matches!(parsed.line_type.as_deref(), Some("PLANNER_RESPONSE")) {
+                continue;
+            }
+            // Require at least one token count to exist.
+            let Some(input) = parsed.input_tokens else {
+                continue;
+            };
+            let Some(timestamp) = parsed
+                .created_at
+                .as_deref()
+                .and_then(timestamp::parse_timestamp)
+            else {
+                continue;
+            };
+            let model = parsed
+                .step_index
+                .and_then(|step| models.get(&step))
+                .cloned();
+
+            entries.push(Record {
+                timestamp,
+                provider: Cow::Borrowed("antigravity"),
+                model,
+                input_tokens: input,
+                output_tokens: parsed.output_tokens.unwrap_or(0),
+                cache_read_tokens: parsed.cache_read_tokens.unwrap_or(0),
+                cache_creation_tokens: 0,
+                thinking_tokens: 0,
+                cost_usd: None,
+                message_id: None,
+                request_id: None,
+                session_id: session_id.clone(),
+            });
+        }
 
         Ok(entries)
     }

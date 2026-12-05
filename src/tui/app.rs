@@ -5,6 +5,7 @@ use crate::timestamp;
 use chrono::{Duration, NaiveDate, Utc};
 use crossterm::event::{KeyCode, KeyEvent, MouseEvent};
 use ratatui::layout::Rect;
+use rayon::prelude::*;
 
 use crate::config::Config;
 use crate::render::{self, format_tokens_short};
@@ -327,6 +328,12 @@ pub struct App {
     /// Weekly summaries for historical records (before the in-memory window),
     /// merged into `history_summaries` when viewing `Scope::AllTime`.
     all_time_base_weekly: Vec<PeriodSummary>,
+    /// Persistent read-only cache handle for checking `PRAGMA data_version` and reloading.
+    read_cache: Option<cache::Cache>,
+    /// Last observed SQLite `PRAGMA data_version` from `read_cache`.
+    last_data_version: Option<i64>,
+    /// Last calendar date seen in `self.config.timezone` to detect midnight rollover.
+    last_today: NaiveDate,
 }
 
 impl App {
@@ -410,6 +417,9 @@ impl App {
             all_time_base_start_week: None,
             all_time_base_models: Vec::new(),
             all_time_base_weekly: Vec::new(),
+            read_cache: None,
+            last_data_version: None,
+            last_today: timestamp::today_in(config.timezone),
         };
         // Load pricing engine once. Online loading already uses a fresh cache
         // without fetching, and refreshes stale data before falling back to it.
@@ -447,19 +457,30 @@ impl App {
                 changed
             }
             Event::Tick => {
-                // Poll source files for changes (lightweight mtime checks),
-                // re-parse any that changed, and update the cache.
-                // The watcher thread also does this on file events, but
-                // tick-based polling catches changes that `notify` may miss
-                // (e.g. SQLite WAL writes on some platforms).
-                if let Err(e) = self.poll_sources() {
-                    self.set_warning(format!("Data refresh failed: {e}"));
+                // Background polling runs in `watcher`; on Tick we check whether a
+                // calendar day rollover or another writer changed `PRAGMA data_version`.
+                let today = timestamp::today_in(self.config.timezone);
+                let day_rolled_over = today != self.last_today;
+                if day_rolled_over {
+                    self.last_today = today;
+                    if let Err(e) = self.compute_all_time_base() {
+                        self.set_warning(format!("History unavailable: {e}"));
+                    }
                 }
-                let data_changed = self.reload_from_cache();
-                if data_changed {
-                    self.refresh_active_visual();
+
+                if day_rolled_over || self.check_cache_data_version_changed() {
+                    let data_changed = self.reload_from_cache();
+                    if data_changed {
+                        self.refresh_active_visual();
+                    }
+                    self.dirty |= data_changed || day_rolled_over;
+                } else {
+                    let next_rate = pacemaker::compute_burn_rate(&self.cached_records);
+                    if next_rate != self.burn_rate {
+                        self.burn_rate = next_rate;
+                        self.dirty = true;
+                    }
                 }
-                self.dirty |= data_changed;
                 // Expire old warnings
                 if let Some((_, t)) = &self.last_warning {
                     if t.elapsed().as_secs_f64() >= WARNING_DISPLAY_SECS {
@@ -477,9 +498,12 @@ impl App {
                 self.dirty
             }
             Event::DataChanged => {
-                // The watcher already wrote to the cache — just re-read it.
-                self.dirty |= self.reload_from_cache();
-                self.refresh_active_visual();
+                // The watcher already wrote to the cache — re-read and refresh visuals.
+                let data_changed = self.reload_from_cache();
+                if data_changed {
+                    self.refresh_active_visual();
+                }
+                self.dirty |= data_changed;
                 self.dirty
             }
             Event::Warning(msg) => {
@@ -491,7 +515,6 @@ impl App {
                 self.dirty = true;
                 true
             }
-            Event::Render => false,
         }
     }
 
@@ -951,6 +974,7 @@ impl App {
     fn apply_saved_config(&mut self, old_config: &Config, load_io: bool) {
         self.config = self.settings_state.draft.clone();
         self.no_cost = self.settings_state.draft.no_cost;
+        self.last_today = timestamp::today_in(self.config.timezone);
 
         let pricing_toggled_on = old_config.no_cost && !self.no_cost;
         if pricing_toggled_on && self.pricing.is_none() && load_io {
@@ -1046,14 +1070,11 @@ impl App {
     /// Poll source files for mtime changes, re-parse any that changed,
     /// and write the results to the cache in a single transaction.
     ///
-    /// This is the primary mechanism for detecting live data updates.
-    /// It checks file modification times (including SQLite WAL siblings)
-    /// against the mtimes stored in the cache. Only files with newer
-    /// mtimes are re-parsed, so the cost is negligible when nothing changed.
+    /// Called at startup in `App::new` so a fresh cache includes old records
+    /// on the first render; ongoing polling happens off-thread in `watcher`.
     fn poll_sources(&mut self) -> crate::error::Result<()> {
         let mut cache = cache::Cache::open_with_busy_timeout(TUI_CACHE_BUSY_TIMEOUT)?;
-        let providers = self.registry.available();
-        for provider in &providers {
+        for provider in self.registry.all() {
             let _ = cache.sync_parser_version(provider.name(), provider.parser_version());
         }
         let cached_mtimes = if self.config.reparse && !self.initial_load_done {
@@ -1062,34 +1083,49 @@ impl App {
             cache.cached_file_mtimes()?
         };
 
-        // Collect parsed results with owned PathBufs.
-        let mut parsed: Vec<(std::path::PathBuf, i64, Vec<crate::types::Record>)> = Vec::new();
-        let parse_warning = {
-            let mut warning = None;
-
-            for provider in &providers {
-                for file in provider.discover_files() {
-                    let mtime = cache::file_mtime_secs_for_db(&file).unwrap_or(0);
-                    let file_key = file.display().to_string();
-                    if cached_mtimes.get(&file_key) == Some(&mtime) {
-                        continue;
-                    }
-                    match provider.parse_file(&file) {
-                        Ok(entries) => {
-                            // Don't apply pricing here — the cache stores raw source
-                            // data. Pricing is applied at read time in
-                            // load_records_from_cache(), matching the CLI path.
-                            let entries = dedup::deduplicate(entries);
-                            parsed.push((file, mtime, entries));
-                        }
-                        Err(e) => {
-                            warning = Some(format!("Failed to parse {}: {e}", file.display()));
-                        }
-                    }
+        let discovered = self.registry.discover_all();
+        let mut discovered_files = std::collections::HashSet::new();
+        let mut files_to_parse: Vec<(&dyn crate::source::Source, std::path::PathBuf, i64)> =
+            Vec::new();
+        for (provider, files) in discovered {
+            for file in files {
+                let file_key = file.display().to_string();
+                let mtime = cache::file_mtime_secs_for_db(&file).unwrap_or(0);
+                let up_to_date = cached_mtimes.get(&file_key) == Some(&mtime);
+                discovered_files.insert(file_key);
+                if !up_to_date {
+                    files_to_parse.push((provider, file, mtime));
                 }
             }
-            warning
-        };
+        }
+
+        let _ = cache.mark_preserved(&discovered_files);
+
+        if files_to_parse.is_empty() {
+            return Ok(());
+        }
+
+        let results: Vec<_> = files_to_parse
+            .par_iter()
+            .map(|(provider, file, mtime)| match provider.parse_file(file) {
+                Ok(entries) => Ok((
+                    provider.name(),
+                    file.clone(),
+                    *mtime,
+                    dedup::deduplicate(entries),
+                )),
+                Err(e) => Err(format!("Failed to parse {}: {e}", file.display())),
+            })
+            .collect();
+
+        let mut parsed = Vec::new();
+        let mut parse_warning = None;
+        for res in results {
+            match res {
+                Ok(item) => parsed.push(item),
+                Err(msg) => parse_warning = Some(msg),
+            }
+        }
         if let Some(warning) = parse_warning {
             self.set_warning(warning);
         }
@@ -1098,15 +1134,32 @@ impl App {
             return Ok(());
         }
 
-        // write_entries takes &[(&Path, i64, Vec<Record>)].
-        // We own PathBufs in `parsed` — build refs that borrow from them.
-        let refs: Vec<(&std::path::Path, i64, Vec<crate::types::Record>)> = parsed
+        let refs: Vec<(&str, &std::path::Path, i64, Vec<crate::types::Record>)> = parsed
             .iter_mut()
-            .map(|(p, m, e)| (p.as_path(), *m, std::mem::take(e)))
+            .map(|(prov, p, m, e)| (*prov, p.as_path(), *m, std::mem::take(e)))
             .collect();
 
-        cache.write_entries(&refs)?;
+        cache.write_file_entries(&refs)?;
         Ok(())
+    }
+
+    fn check_cache_data_version_changed(&mut self) -> bool {
+        if self.read_cache.is_none() {
+            match cache::Cache::open_read_only_with_busy_timeout(TUI_CACHE_BUSY_TIMEOUT) {
+                Ok(c) => {
+                    self.read_cache = Some(c);
+                    return true;
+                }
+                Err(_) => return false,
+            }
+        }
+        if let Some(c) = self.read_cache.as_ref() {
+            if let Ok(ver) = c.data_version() {
+                return Some(ver) != self.last_data_version;
+            }
+        }
+        self.read_cache = None;
+        true
     }
 
     /// Re-read the cache and recompute all derived state.
@@ -1121,14 +1174,19 @@ impl App {
         } else {
             self.pricing.as_ref()
         };
-        let records =
-            match load_records_from_cache(pricing, &self.config.providers, self.config.timezone) {
-                Ok(records) => records,
-                Err(e) => {
-                    self.set_warning(format!("Usage cache unavailable: {e}"));
-                    return false;
-                }
-            };
+        let (records, data_version) = match load_cached_records(
+            &mut self.read_cache,
+            pricing,
+            &self.config.providers,
+            self.config.timezone,
+        ) {
+            Ok(res) => res,
+            Err(e) => {
+                self.set_warning(format!("Usage cache unavailable: {e}"));
+                return false;
+            }
+        };
+        self.last_data_version = data_version;
         self.cached_records = records;
 
         // Snapshot cards before recomputing to detect card-only changes.
@@ -1319,15 +1377,14 @@ impl App {
     fn recompute_detail(&mut self) {
         let tz = self.config.timezone;
         let since = self.scope.since_in(tz);
-        let filtered: Vec<Record> = self
+        let filtered: Vec<&Record> = self
             .cached_records
             .iter()
             .filter(|r| timestamp::date_for(r.timestamp, tz) >= since)
-            .cloned()
             .collect();
 
         // Aggregate into model-level breakdown for the selected scope
-        let summaries = rollup::aggregate_daily_in(&filtered, tz);
+        let summaries = rollup::aggregate_daily_refs_in(&filtered, tz);
         let window_models = aggregate_summaries_to_models(&summaries, self.group_by);
 
         // For All Time, merge historical base models with current window.
@@ -1364,10 +1421,10 @@ impl App {
         // Historical summaries for the history view
         if self.show_history {
             self.history_summaries = match self.scope {
-                Scope::Today | Scope::Week => rollup::aggregate_daily_in(&filtered, tz),
-                Scope::Month => rollup::aggregate_weekly_in(&filtered, tz),
+                Scope::Today | Scope::Week => summaries,
+                Scope::Month => rollup::aggregate_weekly_refs_in(&filtered, tz),
                 Scope::AllTime => {
-                    let window_weekly = rollup::aggregate_weekly_in(&filtered, tz);
+                    let window_weekly = rollup::aggregate_weekly_refs_in(&filtered, tz);
                     merge_period_summaries(&self.all_time_base_weekly, &window_weekly)
                 }
             };
@@ -1396,7 +1453,7 @@ impl App {
         }
 
         if self.show_sessions {
-            let mut sessions = rollup::aggregate_by_session_in(&filtered, tz);
+            let mut sessions = rollup::aggregate_by_session_refs_in(&filtered, tz);
             if let Some(ref fl) = filter_lower {
                 sessions.retain(|s| matches_session_filter(s, fl));
             }
@@ -1565,13 +1622,40 @@ fn sort_models(models: &mut [ModelUsage], order: SortOrder) {
 
 // ── Data loading ──────────────────────────────────────────────────────────
 
+fn load_cached_records(
+    read_cache: &mut Option<cache::Cache>,
+    pricing: Option<&cost::PricingEngine>,
+    providers: &[String],
+    tz: crate::config::TimezoneMode,
+) -> crate::error::Result<(Vec<Record>, Option<i64>)> {
+    if read_cache.is_none() {
+        *read_cache = Some(cache::Cache::open_read_only_with_busy_timeout(
+            TUI_CACHE_BUSY_TIMEOUT,
+        )?);
+    }
+
+    if let Some(c) = read_cache.as_ref() {
+        if let Ok(entries) = load_records_from_cache(c, pricing, providers, tz) {
+            let ver = c.data_version().ok();
+            return Ok((entries, ver));
+        }
+    }
+
+    // Reopen once in case the database file was recreated externally.
+    *read_cache = None;
+    let c = cache::Cache::open_read_only_with_busy_timeout(TUI_CACHE_BUSY_TIMEOUT)?;
+    let entries = load_records_from_cache(&c, pricing, providers, tz)?;
+    let ver = c.data_version().ok();
+    *read_cache = Some(c);
+    Ok((entries, ver))
+}
+
 fn load_records_from_cache(
+    c: &cache::Cache,
     pricing: Option<&cost::PricingEngine>,
     providers: &[String],
     tz: crate::config::TimezoneMode,
 ) -> crate::error::Result<Vec<Record>> {
-    let c = cache::Cache::open_read_only_with_busy_timeout(TUI_CACHE_BUSY_TIMEOUT)?;
-
     // Load everything — the TUI filters in memory for card summaries.
     // We load the last ~60 days to keep things bounded.
     let since = Scope::Month.since_in(tz) - chrono::Duration::days(30);
@@ -1870,6 +1954,9 @@ mod tests {
             all_time_base_start_week: None,
             all_time_base_models: Vec::new(),
             all_time_base_weekly: Vec::new(),
+            read_cache: None,
+            last_data_version: None,
+            last_today: timestamp::today_in(cfg.timezone),
         };
 
         cfg.today_bucket_mins = 60;

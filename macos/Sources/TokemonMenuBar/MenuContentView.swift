@@ -77,8 +77,16 @@ struct MenuContentView: View {
 
             Divider()
 
-            Button("Quit Tokemon") {
-                NSApplication.shared.terminate(nil)
+            HStack {
+                Button("Quit Tokemon") {
+                    NSApplication.shared.terminate(nil)
+                }
+                Spacer()
+                if let version = model.report?.version {
+                    Text("v\(version)")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
             }
         }
         .padding(16)

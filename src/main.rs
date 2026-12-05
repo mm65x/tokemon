@@ -304,6 +304,7 @@ fn cmd_status(cli: &Cli, config: &Config) -> anyhow::Result<()> {
 
     let status = StatusReport {
         schema_version: 1,
+        version: Some(env!("CARGO_PKG_VERSION").to_string()),
         generated_at: Utc::now(),
         state: if entries.is_empty() {
             "empty".to_string()

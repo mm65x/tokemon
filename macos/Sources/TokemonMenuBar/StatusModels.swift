@@ -2,6 +2,7 @@ import Foundation
 
 public struct StatusReport: Codable, Equatable, Sendable {
     public let schemaVersion: UInt32
+    public let version: String?
     public let generatedAt: String
     public let state: String
     public let scope: StatusScope
@@ -14,6 +15,7 @@ public struct StatusReport: Codable, Equatable, Sendable {
 
     public init(
         schemaVersion: UInt32,
+        version: String? = nil,
         generatedAt: String,
         state: String,
         scope: StatusScope,
@@ -25,6 +27,7 @@ public struct StatusReport: Codable, Equatable, Sendable {
         capabilities: StatusCapabilities
     ) {
         self.schemaVersion = schemaVersion
+        self.version = version
         self.generatedAt = generatedAt
         self.state = state
         self.scope = scope
@@ -38,6 +41,7 @@ public struct StatusReport: Codable, Equatable, Sendable {
 
     enum CodingKeys: String, CodingKey {
         case schemaVersion = "schema_version"
+        case version
         case generatedAt = "generated_at"
         case state
         case scope

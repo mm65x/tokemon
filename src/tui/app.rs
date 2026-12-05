@@ -236,8 +236,10 @@ pub struct App {
     pub show_sessions: bool,
     /// Summary cards: Today, This Week, This Month, All Time.
     pub cards: [CardData; 4],
-    /// Rolling 60-minute burn rate.
+    /// Rolling 60-minute active-time burn rate.
     pub burn_rate: pacemaker::BurnRate,
+    /// Today's gap-trimmed active pace (fallback shown when idle).
+    pub today_active_pace: pacemaker::BurnRate,
     /// Which summary cards are visible for this TUI session.
     pub card_visibility: SummaryCardVisibility,
     /// Detail table rows for the selected scope.
@@ -376,6 +378,7 @@ impl App {
             ],
             card_visibility: SummaryCardVisibility::default(),
             burn_rate: pacemaker::BurnRate::default(),
+            today_active_pace: pacemaker::BurnRate::default(),
             detail_models: Vec::new(),
             detail_total_cost: 0.0,
             detail_total_tokens: 0,
@@ -476,8 +479,13 @@ impl App {
                     self.dirty |= data_changed || day_rolled_over;
                 } else {
                     let next_rate = pacemaker::compute_burn_rate(&self.cached_records);
-                    if next_rate != self.burn_rate {
+                    let next_pace = pacemaker::compute_today_active_pace(
+                        &self.cached_records,
+                        self.config.timezone,
+                    );
+                    if next_rate != self.burn_rate || next_pace != self.today_active_pace {
                         self.burn_rate = next_rate;
+                        self.today_active_pace = next_pace;
                         self.dirty = true;
                     }
                 }
@@ -1362,6 +1370,7 @@ impl App {
         }
 
         self.burn_rate = pacemaker::compute_burn_rate(&self.cached_records);
+        self.today_active_pace = pacemaker::compute_today_active_pace(&self.cached_records, tz);
     }
 
     #[allow(clippy::too_many_lines)]
@@ -1912,6 +1921,7 @@ mod tests {
                 trend: 0,
             }),
             burn_rate: pacemaker::BurnRate::default(),
+            today_active_pace: pacemaker::BurnRate::default(),
             card_visibility: SummaryCardVisibility::default(),
             detail_models: Vec::new(),
             detail_total_cost: 0.0,

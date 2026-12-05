@@ -200,6 +200,8 @@ pub struct Report {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StatusReport {
     pub schema_version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
     pub generated_at: DateTime<Utc>,
     pub state: String,
     pub scope: StatusScope,
@@ -424,6 +426,7 @@ mod tests {
         let generated_at = Utc::now();
         let status = StatusReport {
             schema_version: 1,
+            version: Some(env!("CARGO_PKG_VERSION").to_string()),
             generated_at,
             state: "empty".to_string(),
             scope: StatusScope {
@@ -447,6 +450,7 @@ mod tests {
 
         let value = serde_json::to_value(&status).expect("status should serialize");
         assert_eq!(value["schema_version"], 1);
+        assert_eq!(value["version"], env!("CARGO_PKG_VERSION"));
         assert_eq!(value["state"], "empty");
         assert_eq!(value["scope"]["frequency"], "daily");
         assert_eq!(value["providers"], serde_json::json!([]));

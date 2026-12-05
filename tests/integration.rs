@@ -858,6 +858,10 @@ fn test_cli_flags_across_subcommands_date_provider_order_and_mcp() {
     ]))
     .unwrap();
     assert_eq!(status_out["scope"]["frequency"].as_str(), Some("monthly"));
+    assert_eq!(
+        status_out["version"].as_str(),
+        Some(env!("CARGO_PKG_VERSION"))
+    );
     assert_eq!(status_out["total_tokens"].as_u64(), Some(240));
     assert_eq!(status_out["providers"], serde_json::json!(["claude-code"]));
 

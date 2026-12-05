@@ -15,18 +15,24 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
     let [left, right] =
         Layout::horizontal([Constraint::Min(20), Constraint::Length(16)]).areas(area);
 
-    // Left: branding + live burn rate when active
+    // Left: branding, version, and live/today active burn rate
     let mut brand_spans = vec![
         Span::styled("◆ ", theme::header()),
         Span::styled("tokemon", theme::text_bold()),
+        Span::styled(concat!(" v", env!("CARGO_PKG_VERSION")), theme::text_dim()),
+        Span::styled("  ·  ", theme::text_dim()),
     ];
-    if app.burn_rate.is_active() {
-        brand_spans.push(Span::styled("  ·  ", theme::text_dim()));
-        brand_spans.push(Span::styled(
-            crate::pacemaker::format_burn_rate(&app.burn_rate),
-            theme::text_dim(),
-        ));
-    }
+    let rate_text = if app.burn_rate.is_active() {
+        crate::pacemaker::format_burn_rate(&app.burn_rate)
+    } else if app.today_active_pace.is_active() {
+        format!(
+            "idle · today {}",
+            crate::pacemaker::format_burn_rate(&app.today_active_pace)
+        )
+    } else {
+        "idle".to_string()
+    };
+    brand_spans.push(Span::styled(rate_text, theme::text_dim()));
     let brand = Line::from(brand_spans);
     frame.render_widget(brand, left);
 

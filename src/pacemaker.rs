@@ -8,7 +8,18 @@ use crate::types::Record;
 /// Rolling window (in minutes) used for live burn-rate calculations.
 pub const BURN_RATE_WINDOW_MINUTES: i64 = 60;
 
-/// Rolling-window spending and token velocity.
+/// Maximum gap (in seconds) between consecutive active requests within the
+/// same active session burst. Gaps larger than this (meetings, breaks,
+/// overnight idle) are trimmed from active burn-rate denominators.
+pub const ACTIVE_GAP_THRESHOLD_SECS: i64 = 10 * 60;
+
+/// Minimum duration credited to a single burst of requests (1 minute).
+pub const MIN_BURST_SECS: u64 = 60;
+
+/// Minimum active-time denominator (5 minutes) to damp early-session spikes.
+pub const MIN_ACTIVE_FLOOR_SECS: u64 = 5 * 60;
+
+/// Active-time-adjusted spending and token velocity.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 #[must_use]
 pub struct BurnRate {
@@ -16,13 +27,80 @@ pub struct BurnRate {
     pub cost_per_hour: f64,
     pub window_tokens: u64,
     pub window_cost: f64,
+    pub active_secs: u64,
 }
 
 impl BurnRate {
-    /// Returns true when there is nonzero activity in the rolling window.
+    /// Returns true when there is nonzero activity in the measured set.
     #[must_use]
     pub fn is_active(&self) -> bool {
         self.window_tokens > 0 || self.window_cost > 0.0
+    }
+}
+
+fn build_burn_rate(tokens: u64, cost: f64, active_secs: u64) -> BurnRate {
+    if active_secs == 0 || (tokens == 0 && cost <= 0.0) {
+        return BurnRate::default();
+    }
+    #[allow(clippy::cast_precision_loss)]
+    let active_f = active_secs as f64;
+    #[allow(clippy::cast_precision_loss)]
+    let tokens_per_min = tokens as f64 / (active_f / 60.0);
+    let cost_per_hour = cost / (active_f / 3600.0);
+
+    BurnRate {
+        tokens_per_min,
+        cost_per_hour,
+        window_tokens: tokens,
+        window_cost: cost,
+        active_secs,
+    }
+}
+
+/// Compute active seconds across sorted timestamps by summing continuous bursts
+/// split whenever adjacent timestamps are separated by more than
+/// [`ACTIVE_GAP_THRESHOLD_SECS`], applying a floor of [`MIN_ACTIVE_FLOOR_SECS`]
+/// and an optional upper cap.
+#[must_use]
+pub fn compute_active_secs(sorted_timestamps: &[DateTime<Utc>], max_secs: Option<u64>) -> u64 {
+    if sorted_timestamps.is_empty() {
+        return 0;
+    }
+
+    let mut total_secs: u64 = 0;
+    let mut burst_start = sorted_timestamps[0];
+    let mut burst_end = sorted_timestamps[0];
+
+    for &ts in &sorted_timestamps[1..] {
+        let gap = ts.signed_duration_since(burst_end).num_seconds();
+        if gap <= ACTIVE_GAP_THRESHOLD_SECS {
+            burst_end = ts;
+        } else {
+            let span = u64::try_from(
+                burst_end
+                    .signed_duration_since(burst_start)
+                    .num_seconds()
+                    .max(0),
+            )
+            .unwrap_or(0);
+            total_secs = total_secs.saturating_add(span.max(MIN_BURST_SECS));
+            burst_start = ts;
+            burst_end = ts;
+        }
+    }
+
+    let last_span = u64::try_from(
+        burst_end
+            .signed_duration_since(burst_start)
+            .num_seconds()
+            .max(0),
+    )
+    .unwrap_or(0);
+    total_secs = total_secs.saturating_add(last_span.max(MIN_BURST_SECS));
+
+    match max_secs {
+        Some(max_s) => total_secs.max(MIN_ACTIVE_FLOOR_SECS.min(max_s)).min(max_s),
+        None => total_secs.max(MIN_ACTIVE_FLOOR_SECS),
     }
 }
 
@@ -35,7 +113,7 @@ pub fn compute_burn_rate(entries: &[Record]) -> BurnRate {
     )
 }
 
-/// Compute the burn rate over `window` ending at `now`.
+/// Compute the active-time burn rate over `window` ending at `now`.
 pub fn compute_burn_rate_at(entries: &[Record], now: DateTime<Utc>, window: Duration) -> BurnRate {
     let secs = window.num_seconds();
     if secs <= 0 {
@@ -44,33 +122,65 @@ pub fn compute_burn_rate_at(entries: &[Record], now: DateTime<Utc>, window: Dura
     let start = now - window;
     let mut window_tokens = 0u64;
     let mut window_cost = 0.0f64;
+    let mut timestamps = Vec::new();
 
     for r in entries {
         if r.timestamp >= start && r.timestamp <= now {
             window_tokens = window_tokens.saturating_add(r.total_tokens());
             window_cost += r.cost_usd.unwrap_or(0.0);
+            timestamps.push(r.timestamp);
         }
     }
 
-    #[allow(clippy::cast_precision_loss)]
-    let hours = secs as f64 / 3600.0;
-    #[allow(clippy::cast_precision_loss)]
-    let mins = secs as f64 / 60.0;
-    #[allow(clippy::cast_precision_loss)]
-    let tokens_per_min = window_tokens as f64 / mins;
-    let cost_per_hour = window_cost / hours;
-
-    BurnRate {
-        tokens_per_min,
-        cost_per_hour,
-        window_tokens,
-        window_cost,
+    if timestamps.is_empty() || (window_tokens == 0 && window_cost <= 0.0) {
+        return BurnRate::default();
     }
+
+    timestamps.sort_unstable();
+    #[allow(clippy::cast_sign_loss)]
+    let active_secs = compute_active_secs(&timestamps, Some(secs as u64));
+    build_burn_rate(window_tokens, window_cost, active_secs)
 }
 
-/// Format a [`BurnRate`] concisely for headers and status lines (e.g. `$1.42/hr · 14.5k/m`).
+/// Compute today's gap-trimmed active pace in `tz`.
+pub fn compute_today_active_pace(entries: &[Record], tz: TimezoneMode) -> BurnRate {
+    compute_active_pace_for_date(entries, timestamp::today_in(tz), tz)
+}
+
+/// Compute the gap-trimmed active pace across all requests on `date` in `tz`.
+pub fn compute_active_pace_for_date(
+    entries: &[Record],
+    date: NaiveDate,
+    tz: TimezoneMode,
+) -> BurnRate {
+    let mut day_tokens = 0u64;
+    let mut day_cost = 0.0f64;
+    let mut timestamps = Vec::new();
+
+    for r in entries {
+        if timestamp::date_for(r.timestamp, tz) == date {
+            day_tokens = day_tokens.saturating_add(r.total_tokens());
+            day_cost += r.cost_usd.unwrap_or(0.0);
+            timestamps.push(r.timestamp);
+        }
+    }
+
+    if timestamps.is_empty() || (day_tokens == 0 && day_cost <= 0.0) {
+        return BurnRate::default();
+    }
+
+    timestamps.sort_unstable();
+    let active_secs = compute_active_secs(&timestamps, None);
+    build_burn_rate(day_tokens, day_cost, active_secs)
+}
+
+/// Format a [`BurnRate`] concisely for headers and status lines
+/// (e.g. `$1.42/hr · 14.5k/m`, or `"idle"` when inactive).
 #[must_use]
 pub fn format_burn_rate(rate: &BurnRate) -> String {
+    if !rate.is_active() {
+        return "idle".to_string();
+    }
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     let rounded_tpm = rate.tokens_per_min.max(0.0).round() as u64;
     format!(
@@ -221,6 +331,7 @@ mod tests {
     #[test]
     fn test_compute_burn_rate_filters_window_and_formats() {
         let now = Utc::now();
+        // Single request 15m ago hits the 5-minute active floor -> $2.50 / (5/60 hr) = $30/hr, 3000/5m = 600/m
         let mut inside = create_dummy_record(2.5, 0);
         inside.timestamp = now - Duration::minutes(15);
         inside.input_tokens = 2400;
@@ -233,13 +344,97 @@ mod tests {
         let rate = compute_burn_rate_at(&[inside, outside], now, Duration::minutes(60));
         assert!(rate.is_active());
         assert_eq!(rate.window_tokens, 3000);
+        assert_eq!(rate.active_secs, MIN_ACTIVE_FLOOR_SECS);
         assert!((rate.window_cost - 2.5).abs() < 1e-9);
-        assert!((rate.cost_per_hour - 2.5).abs() < 1e-9);
-        assert!((rate.tokens_per_min - 50.0).abs() < 1e-9);
-        assert_eq!(format_burn_rate(&rate), "$2.50/hr · 50/m");
+        assert!((rate.cost_per_hour - 30.0).abs() < 1e-9);
+        assert!((rate.tokens_per_min - 600.0).abs() < 1e-9);
+        assert_eq!(format_burn_rate(&rate), "$30.00/hr · 600/m");
 
+        // Overnight / empty window renders as idle rather than $0.00/hr
         let inactive = compute_burn_rate_at(&[], now, Duration::minutes(60));
         assert!(!inactive.is_active());
-        assert_eq!(format_burn_rate(&inactive), "$0.00/hr · 0/m");
+        assert_eq!(inactive.active_secs, 0);
+        assert_eq!(format_burn_rate(&inactive), "idle");
+    }
+
+    #[test]
+    fn continuous_10m_ramp_up_uses_exact_10m_divisor() {
+        let now = Utc::now();
+        let records: Vec<Record> = (0..=5)
+            .map(|i| {
+                let mut r = create_dummy_record(0.5, i * 2);
+                r.timestamp = now - Duration::minutes(10 - i * 2);
+                r.input_tokens = 1_000;
+                r.output_tokens = 0;
+                r
+            })
+            .collect();
+
+        // Span across t-10m .. t is 600s (all gaps 2m <= 10m), total cost $3.00 -> $18.00/hr, 600/m
+        let rate = compute_burn_rate_at(&records, now, Duration::minutes(60));
+        assert_eq!(rate.active_secs, 600);
+        assert!((rate.cost_per_hour - 18.0).abs() < 1e-9);
+        assert!((rate.tokens_per_min - 600.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn bursts_separated_by_meeting_gap_trim_idle_time() {
+        let now = Utc::now();
+        // Burst 1: t-60m to t-45m (15m = 900s), Burst 2: t-15m to t (15m = 900s), 30m gap > 10m
+        let offsets_mins = [60, 55, 50, 45, 15, 10, 5, 0];
+        let records: Vec<Record> = offsets_mins
+            .iter()
+            .map(|&m| {
+                let mut r = create_dummy_record(1.0, m);
+                r.timestamp = now - Duration::minutes(m);
+                r.input_tokens = 750;
+                r
+            })
+            .collect();
+
+        let rate = compute_burn_rate_at(&records, now, Duration::minutes(60));
+        assert_eq!(rate.active_secs, 1800);
+        assert!((rate.cost_per_hour - 16.0).abs() < 1e-9);
+        assert!((rate.tokens_per_min - 200.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn today_active_pace_excludes_overnight_and_prior_days() {
+        let today = NaiveDate::from_ymd_opt(2026, 6, 15).expect("valid date");
+        let yesterday = NaiveDate::from_ymd_opt(2026, 6, 14).expect("valid date");
+
+        let mut y_rec = create_dummy_record(99.0, 0);
+        y_rec.timestamp = yesterday.and_hms_opt(23, 30, 0).unwrap().and_utc();
+        y_rec.input_tokens = 999_999;
+
+        // Morning 10m session + evening 20m session separated by an 8-hour gap -> 30m active total
+        let mut m1 = create_dummy_record(3.0, 0);
+        m1.timestamp = today.and_hms_opt(9, 0, 0).unwrap().and_utc();
+        m1.input_tokens = 15_000;
+
+        let mut m2 = create_dummy_record(3.0, 0);
+        m2.timestamp = today.and_hms_opt(9, 10, 0).unwrap().and_utc();
+        m2.input_tokens = 15_000;
+
+        let mut e1 = create_dummy_record(3.0, 0);
+        e1.timestamp = today.and_hms_opt(17, 0, 0).unwrap().and_utc();
+        e1.input_tokens = 10_000;
+
+        let mut e_mid = create_dummy_record(3.0, 0);
+        e_mid.timestamp = today.and_hms_opt(17, 10, 0).unwrap().and_utc();
+        e_mid.input_tokens = 10_000;
+
+        let mut e2 = create_dummy_record(3.0, 0);
+        e2.timestamp = today.and_hms_opt(17, 20, 0).unwrap().and_utc();
+        e2.input_tokens = 10_000;
+
+        let pace =
+            compute_active_pace_for_date(&[y_rec, m1, m2, e1, e_mid, e2], today, TimezoneMode::Utc);
+        assert!(pace.is_active());
+        assert_eq!(pace.active_secs, 1800);
+        assert_eq!(pace.window_tokens, 60_000);
+        assert!((pace.window_cost - 15.0).abs() < 1e-9);
+        assert!((pace.cost_per_hour - 30.0).abs() < 1e-9);
+        assert!((pace.tokens_per_min - 2000.0).abs() < 1e-9);
     }
 }

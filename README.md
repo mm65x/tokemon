@@ -7,19 +7,19 @@
     <a href="https://crates.io/crates/tokemon"><img alt="crates.io" src="https://img.shields.io/crates/v/tokemon.svg"></a>
     <a href="https://opensource.org/licenses/MIT"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-blue.svg"></a>
     <a href="https://www.rust-lang.org/"><img alt="Built with Rust" src="https://img.shields.io/badge/built%20with-Rust-orange.svg"></a>
-    <img alt="16 providers" src="https://img.shields.io/badge/providers-16-green.svg">
+    <img alt="18 providers" src="https://img.shields.io/badge/providers-18-green.svg">
   </p>
 </p>
 
 ---
 
-Unified token usage tracking across all your AI coding tools. `tokemon top` provides a live, continuously updating dashboard of your token usage and costs across 16 different providers. It reads local session logs, estimates costs via LiteLLM pricing, and presents beautiful TUI monitoring, static reports, or raw JSON.
+Unified token usage tracking across all your AI coding tools. `tokemon top` provides a live, continuously updating dashboard of your token usage and costs across 18 different providers (plus custom JSONL sources). It reads local session logs, estimates costs via LiteLLM pricing, and presents beautiful TUI monitoring, static reports, or raw JSON.
 
 ![tokemon dashboard](assets/dashboard.png)
 
 ## Highlights
 
-- **17 providers** — Claude Code, Codex, Gemini CLI, Antigravity, Amp, OpenCode, Cline, Roo Code, Kilo Code, Copilot, Pi Agent, Kimi, Droid, OpenClaw, Qwen Code, Piebald, Cursor
+- **18 providers + custom sources** — Claude Code, Codex, Gemini CLI, Antigravity, Amp, OpenCode, Cline, Roo Code, Kilo Code, Copilot, Continue, Pi Agent, Kimi, Droid, OpenClaw, Qwen Code, Piebald, Cursor (plus declarative JSONL sources via `tokemon source`)
 - **Auto-discovery** — detects which tools are installed and finds their log directories automatically
 - **Cost estimation** — LiteLLM pricing database with three-level model name matching
 - **SQLite cache** — parsed data is cached for instant repeated runs and survives log rotation
@@ -41,7 +41,7 @@ Unified token usage tracking across all your AI coding tools. `tokemon top` prov
 
 ```bash
 cargo install tokemon              # latest stable
-cargo install tokemon --version 0.2.0   # specific version
+cargo install tokemon --version 0.5.0   # specific version
 ```
 
 ### Via Homebrew (macOS / Linux)
@@ -58,7 +58,7 @@ Or use [cargo-binstall](https://github.com/cargo-bins/cargo-binstall) for automa
 
 ```bash
 cargo binstall tokemon             # latest stable
-cargo binstall tokemon@0.2.0       # specific version
+cargo binstall tokemon@0.5.0       # specific version
 ```
 
 ### From source
@@ -150,10 +150,17 @@ tokemon sessions
 
 # Statusline for shell prompts
 tokemon statusline
-# $42.17 | 1.2B tok | 1 provider | today
+# $42.17 | 1.2B | 1 provider | today
+
+tokemon statusline --burn-rate
+# $42.17 | 1.2B | 1 provider | today | $1.42/hr · 14.5K/m
 
 tokemon statusline -f weekly
-# $312.50 | 8.4B tok | 2 providers | this week
+# $313 | 8.4B | 2 providers | this week
+
+# Check for or install new releases
+tokemon update --check
+tokemon update
 ```
 
 ## Usage
@@ -168,10 +175,14 @@ Commands:
   statusline   Compact one-line output for shell prompts and status bars
   budget       Show spending vs configured limits
   sessions     Show per-session cost breakdown
-  discover     List auto-detected providers
-  init         Generate default config file
+  discover     List auto-detected providers on this machine
+  init         Generate default config file at ~/.config/tokemon/config.toml
+  source       Manage declarative local usage sources
+  config       Open the interactive configuration editor
   prune        Delete old preserved data from the cache
+  update       Check for or install the latest tokemon release
   mcp          Start MCP (Model Context Protocol) server over stdio
+  help         Print this message or the help of the given subcommand(s)
 
 Options:
   -f, --frequency <FREQ>  daily (default), weekly, or monthly
@@ -196,12 +207,22 @@ tokemon init
 ```
 
 ```toml
+default_command = "daily"
 default_format = "table"
 breakdown = false
 no_cost = false
 offline = false
-sort_order = "asc"
 providers = []
+sort_order = "asc"
+refresh = false
+reparse = false
+tick_interval = 0
+timezone = "utc"
+show_sparklines = true
+sparkline_metric = "tokens"
+today_bucket_mins = 10
+week_bucket_hours = 4
+month_bucket_days = 1
 
 [budget]
 daily = 50.0      # $50/day limit
@@ -217,6 +238,9 @@ input = true
 output = true
 cache_write = true
 cache_read = true
+cache_hit = true
+thinking = true
+requests = true
 total_tokens = true
 cost = true
 ```
@@ -260,6 +284,7 @@ Use `n` or `N` to add a template, `Enter` to edit a field, `t` to test, `s` to s
 | Roo Code | VSCode globalStorage | JSON |
 | Kilo Code | VSCode globalStorage | JSON |
 | Copilot | VSCode globalStorage telemetry directories | JSONL |
+| Continue | `~/.continue/dev_data/*/tokensGenerated.jsonl` | JSONL |
 | Cursor | `~/.config/tokscale/cursor-cache/usage*.csv` | CSV |
 | Qwen Code | `~/.qwen/tmp/{project}/session.json` | JSON |
 | Pi Agent | `~/.pi/agent/sessions/{project}/*.jsonl` | JSONL |
@@ -276,9 +301,11 @@ Adding a new source requires implementing the `Source` trait — see `src/source
 make help          # Show available targets
 make build         # Build release binary
 make test          # Run tests
-make lint          # Run clippy
+make lint          # Run pedantic clippy
 make fmt           # Format code
-make ci            # Run all checks (fmt + lint + test)
+make check         # Run full verification (fmt, clippy, Rust/Swift tests, smoke)
+make ci            # Run local CI checks
+make dev-install   # Build release binary and install locally
 ```
 
 ## Architecture
@@ -309,6 +336,7 @@ src/
 │   └── widgets/         # TUI components (usage table, summary cards)
 ├── mcp.rs               # MCP server (Model Context Protocol)
 ├── paths.rs             # Platform-specific path resolution
+├── update.rs            # Self-update checker and release installer
 └── source/
     ├── mod.rs            # Source trait and SourceSet
     ├── discover.rs       # Bounded read_dir file discovery utilities

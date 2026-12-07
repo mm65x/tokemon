@@ -1,18 +1,21 @@
-/// Format a cost value with color coding.
-pub fn format_cost_styled(cost: f64, color: bool) -> String {
+use super::cost_color::{cost_rgb, CostScale};
+
+/// Format a USD cost value with scale-aware perceptual RGB color coding.
+pub fn format_cost_styled_for(cost: f64, scale: CostScale, color: bool) -> String {
     let s = format_cost(cost);
     if !color {
         return s;
     }
-    if cost == 0.0 {
-        dim(&s, true)
-    } else if cost < 1.0 {
-        green(&s, true)
-    } else if cost < 10.0 {
-        yellow(&s, true)
-    } else {
-        red(&s, true)
+    match cost_rgb(cost, scale) {
+        Some((r, g, b)) => ansi_rgb(r, g, b, &s, true),
+        None => dim(&s, true),
     }
+}
+
+/// Format a cost value with item-scale perceptual color coding.
+#[allow(dead_code)]
+pub fn format_cost_styled(cost: f64, color: bool) -> String {
+    format_cost_styled_for(cost, CostScale::Item, color)
 }
 
 /// Format a token count with dim styling for zeros.
@@ -122,15 +125,33 @@ pub fn format_tokens(n: u64) -> String {
 
 use std::io::IsTerminal;
 
-/// Whether to emit ANSI color codes. Respects NO_COLOR and non-TTY pipes.
+/// Whether to emit ANSI color codes. Respects `NO_COLOR`, `CLICOLOR_FORCE`, and TTY status.
 #[must_use]
 pub fn use_color() -> bool {
-    std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none()
+    if std::env::var_os("NO_COLOR").is_some() {
+        return false;
+    }
+    if let Some(force) = std::env::var_os("CLICOLOR_FORCE") {
+        if !force.is_empty() && force != "0" {
+            return true;
+        }
+    }
+    std::io::stdout().is_terminal()
 }
 
 fn ansi(code: &str, s: &str, color: bool) -> String {
     if color {
         format!("\x1b[{code}m{s}\x1b[0m")
+    } else {
+        s.to_string()
+    }
+}
+
+/// Wrap `s` in a 24-bit foreground ANSI sequence when `color` is enabled.
+#[must_use]
+pub fn ansi_rgb(r: u8, g: u8, b: u8, s: &str, color: bool) -> String {
+    if color {
+        format!("\x1b[38;2;{r};{g};{b}m{s}\x1b[0m")
     } else {
         s.to_string()
     }
@@ -151,6 +172,7 @@ pub fn green(s: &str, color: bool) -> String {
 pub fn yellow(s: &str, color: bool) -> String {
     ansi("33", s, color)
 }
+#[allow(dead_code)]
 pub fn red(s: &str, color: bool) -> String {
     ansi("31", s, color)
 }
@@ -236,6 +258,24 @@ mod tests {
         // Without color, should return plain string
         assert_eq!(format_cost_styled(0.0, false), "$0.00");
         assert_eq!(format_cost_styled(1.50, false), "$1.50");
+        assert_eq!(
+            format_cost_styled_for(35.0, CostScale::Daily { budget: None }, false),
+            "$35.00"
+        );
+    }
+
+    #[test]
+    fn test_format_cost_styled_for_ansi_rgb_and_dim() {
+        let zero = format_cost_styled_for(0.0, CostScale::Daily { budget: None }, true);
+        assert_eq!(zero, "\x1b[2m$0.00\x1b[0m");
+
+        let daily_mid = format_cost_styled_for(35.0, CostScale::Daily { budget: None }, true);
+        assert!(daily_mid.starts_with("\x1b[38;2;"));
+        assert!(daily_mid.ends_with("$35.00\x1b[0m"));
+        assert_eq!(display_width(&daily_mid), "$35.00".len());
+
+        let monthly_same = format_cost_styled_for(35.0, CostScale::Monthly { budget: None }, true);
+        assert_ne!(daily_mid, monthly_same);
     }
 
     #[test]

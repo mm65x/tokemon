@@ -1081,3 +1081,38 @@ fn timezone_local_config_works_end_to_end() {
         Some(expected_date.as_str())
     );
 }
+
+#[test]
+fn test_cli_update_help_and_offline_guard() {
+    let bin = env!("CARGO_BIN_EXE_tokemon");
+    let help = std::process::Command::new(bin)
+        .args(["update", "--help"])
+        .output()
+        .expect("run tokemon update --help");
+    assert!(help.status.success());
+    let help_text = String::from_utf8_lossy(&help.stdout);
+    for flag in [
+        "--check",
+        "--version",
+        "--prerelease",
+        "--force",
+        "--allow-unverified",
+    ] {
+        assert!(help_text.contains(flag), "missing flag {flag} in help");
+    }
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    let offline = std::process::Command::new(bin)
+        .args(["update", "--offline"])
+        .env("TOKEMON_HOME", tmp.path())
+        .env_remove("TOKEMON_CACHE_DIR")
+        .env_remove("TOKEMON_CONFIG_DIR")
+        .output()
+        .expect("run tokemon update --offline");
+    assert!(!offline.status.success());
+    let stderr = String::from_utf8_lossy(&offline.stderr);
+    assert!(
+        stderr.contains("--offline"),
+        "expected offline error in stderr, got: {stderr}"
+    );
+}

@@ -1,6 +1,6 @@
 # Tokemon - Future Features Roadmap
 
-Features deferred from the PoC/MVP, organized by priority.
+Planned features and platform integrations, organized by priority.
 
 ## High Priority
 
@@ -16,20 +16,7 @@ Query provider billing/usage APIs directly for accurate cost data:
 - OpenRouter: `openrouter.ai/api/v1/credits`
 - Google AI: Vertex AI billing API
 
-### Real-time File Watching
-Use `notify` crate to watch log directories for changes. Incremental O(1) updates instead of full re-parse. Enables live dashboard.
-
-### Data Preservation Cache
-Cache parsed data to survive provider log rotation (e.g., Claude Code's 30-day deletion policy). SQLite cache at `~/.cache/tokemon/usage.db`.
-
 ## Medium Priority
-
-### Interactive TUI Dashboard
-`ratatui`-based terminal UI with:
-- Keyboard navigation (vim keys)
-- Sparkline charts for usage trends
-- Tab-based views (daily/weekly/monthly/by-provider)
-- Live-updating stats
 
 ### macOS Menu Bar App
 Phase 1 local alpha is implemented in `macos/` with:
@@ -43,9 +30,6 @@ Remaining work is packaging, signing, distribution, and budget notifications.
 Provider filtering is available from Preferences. The alpha intentionally
 invokes the local status command
 directly and does not add a daemon, IPC layer, telemetry, or network service.
-
-### MCP Server Integration
-Expose usage data as an MCP tool so AI assistants can self-monitor their token consumption. Useful for cost-aware agents.
 
 ## Lower Priority
 
@@ -63,16 +47,11 @@ Webview dashboard showing:
 ### Cloud Dashboard / Cross-machine Sync
 Web dashboard aggregating usage across machines. Optional sync via cloud storage or simple server.
 
-### CSV/PDF Export
-Export reports for expense reporting and team billing.
-
-### Per-session Breakdown View
-`tokemon sessions` command showing individual sessions with:
-- Duration, tokens, cost per session
-- Session descriptions (from first user message)
+### PDF Export
+Export formatted PDF reports for expense reporting and team billing (`--csv` and `--json` are already supported).
 
 ### Piebald SQLite Support
 Reverse-engineer Piebald's `app.db` schema to parse usage data (rusqlite is already a dependency).
 
 ### Copilot Token Estimation
-Use `tiktoken` to estimate token counts from Copilot chat sessions (which don't include token metadata).
+Estimate token counts for Copilot chat sessions that lack telemetry token metadata.

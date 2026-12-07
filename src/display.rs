@@ -29,6 +29,7 @@ pub fn display_client(raw: &str) -> Cow<'static, str> {
         "piebald" => "Piebald".into(),
         "cursor" => "Cursor".into(),
         "hermes" => "Hermes Agent".into(),
+        "muse-code" => "Muse Code".into(),
         other => Cow::Owned(title_case(other)),
     }
 }
@@ -147,7 +148,7 @@ pub fn infer_api_provider(raw_model: &str) -> &'static str {
     if model.starts_with("mistral") || model.starts_with("codestral") {
         return "Mistral";
     }
-    if model.contains("llama") {
+    if model.contains("llama") || model.starts_with("muse-") || model == "muse" {
         return "Meta";
     }
 
@@ -209,6 +210,7 @@ mod tests {
         assert_eq!(display_client("copilot"), "GitHub Copilot");
         assert_eq!(display_client("continue"), "Continue");
         assert_eq!(display_client("hermes"), "Hermes Agent");
+        assert_eq!(display_client("muse-code"), "Muse Code");
         // Unknown gets title-cased
         assert_eq!(display_client("my-tool"), "My Tool");
     }
@@ -296,6 +298,7 @@ mod tests {
         assert_eq!(infer_api_provider("unknown-model"), "");
         // Vertex AI detection via model prefix (Claude Code msg_vrtx_ detection)
         assert_eq!(infer_api_provider("vertexai.claude-opus-4-6"), "Vertex AI");
+        assert_eq!(infer_api_provider("muse-spark-1.3"), "Meta");
     }
 
     /// When GroupBy::Model merges rows across clients, `raw_model` is set to

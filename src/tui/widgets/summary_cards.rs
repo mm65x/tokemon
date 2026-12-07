@@ -15,6 +15,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
             frame,
             card_area,
             &app.cards[scope.card_index()],
+            app.cost_scale_for(scope),
             scope == app.scope,
             matches!(app.hovered.as_ref(), Some(HoverTarget::Card(hovered)) if *hovered == scope),
             show_sparklines,
@@ -63,6 +64,7 @@ fn render_card(
     frame: &mut Frame,
     area: Rect,
     card: &crate::tui::app::CardData,
+    cost_scale: crate::render::CostScale,
     active: bool,
     hovered: bool,
     show_sparklines: bool,
@@ -133,7 +135,9 @@ fn render_card(
 
     let cost_line = Line::from(Span::styled(
         card.cost_str(),
-        theme::card_value().bg(surface),
+        theme::card_value()
+            .fg(theme::cost_color_for(card.cost, cost_scale))
+            .bg(surface),
     ));
     frame.render_widget(cost_line, card_areas[1]);
 

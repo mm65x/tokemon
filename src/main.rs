@@ -350,6 +350,20 @@ fn cmd_status(cli: &Cli, config: &Config) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn statusline_cost_scale(freq: Frequency, budget: &config::BudgetConfig) -> render::CostScale {
+    match freq {
+        Frequency::Daily => render::CostScale::Daily {
+            budget: budget.daily,
+        },
+        Frequency::Weekly => render::CostScale::Weekly {
+            budget: budget.weekly,
+        },
+        Frequency::Monthly => render::CostScale::Monthly {
+            budget: budget.monthly,
+        },
+    }
+}
+
 fn cmd_statusline(cli: &Cli, config: &Config, show_burn_rate: bool) -> anyhow::Result<()> {
     let freq = cli.frequency(config);
     let since = frequency_since(freq, config.timezone);
@@ -407,35 +421,35 @@ fn cmd_statusline(cli: &Cli, config: &Config, show_burn_rate: bool) -> anyhow::R
     let burn_suffix = show_burn_rate
         .then(|| pacemaker::format_burn_rate(&pacemaker::compute_burn_rate(&entries)));
 
-    match (budget_str, burn_suffix) {
-        (Some(bs), Some(br)) => println!(
-            "${:.2} | {} | {} | {} | {} | {}",
+    let cost_scale = statusline_cost_scale(freq, &config.budget);
+    let use_color = render::use_color();
+
+    if budget_str.is_none() && burn_suffix.is_none() {
+        render::print_statusline(
             total_cost,
+            total_tokens,
+            provider_count,
+            period_label,
+            cost_scale,
+            use_color,
+        );
+    } else {
+        let mut line = format!(
+            "{} | {} | {} | {}",
+            render::format_cost_styled_for(total_cost, cost_scale, use_color),
             render::format_tokens_short(total_tokens),
             format_provider_count(provider_count),
             period_label,
-            bs,
-            br
-        ),
-        (Some(bs), None) => println!(
-            "${:.2} | {} | {} | {} | {}",
-            total_cost,
-            render::format_tokens_short(total_tokens),
-            format_provider_count(provider_count),
-            period_label,
-            bs
-        ),
-        (None, Some(br)) => println!(
-            "{} | {} | {} | {} | {}",
-            render::format_cost(total_cost),
-            render::format_tokens_short(total_tokens),
-            format_provider_count(provider_count),
-            period_label,
-            br
-        ),
-        (None, None) => {
-            render::print_statusline(total_cost, total_tokens, provider_count, period_label);
+        );
+        if let Some(bs) = budget_str {
+            line.push_str(" | ");
+            line.push_str(&bs);
         }
+        if let Some(br) = burn_suffix {
+            line.push_str(" | ");
+            line.push_str(&br);
+        }
+        println!("{line}");
     }
 
     Ok(())

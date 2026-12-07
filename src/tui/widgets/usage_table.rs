@@ -98,6 +98,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
                 sess.thinking_tokens,
                 sess.total_tokens,
                 sess.cost,
+                crate::render::CostScale::Item,
                 theme::text(),
                 false,
                 0.0,
@@ -122,6 +123,18 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
 
             let header_style = theme::text_bold();
             let sub_style = theme::text();
+            let period_scale = match app.scope {
+                crate::tui::app::Scope::Today | crate::tui::app::Scope::Week => {
+                    crate::render::CostScale::Daily {
+                        budget: app.config.budget.daily,
+                    }
+                }
+                crate::tui::app::Scope::Month | crate::tui::app::Scope::AllTime => {
+                    crate::render::CostScale::Weekly {
+                        budget: app.config.budget.weekly,
+                    }
+                }
+            };
 
             // Period summary row
             let total = summary.total_input
@@ -140,6 +153,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
                 summary.total_thinking,
                 total,
                 summary.total_cost,
+                period_scale,
                 header_style,
                 is_current,
                 0.0, // no per-cell highlight on period header
@@ -198,6 +212,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
                         mu.thinking_tokens,
                         model_total,
                         mu.cost_usd,
+                        crate::render::CostScale::Item,
                         sub_style,
                         is_current,
                         intensity,
@@ -257,6 +272,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
                 mu.thinking_tokens,
                 total,
                 mu.cost_usd,
+                app.cost_scale_for(app.scope),
                 row_style,
                 true,
                 intensity,
@@ -469,6 +485,7 @@ impl ColumnSet {
         thinking: u64,
         total: u64,
         cost: f64,
+        cost_scale: crate::render::CostScale,
         base_style: Style,
         use_color: bool,
         highlight_intensity: f64,
@@ -574,7 +591,7 @@ impl ColumnSet {
         if self.show_cost {
             let cost_s = format_cost(cost);
             let normal_cost = if use_color {
-                base_style.fg(theme::cost_color(cost))
+                base_style.fg(theme::cost_color_for(cost, cost_scale))
             } else {
                 base_style
             };
@@ -834,6 +851,7 @@ mod tests {
             0,
             5,
             0.1,
+            crate::render::CostScale::Item,
             Style::default(),
             false,
             0.0,

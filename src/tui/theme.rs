@@ -101,18 +101,20 @@ pub fn border() -> Style {
     Style::default().fg(BORDER).bg(BG)
 }
 
-/// Cost foreground color based on value.
+/// Cost foreground color based on value and time-horizon scale.
 #[must_use]
-pub fn cost_color(cost: f64) -> Color {
-    if cost == 0.0 {
-        DIM
-    } else if cost < 1.0 {
-        GREEN
-    } else if cost < 10.0 {
-        YELLOW
-    } else {
-        RED
+pub fn cost_color_for(cost: f64, scale: crate::render::CostScale) -> Color {
+    match crate::render::cost_rgb(cost, scale) {
+        Some((r, g, b)) => Color::Rgb(r, g, b),
+        None => DIM,
     }
+}
+
+/// Cost foreground color based on item-level value.
+#[must_use]
+#[allow(dead_code)]
+pub fn cost_color(cost: f64) -> Color {
+    cost_color_for(cost, crate::render::CostScale::Item)
 }
 
 /// Token foreground color based on value (dim for zeros).
@@ -235,5 +237,24 @@ fn lerp_color(from: Color, to: Color, t: f64) -> Color {
                 from
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::render::CostScale;
+
+    #[test]
+    fn cost_color_for_maps_zero_to_dim_and_positive_to_rgb() {
+        assert_eq!(cost_color_for(0.0, CostScale::Item), DIM);
+        assert!(matches!(
+            cost_color_for(35.0, CostScale::Daily { budget: None }),
+            Color::Rgb(_, _, _)
+        ));
+        assert_ne!(
+            cost_color_for(35.0, CostScale::Daily { budget: None }),
+            cost_color_for(35.0, CostScale::Monthly { budget: None })
+        );
     }
 }

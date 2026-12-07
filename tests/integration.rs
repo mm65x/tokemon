@@ -1119,3 +1119,116 @@ fn test_cli_update_help_and_offline_guard() {
         "expected offline error in stderr, got: {stderr}"
     );
 }
+
+#[test]
+fn test_cli_mcp_enhancements_end_to_end() {
+    use std::fs;
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    use tempfile::TempDir;
+
+    let dir = TempDir::new().unwrap();
+    let home = dir.path();
+    let cfg_dir = home.join(".config/tokemon");
+    fs::create_dir_all(&cfg_dir).unwrap();
+    fs::write(cfg_dir.join("config.toml"), "[budget]\ndaily = 20.0\n").unwrap();
+
+    let today = chrono::Utc::now().date_naive();
+    let ts_today = format!("{today}T10:00:00Z");
+    let claude_dir = home.join(".claude/projects/mcp-e2e");
+    fs::create_dir_all(&claude_dir).unwrap();
+    let rec1 = serde_json::json!({
+        "type": "assistant",
+        "timestamp": ts_today,
+        "sessionId": "mcp-sess-1",
+        "message": {
+            "id": "msg-mcp-1",
+            "model": "claude-sonnet-4-6",
+            "usage": {
+                "input_tokens": 300,
+                "output_tokens": 120,
+                "cache_read_input_tokens": 600
+            }
+        }
+    });
+    fs::write(claude_dir.join("mcp-sess-1.jsonl"), format!("{rec1}\n")).unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_tokemon");
+    let cfg_out = Command::new(bin)
+        .args(["mcp", "--json", "config", "--client", "codex"])
+        .output()
+        .expect("run tokemon mcp config");
+    assert!(cfg_out.status.success());
+    let cfg_json: serde_json::Value = serde_json::from_slice(&cfg_out.stdout).unwrap();
+    assert_eq!(cfg_json["client"], "codex");
+    assert!(cfg_json["snippet"]
+        .as_str()
+        .unwrap()
+        .contains("[mcp_servers.tokemon]"));
+
+    let mut mcp = Command::new(bin)
+        .args(["mcp", "--offline", "--no-cost", "--watch-interval", "1"])
+        .env("TOKEMON_HOME", home)
+        .env_remove("TOKEMON_CACHE_DIR")
+        .env_remove("TOKEMON_CONFIG_DIR")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn mcp");
+
+    {
+        let stdin = mcp.stdin.as_mut().unwrap();
+        let msgs = [
+            serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}),
+            serde_json::json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+            serde_json::json!({"jsonrpc":"2.0","method":"notifications/cancelled"}),
+            serde_json::json!({"jsonrpc":"2.0","id":2,"method":"ping"}),
+            serde_json::json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"list_sessions","arguments":{}}}),
+            serde_json::json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"get_model_breakdown","arguments":{"group_by":"model-client"}}}),
+            serde_json::json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"get_burn_rate","arguments":{}}}),
+            serde_json::json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"get_providers","arguments":{}}}),
+            serde_json::json!({"jsonrpc":"2.0","id":7,"method":"resources/read","params":{"uri":"tokemon://budget/status"}}),
+            serde_json::json!({"jsonrpc":"2.0","id":8,"method":"prompts/get","params":{"name":"budget_check","arguments":{}}}),
+        ];
+        for m in msgs {
+            writeln!(stdin, "{m}").unwrap();
+        }
+    }
+
+    let out = mcp.wait_with_output().unwrap();
+    assert!(out.status.success());
+    let lines: Vec<serde_json::Value> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(|l| serde_json::from_str(l).expect("valid mcp line"))
+        .collect();
+    assert_eq!(lines.len(), 8);
+    assert_eq!(lines[0]["result"]["protocolVersion"], "2025-06-18");
+    assert_eq!(lines[1]["result"], serde_json::json!({}));
+
+    let sessions: serde_json::Value =
+        serde_json::from_str(lines[2]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(sessions["total_matching_sessions"], 1);
+    assert_eq!(sessions["sessions"][0]["session_id"], "mcp-sess-1");
+
+    let models: serde_json::Value =
+        serde_json::from_str(lines[3]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(models["total_tokens"], 1020);
+    assert_eq!(models["models"][0]["cache_hit_pct"], 66.7);
+
+    let burn: serde_json::Value =
+        serde_json::from_str(lines[4]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(burn["window_minutes"], 60);
+
+    let providers: serde_json::Value =
+        serde_json::from_str(lines[5]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert!(providers["detected_count"].as_u64().unwrap() >= 1);
+
+    let budget_res: serde_json::Value =
+        serde_json::from_str(lines[6]["result"]["contents"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(budget_res["daily"]["limit"], 20.0);
+
+    let prompt_msg = lines[7]["result"]["messages"][0]["content"]["text"]
+        .as_str()
+        .unwrap();
+    assert!(prompt_msg.contains("Budget status JSON:"));
+}

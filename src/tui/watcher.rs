@@ -88,7 +88,7 @@ fn run_watcher(event_tx: &mpsc::UnboundedSender<Event>, poll_interval: Duration)
     let mut watch_dirs: Vec<PathBuf> = registry
         .all()
         .iter()
-        .map(|s| s.data_dir())
+        .flat_map(|s| s.watch_dirs())
         .filter(|d| d.exists())
         .collect();
     watch_dirs.sort();

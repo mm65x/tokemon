@@ -899,7 +899,7 @@ fn spawn_background_watcher(
         let mut watch_dirs: Vec<PathBuf> = registry
             .all()
             .into_iter()
-            .map(Source::data_dir)
+            .flat_map(Source::watch_dirs)
             .filter(|dir| dir.exists())
             .collect();
         watch_dirs.sort();

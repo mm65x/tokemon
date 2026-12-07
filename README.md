@@ -268,7 +268,7 @@ Prices are in USD per token. Entries are merged by exact model key after the bas
 
 Run `tokemon source configure` to open the interactive source editor. It can create a generic JSONL template or a nested-usage template, edit the root paths and dotted JSON mappings, test a definition against bounded local discovery, and save validated definitions under the configuration directory. Invalid definitions are rejected before saving; the editor never executes commands or writes to a source log.
 
-Use `n` or `N` to add a template, `Enter` to edit a field, `t` to test, `s` to save, `d` to delete, and `Esc` to close. Roots accept comma-separated absolute paths or `~/` paths. This makes it possible to add a compatible local harness without changing the binary.
+Use `n` or `N` to add a template, `Enter` to edit a field, `t` to test, `s` to save, `d` to delete, and `Esc` to close. Roots accept comma-separated absolute paths or `~/` paths. You can also set `format = "antigravity"` in a TOML definition (`schema_version`, `name`, `display_name`, `format`, `roots`) to register additional Antigravity-compatible `brain` directories as their own named provider, or set `TOKEMON_ANTIGRAVITY_DIRS` to include extra `brain` roots under `antigravity`. This makes it possible to add a compatible local harness without changing the binary.
 
 ## Supported Providers
 
@@ -277,7 +277,7 @@ Use `n` or `N` to add a template, `Enter` to edit a field, `t` to test, `s` to s
 | Claude Code | `~/.claude/projects/{project}/{uuid}.jsonl` | JSONL |
 | Codex CLI | `~/.codex/sessions/YYYY/MM/DD/*.jsonl` | JSONL |
 | Gemini CLI | `~/.gemini/tmp/{project}/chats/session-*.json` | JSON |
-| Antigravity | `~/.gemini/antigravity{,-cli}/brain/*/.system_generated/logs/transcript.jsonl` (tokens), `~/.gemini/antigravity{,-cli}/conversations/*.db` (model) | JSONL + SQLite |
+| Antigravity | `~/.gemini/antigravity{,-cli}/brain/*/.system_generated/logs/transcript.jsonl` (tokens), `~/.gemini/antigravity{,-cli}/conversations/*.db` (model), plus `TOKEMON_ANTIGRAVITY_DIRS` | JSONL + SQLite |
 | Amp | `~/.local/share/amp/threads/` | JSONL |
 | OpenCode | `~/.local/share/opencode/opencode.db` | SQLite |
 | Cline | VSCode globalStorage | JSON |

@@ -1232,3 +1232,190 @@ fn test_cli_mcp_enhancements_end_to_end() {
         .unwrap();
     assert!(prompt_msg.contains("Budget status JSON:"));
 }
+
+#[test]
+fn test_cli_antigravity_custom_format_and_env_dirs() {
+    use std::fs;
+    use std::process::Command;
+
+    fn varint(mut v: u64) -> Vec<u8> {
+        let mut out = Vec::new();
+        loop {
+            let byte = (v & 0x7F) as u8;
+            v >>= 7;
+            if v == 0 {
+                out.push(byte);
+                return out;
+            }
+            out.push(byte | 0x80);
+        }
+    }
+    fn len_field(number: u64, payload: &[u8]) -> Vec<u8> {
+        let mut out = varint(number << 3 | 2);
+        out.extend(varint(payload.len() as u64));
+        out.extend_from_slice(payload);
+        out
+    }
+    fn gen_row(steps: &[u64], id: &str, display: Option<&str>) -> Vec<u8> {
+        let mut meta = len_field(19, id.as_bytes());
+        if let Some(disp) = display {
+            meta.extend(len_field(21, disp.as_bytes()));
+        }
+        let packed: Vec<u8> = steps.iter().flat_map(|s| varint(*s)).collect();
+        let mut blob = len_field(2, &packed);
+        blob.extend(len_field(1, &meta));
+        blob
+    }
+
+    let sandbox = tempfile::tempdir().expect("create temp sandbox");
+    let home = sandbox.path();
+    let custom_root = home.join("custom-agy");
+    let custom_logs = custom_root.join("brain/c1/.system_generated/logs");
+    fs::create_dir_all(&custom_logs).expect("create custom antigravity brain");
+
+    fs::write(
+        custom_logs.join("transcript.jsonl"),
+        concat!(
+            r#"{"step_index":1,"type":"PLANNER_RESPONSE","created_at":"2026-04-02T10:00:00Z","input_tokens":10,"output_tokens":5}"#,
+            "\n",
+            r#"{"step_index":2,"type":"PLANNER_RESPONSE","created_at":"2026-04-02T10:01:00Z","input_tokens":20,"output_tokens":5}"#,
+            "\n",
+            r#"{"step_index":3,"type":"PLANNER_RESPONSE","created_at":"2026-04-02T10:02:00Z","input_tokens":30,"output_tokens":5}"#,
+            "\n",
+            r#"{"step_index":4,"type":"PLANNER_RESPONSE","created_at":"2026-04-02T10:03:00Z","input_tokens":40,"output_tokens":5}"#,
+            "\n",
+            r#"{"step_index":5,"type":"PLANNER_RESPONSE","created_at":"2026-04-02T10:04:00Z","model":"route-x|gpt-5@default","input_tokens":50,"output_tokens":5}"#,
+            "\n",
+        ),
+    )
+    .expect("write transcript");
+
+    let custom_conv = custom_root.join("conversations");
+    fs::create_dir_all(&custom_conv).expect("create conversations dir");
+    let db = rusqlite::Connection::open(custom_conv.join("c1.db")).expect("open c1.db");
+    db.execute_batch("CREATE TABLE gen_metadata (idx integer, data blob, PRIMARY KEY (idx));")
+        .expect("create gen_metadata");
+    let long_id = format!(
+        "alpha-v2|backend/region/checkpoints/{}/step_42",
+        "segment-long/".repeat(10)
+    );
+    assert!(long_id.len() > 128);
+    let rows = [
+        gen_row(&[1], &long_id, Some("Alpha Pro")),
+        gen_row(
+            &[2],
+            "route-3p|claude-sonnet-4-6@default",
+            Some("Claude Sonnet 4.6"),
+        ),
+        gen_row(&[3], "MODEL_CUSTOM_SHARED", Some("Slot Model A")),
+        gen_row(&[4], "MODEL_CUSTOM_SHARED", Some("Slot Model B")),
+    ];
+    for (idx, row) in rows.iter().enumerate() {
+        db.execute(
+            "INSERT INTO gen_metadata (idx, data) VALUES (?1, ?2)",
+            rusqlite::params![idx as i64, row],
+        )
+        .expect("insert gen_metadata");
+    }
+    drop(db);
+
+    let sources_dir = home.join(".config/tokemon/sources");
+    fs::create_dir_all(&sources_dir).expect("create sources dir");
+    let def_path = sources_dir.join("custom-agy.toml");
+    fs::write(
+        &def_path,
+        "schema_version = 1\nname = \"custom-agy\"\ndisplay_name = \"Custom AGY\"\nformat = \"antigravity\"\nroots = [\"~/custom-agy/brain\"]\n",
+    )
+    .expect("write custom source definition");
+
+    let bin = env!("CARGO_BIN_EXE_tokemon");
+    let validate = Command::new(bin)
+        .args(["source", "validate", def_path.to_str().unwrap()])
+        .env("TOKEMON_HOME", home)
+        .env_remove("TOKEMON_CACHE_DIR")
+        .env_remove("TOKEMON_CONFIG_DIR")
+        .output()
+        .expect("run source validate");
+    assert!(
+        validate.status.success(),
+        "validate failed: {}",
+        String::from_utf8_lossy(&validate.stderr)
+    );
+    let validate_out = String::from_utf8_lossy(&validate.stdout);
+    assert!(validate_out.contains("Discovered files: 1"));
+    assert!(validate_out.contains("Parsed records: 5"));
+
+    let custom_report = Command::new(bin)
+        .args([
+            "report",
+            "-p",
+            "custom-agy",
+            "--offline",
+            "--json",
+            "--no-cost",
+        ])
+        .env("TOKEMON_HOME", home)
+        .env_remove("TOKEMON_CACHE_DIR")
+        .env_remove("TOKEMON_CONFIG_DIR")
+        .env_remove("TOKEMON_ANTIGRAVITY_DIRS")
+        .output()
+        .expect("run report for custom-agy");
+    assert!(custom_report.status.success());
+    let custom_json: serde_json::Value = serde_json::from_slice(&custom_report.stdout).unwrap();
+    assert_eq!(custom_json["total_tokens"].as_u64(), Some(175));
+    assert_eq!(
+        custom_json["providers_found"],
+        serde_json::json!(["custom-agy"])
+    );
+    let model_names: Vec<&str> = custom_json["summaries"][0]["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|m| m["model"].as_str())
+        .collect();
+    for expected in [
+        "Alpha Pro",
+        "claude-sonnet-4-6",
+        "Slot Model A",
+        "Slot Model B",
+        "gpt-5",
+    ] {
+        assert!(
+            model_names.contains(&expected),
+            "missing model {expected} in {model_names:?}"
+        );
+    }
+
+    // Also verify TOKEMON_ANTIGRAVITY_DIRS adds extra brain dirs under the built-in antigravity provider.
+    let extra_brain = home.join("extra-agy/brain");
+    let extra_logs = extra_brain.join("c2/.system_generated/logs");
+    fs::create_dir_all(&extra_logs).expect("create extra brain");
+    fs::write(
+        extra_logs.join("transcript.jsonl"),
+        r#"{"step_index":1,"type":"PLANNER_RESPONSE","created_at":"2026-04-03T10:00:00Z","model":"gemini-4-hydrogen","input_tokens":75,"output_tokens":25}"#,
+    )
+    .expect("write extra transcript");
+
+    let env_report = Command::new(bin)
+        .args([
+            "report",
+            "-p",
+            "antigravity",
+            "--offline",
+            "--json",
+            "--no-cost",
+        ])
+        .env("TOKEMON_HOME", home)
+        .env("TOKEMON_ANTIGRAVITY_DIRS", &extra_brain)
+        .env_remove("TOKEMON_CACHE_DIR")
+        .env_remove("TOKEMON_CONFIG_DIR")
+        .output()
+        .expect("run report with TOKEMON_ANTIGRAVITY_DIRS");
+    assert!(env_report.status.success());
+    let env_json: serde_json::Value = serde_json::from_slice(&env_report.stdout).unwrap();
+    assert_eq!(env_json["total_tokens"].as_u64(), Some(100));
+    assert_eq!(
+        env_json["providers_found"],
+        serde_json::json!(["antigravity"])
+    );
+}

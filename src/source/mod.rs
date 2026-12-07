@@ -11,6 +11,7 @@ pub mod custom;
 pub mod discover;
 pub mod droid;
 pub mod gemini;
+pub mod hermes;
 pub mod json_session_source;
 pub mod jsonl_source;
 pub mod kilo_code;
@@ -113,6 +114,7 @@ impl SourceSet {
             Box::new(qwen::QwenSource::new()),
             Box::new(piebald::PiebaldSource::new()),
             Box::new(cursor::CursorSource::new()),
+            Box::new(hermes::HermesSource::new()),
         ];
         providers.extend(
             custom::CustomSource::load_configured()

@@ -712,6 +712,7 @@ pub(crate) fn static_provider(raw: &str) -> Cow<'static, str> {
         "qwen" => Cow::Borrowed("qwen"),
         "piebald" => Cow::Borrowed("piebald"),
         "cursor" => Cow::Borrowed("cursor"),
+        "hermes" => Cow::Borrowed("hermes"),
         other => Cow::Owned(other.to_string()),
     }
 }

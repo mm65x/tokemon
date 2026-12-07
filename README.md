@@ -24,8 +24,7 @@ Unified token usage tracking across all your AI coding tools. `tokemon top` prov
 - **Cost estimation** — LiteLLM pricing database with three-level model name matching
 - **SQLite cache** — parsed data is cached for instant repeated runs and survives log rotation
 - **Budget pacemaker** — set daily/weekly/monthly spending limits with progress tracking
-- **Statusline mode** — compact one-line output for shell prompts and status bars (`tokemon statusline`)
-- **Versioned status JSON** — stable machine-readable summaries for lightweight clients (`tokemon status --json`)
+- **Status & versioned JSON** — compact one-line summary for shell prompts (`tokemon status`) or stable machine-readable JSON (`tokemon status --json`)
 - **Session breakdown** — per-session cost analysis across all providers (`tokemon sessions`)
 - **MCP server** — expose usage data to AI tools via Model Context Protocol (`tokemon mcp`)
 - **Two display modes** — compact one-row-per-day (default) or detailed per-model breakdown with responsive API Provider and Client columns
@@ -148,15 +147,17 @@ tokemon budget
 # Per-session cost breakdown
 tokemon sessions
 
-# Statusline for shell prompts
-tokemon statusline
+# Statusline for shell prompts (or --json for structured data)
+tokemon status
 # $42.17 | 1.2B | 1 provider | today
 
-tokemon statusline --burn-rate
+tokemon status --burn-rate
 # $42.17 | 1.2B | 1 provider | today | $1.42/hr · 14.5K/m
 
-tokemon statusline -f weekly
+tokemon status -f weekly
 # $313 | 8.4B | 2 providers | this week
+
+tokemon status --json
 
 # Check for or install new releases
 tokemon update --check
@@ -171,8 +172,7 @@ tokemon [OPTIONS] <COMMAND>
 Commands:
   top          Live monitoring dashboard
   report       Generate a static usage report (table, json, or csv)
-  status       Emit a versioned machine-readable status document
-  statusline   Compact one-line output for shell prompts and status bars
+  status       Compact one-line status for shell prompts (or versioned JSON with --json)
   budget       Show spending vs configured limits
   sessions     Show per-session cost breakdown
   discover     List auto-detected providers on this machine

@@ -70,8 +70,8 @@ echo "[6/11] report -f monthly --csv"
 REPORT_CSV="$(run_sandboxed report -f monthly --offline --csv)"
 grep -qE "^date,|^[0-9]{4}-" <<<"$REPORT_CSV"
 
-echo "[7/11] status"
-run_sandboxed status --offline | python3 -c '
+echo "[7/11] status --json"
+run_sandboxed status --json --offline | python3 -c '
 import json, sys
 data = json.load(sys.stdin)
 assert data["schema_version"] == 1, data
@@ -81,9 +81,9 @@ assert data["total_cost"] > 0, data
 assert data["capabilities"]["cost"] is True, data
 '
 
-echo "[8/11] statusline"
-STATUSLINE_OUT="$(run_sandboxed statusline --offline)"
-grep -qF "|" <<<"$STATUSLINE_OUT"
+echo "[8/11] status (one-line)"
+STATUS_OUT="$(run_sandboxed status --offline)"
+grep -qF "|" <<<"$STATUS_OUT"
 
 echo "[9/11] budget"
 BUDGET_OUT="$(run_sandboxed budget --offline)"

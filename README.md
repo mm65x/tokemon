@@ -7,19 +7,19 @@
     <a href="https://crates.io/crates/tokemon"><img alt="crates.io" src="https://img.shields.io/crates/v/tokemon.svg"></a>
     <a href="https://opensource.org/licenses/MIT"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-blue.svg"></a>
     <a href="https://www.rust-lang.org/"><img alt="Built with Rust" src="https://img.shields.io/badge/built%20with-Rust-orange.svg"></a>
-    <img alt="18 providers" src="https://img.shields.io/badge/providers-18-green.svg">
+    <img alt="19 providers" src="https://img.shields.io/badge/providers-19-green.svg">
   </p>
 </p>
 
 ---
 
-Unified token usage tracking across all your AI coding tools. `tokemon top` provides a live, continuously updating dashboard of your token usage and costs across 18 different providers (plus custom JSONL sources). It reads local session logs, estimates costs via LiteLLM pricing, and presents beautiful TUI monitoring, static reports, or raw JSON.
+Unified token usage tracking across all your AI coding tools. `tokemon top` provides a live, continuously updating dashboard of your token usage and costs across 19 different providers (plus custom JSONL sources). It reads local session logs, estimates costs via LiteLLM pricing, and presents beautiful TUI monitoring, static reports, or raw JSON.
 
 ![tokemon dashboard](assets/dashboard.png)
 
 ## Highlights
 
-- **18 providers + custom sources** — Claude Code, Codex, Gemini CLI, Antigravity, Amp, OpenCode, Cline, Roo Code, Kilo Code, Copilot, Continue, Pi Agent, Kimi, Droid, OpenClaw, Qwen Code, Piebald, Cursor (plus declarative JSONL sources via `tokemon source`)
+- **19 providers + custom sources** — Claude Code, Codex, Gemini CLI, Antigravity, Amp, OpenCode, Cline, Roo Code, Kilo Code, Copilot, Continue, Pi Agent, Kimi, Droid, OpenClaw, Qwen Code, Piebald, Cursor, Hermes Agent (plus declarative sources via `tokemon source`)
 - **Auto-discovery** — detects which tools are installed and finds their log directories automatically
 - **Cost estimation** — LiteLLM pricing database with three-level model name matching
 - **SQLite cache** — parsed data is cached for instant repeated runs and survives log rotation
@@ -291,6 +291,7 @@ Use `n` or `N` to add a template, `Enter` to edit a field, `t` to test, `s` to s
 | Kimi | `~/.kimi/sessions/` | JSONL |
 | Droid | `~/.factory/sessions/` | JSONL |
 | OpenClaw | `~/.openclaw/sessions/` | JSONL |
+| Hermes Agent | `~/.hermes/state.db` and `~/.hermes/profiles/*/state.db` (`$HERMES_HOME` override) | SQLite |
 | Piebald | `~/Library/Application Support/piebald/app.db` | SQLite (stub) |
 
 Adding a new source requires implementing the `Source` trait — see `src/source/jsonl_source.rs` for a template that covers most JSONL-based tools in ~20 lines.

@@ -28,6 +28,7 @@ pub fn display_client(raw: &str) -> Cow<'static, str> {
         "qwen" => "Qwen Code".into(),
         "piebald" => "Piebald".into(),
         "cursor" => "Cursor".into(),
+        "hermes" => "Hermes Agent".into(),
         other => Cow::Owned(title_case(other)),
     }
 }
@@ -207,6 +208,7 @@ mod tests {
         assert_eq!(display_client("antigravity"), "Antigravity");
         assert_eq!(display_client("copilot"), "GitHub Copilot");
         assert_eq!(display_client("continue"), "Continue");
+        assert_eq!(display_client("hermes"), "Hermes Agent");
         // Unknown gets title-cased
         assert_eq!(display_client("my-tool"), "My Tool");
     }

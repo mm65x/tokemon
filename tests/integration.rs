@@ -1419,3 +1419,95 @@ fn test_cli_antigravity_custom_format_and_env_dirs() {
         serde_json::json!(["antigravity"])
     );
 }
+
+#[test]
+fn test_cli_hermes_main_and_profile_databases() {
+    use std::fs;
+    use std::process::Command;
+
+    let sandbox = tempfile::tempdir().expect("create temp sandbox");
+    let home = sandbox.path();
+    let hermes_dir = home.join(".hermes");
+    let profile_dir = hermes_dir.join("profiles/work");
+    fs::create_dir_all(&profile_dir).expect("create hermes profile dir");
+
+    let main_conn = rusqlite::Connection::open(hermes_dir.join("state.db")).expect("open main db");
+    main_conn
+        .execute_batch(
+            "CREATE TABLE sessions (
+                id TEXT PRIMARY KEY,
+                source TEXT NOT NULL,
+                model TEXT,
+                started_at REAL NOT NULL,
+                ended_at REAL,
+                input_tokens INTEGER DEFAULT 0,
+                output_tokens INTEGER DEFAULT 0,
+                cache_read_tokens INTEGER DEFAULT 0,
+                cache_write_tokens INTEGER DEFAULT 0,
+                reasoning_tokens INTEGER DEFAULT 0,
+                billing_provider TEXT,
+                estimated_cost_usd REAL,
+                actual_cost_usd REAL
+            );
+            INSERT INTO sessions VALUES (
+                'h-main', 'cli', 'nvidia/nemotron-3-nano-30b-a3b:free',
+                1774803402.02799, NULL, 1000, 200, 0, 0, 0, 'openrouter', 0.0, NULL
+            );",
+        )
+        .expect("seed main hermes db");
+    drop(main_conn);
+
+    let work_conn = rusqlite::Connection::open(profile_dir.join("state.db")).expect("open work db");
+    work_conn
+        .execute_batch(
+            "CREATE TABLE sessions (
+                id TEXT PRIMARY KEY,
+                source TEXT NOT NULL,
+                model TEXT,
+                started_at REAL NOT NULL,
+                ended_at REAL,
+                input_tokens INTEGER DEFAULT 0,
+                output_tokens INTEGER DEFAULT 0
+            );
+            CREATE TABLE session_model_usage (
+                session_id TEXT,
+                model TEXT,
+                billing_provider TEXT,
+                task TEXT,
+                input_tokens INTEGER,
+                output_tokens INTEGER,
+                cache_read_tokens INTEGER,
+                cache_write_tokens INTEGER,
+                reasoning_tokens INTEGER,
+                estimated_cost_usd REAL,
+                actual_cost_usd REAL,
+                first_seen REAL,
+                last_seen REAL
+            );
+            INSERT INTO sessions VALUES ('h-work', 'cli', 'gpt-4o', 1774804000.0, NULL, 9999, 9999);
+            INSERT INTO session_model_usage VALUES (
+                'h-work', 'gpt-4o', 'openai', 'main', 300, 100, 50, 0, 0, NULL, NULL, 1774804000.0, 1774804050.0
+            );",
+        )
+        .expect("seed work hermes db");
+    drop(work_conn);
+
+    let bin = env!("CARGO_BIN_EXE_tokemon");
+    let out = Command::new(bin)
+        .args(["report", "-p", "hermes", "--offline", "--json", "--no-cost"])
+        .env("TOKEMON_HOME", home)
+        .env_remove("HERMES_HOME")
+        .env_remove("TOKEMON_CACHE_DIR")
+        .env_remove("TOKEMON_CONFIG_DIR")
+        .output()
+        .expect("run tokemon report -p hermes");
+    assert!(
+        out.status.success(),
+        "hermes report failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).expect("parse json");
+    assert_eq!(report["providers_found"], serde_json::json!(["hermes"]));
+    assert_eq!(report["total_tokens"].as_u64(), Some(1200 + 450));
+}

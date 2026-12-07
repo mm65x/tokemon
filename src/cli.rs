@@ -189,7 +189,7 @@ pub enum Commands {
         #[arg(long, default_value = "5")]
         watch_interval: u64,
     },
-    /// Check for or install the latest tokemon release
+    /// Check for or install the latest tokemon release (uses cargo when installed via cargo)
     Update {
         /// Check for available updates without installing
         #[arg(long)]

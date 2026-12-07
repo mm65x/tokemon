@@ -34,7 +34,7 @@ mod types;
 mod update;
 
 use cache::Cache;
-use cli::{Cli, Commands, Frequency, OutputFormat, SourceCommands};
+use cli::{Cli, Commands, Frequency, McpCommands, OutputFormat, SourceCommands};
 use config::{Config, TimezoneMode};
 use pipeline::load_and_price;
 use source::{Source, SourceSet};
@@ -58,7 +58,14 @@ fn main() -> anyhow::Result<()> {
         Commands::Budget => cmd_budget(&cli, &config),
         Commands::Sessions { top } => cmd_sessions(&cli, &config, *top),
         Commands::Prune { before } => cmd_prune(*before),
-        Commands::Mcp => mcp::run(&cli, &config),
+        Commands::Mcp {
+            command,
+            no_watch,
+            watch_interval,
+        } => match command {
+            Some(McpCommands::Config { client }) => mcp::print_client_config(client, cli.json),
+            None => mcp::run(&cli, &config, !*no_watch, *watch_interval),
+        },
         Commands::Update {
             check,
             version,

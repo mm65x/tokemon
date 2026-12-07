@@ -181,7 +181,7 @@ Commands:
   config       Open the interactive configuration editor
   prune        Delete old preserved data from the cache
   update       Check for or install the latest tokemon release
-  mcp          Start MCP (Model Context Protocol) server over stdio
+  mcp          Start MCP server over stdio, or print client setup config (mcp config)
   help         Print this message or the help of the given subcommand(s)
 
 Options:
@@ -334,7 +334,7 @@ src/
 │   ├── sparkline_data.rs# Rendering sparklines
 │   ├── theme.rs         # TUI color palette
 │   └── widgets/         # TUI components (usage table, summary cards)
-├── mcp.rs               # MCP server (Model Context Protocol)
+├── mcp.rs               # MCP server (tools, resources, prompts, watcher, client config)
 ├── paths.rs             # Platform-specific path resolution
 ├── update.rs            # Self-update checker and release installer
 └── source/

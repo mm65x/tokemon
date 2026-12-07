@@ -58,31 +58,37 @@ jobs:
         run: cargo publish --dry-run
 
   build:
-    name: Build (${{ matrix.target }})
+    name: Build (${{ matrix.label }})
     needs: verify
     runs-on: ${{ matrix.os }}
     strategy:
       matrix:
         include:
-          - target: x86_64-unknown-linux-gnu
+          - label: x86_64-unknown-linux-gnu
+            toolchain_targets: x86_64-unknown-linux-gnu
+            targets: x86_64-unknown-linux-gnu
             os: ubuntu-latest
-          - target: aarch64-unknown-linux-gnu
+          - label: aarch64-unknown-linux-gnu
+            toolchain_targets: aarch64-unknown-linux-gnu
+            targets: aarch64-unknown-linux-gnu
             os: ubuntu-latest
-          - target: x86_64-apple-darwin
+          - label: apple-darwin
+            toolchain_targets: aarch64-apple-darwin, x86_64-apple-darwin
+            targets: aarch64-apple-darwin x86_64-apple-darwin
             os: macos-latest
-          - target: aarch64-apple-darwin
-            os: macos-latest
-          - target: x86_64-pc-windows-msvc
+          - label: x86_64-pc-windows-msvc
+            toolchain_targets: x86_64-pc-windows-msvc
+            targets: x86_64-pc-windows-msvc
             os: windows-latest
     steps:
       - uses: actions/checkout@v4
 
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}
+          targets: ${{ matrix.toolchain_targets }}
 
       - name: Install cross-compilation tools
-        if: matrix.target == 'aarch64-unknown-linux-gnu'
+        if: matrix.label == 'aarch64-unknown-linux-gnu'
         run: |
           sudo apt-get update
           sudo apt-get install -y gcc-aarch64-linux-gnu
@@ -90,29 +96,32 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
-          key: ${{ matrix.target }}
+          key: ${{ matrix.label }}
 
-      - name: Build
-        run: cargo build --release --target ${{ matrix.target }}
-
-      - name: Package (unix)
+      - name: Build and package (unix)
         if: runner.os != 'Windows'
+        shell: bash
         run: |
-          cd target/${{ matrix.target }}/release
-          tar czf ../../../tokemon-${{ matrix.target }}.tar.gz tokemon
-          cd ../../..
+          for target in ${{ matrix.targets }}; do
+            cargo build --release --target "$target"
+            (cd "target/$target/release" && tar czf "../../../tokemon-${target}.tar.gz" tokemon)
+          done
 
-      - name: Package (windows)
+      - name: Build and package (windows)
         if: runner.os == 'Windows'
         run: |
-          cd target/${{ matrix.target }}/release
-          7z a ../../../tokemon-${{ matrix.target }}.zip tokemon.exe
+          cargo build --release --target ${{ matrix.targets }}
+          cd target/${{ matrix.targets }}/release
+          7z a ../../../tokemon-${{ matrix.targets }}.zip tokemon.exe
           cd ../../..
 
       - uses: actions/upload-artifact@v4
         with:
-          name: tokemon-${{ matrix.target }}
-          path: tokemon-${{ matrix.target }}.*
+          name: tokemon-${{ matrix.label }}
+          path: |
+            tokemon-*.tar.gz
+            tokemon-*.zip
+          if-no-files-found: error
 
   release:
     name: Release

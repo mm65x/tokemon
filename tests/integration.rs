@@ -1511,3 +1511,84 @@ fn test_cli_hermes_main_and_profile_databases() {
     assert_eq!(report["providers_found"], serde_json::json!(["hermes"]));
     assert_eq!(report["total_tokens"].as_u64(), Some(1200 + 450));
 }
+
+#[test]
+fn test_cli_muse_code_sessions_and_subagents() {
+    use std::fs;
+    use std::process::Command;
+
+    let sandbox = tempfile::tempdir().expect("create temp sandbox");
+    let home = sandbox.path();
+    let main_dir = home.join(".local/share/muse/sessions/2026/12/07/muse-parent");
+    let sub_dir = main_dir.join("subagent/muse-child");
+    fs::create_dir_all(&sub_dir).expect("create muse session dirs");
+
+    fs::write(
+        main_dir.join("session.jsonl"),
+        concat!(
+            r#"{"sequence":1,"recorded_at":"2026-12-07T09:00:00Z","payload":{"run_id":"r1","event":{"kind":"model_completed","model":"muse-spark-1.3","response_id":"m1","usage":{"input_tokens":500,"output_tokens":120,"cache_read_tokens":300,"cache_write_tokens":50,"reasoning_tokens":80}}}}"#,
+            "\n"
+        ),
+    )
+    .expect("write parent muse session");
+    fs::write(
+        sub_dir.join("session.jsonl"),
+        concat!(
+            r#"{"sequence":1,"recorded_at":"2026-12-07T09:05:00Z","payload":{"run_id":"r2","event":{"kind":"model_completed","model":"muse-spark-1.3","response_id":"m2","usage":{"input_tokens":200,"output_tokens":40}}}}"#,
+            "\n"
+        ),
+    )
+    .expect("write child muse session");
+
+    let bin = env!("CARGO_BIN_EXE_tokemon");
+    let report_out = Command::new(bin)
+        .args([
+            "report",
+            "-p",
+            "muse-code",
+            "--offline",
+            "--json",
+            "--no-cost",
+        ])
+        .env("TOKEMON_HOME", home)
+        .env_remove("XDG_DATA_HOME")
+        .env_remove("TOKEMON_CACHE_DIR")
+        .env_remove("TOKEMON_CONFIG_DIR")
+        .output()
+        .expect("run tokemon report -p muse-code");
+    assert!(
+        report_out.status.success(),
+        "muse-code report failed: {}",
+        String::from_utf8_lossy(&report_out.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&report_out.stdout).expect("json");
+    assert_eq!(report["providers_found"], serde_json::json!(["muse-code"]));
+    // Parent: 500 + 50 + 120 = 670, Child: 200 + 40 = 240 => 910
+    assert_eq!(report["total_tokens"].as_u64(), Some(910));
+
+    let sess_out = Command::new(bin)
+        .args([
+            "sessions",
+            "-p",
+            "muse-code",
+            "--offline",
+            "--json",
+            "--no-cost",
+        ])
+        .env("TOKEMON_HOME", home)
+        .env_remove("XDG_DATA_HOME")
+        .env_remove("TOKEMON_CACHE_DIR")
+        .env_remove("TOKEMON_CONFIG_DIR")
+        .output()
+        .expect("run tokemon sessions -p muse-code");
+    assert!(sess_out.status.success());
+    let sess_json: serde_json::Value = serde_json::from_slice(&sess_out.stdout).expect("json");
+    let ids: Vec<&str> = sess_json["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|s| s["session_id"].as_str())
+        .collect();
+    assert!(ids.contains(&"muse-parent"));
+    assert!(ids.contains(&"muse-child"));
+}

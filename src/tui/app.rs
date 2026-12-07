@@ -156,6 +156,17 @@ pub(crate) enum HoverTarget {
 
 impl CardData {
     #[must_use]
+    fn new(label: &'static str) -> Self {
+        Self {
+            label,
+            cost: 0.0,
+            tokens: 0,
+            sparkline: Vec::new(),
+            trend: 0,
+        }
+    }
+
+    #[must_use]
     pub fn cost_str(&self) -> String {
         render::format_cost(self.cost)
     }
@@ -330,6 +341,10 @@ pub struct App {
     /// Weekly summaries for historical records (before the in-memory window),
     /// merged into `history_summaries` when viewing `Scope::AllTime`.
     all_time_base_weekly: Vec<PeriodSummary>,
+    /// Earliest record date observed in the historical base (before the in-memory window).
+    all_time_base_first_date: Option<NaiveDate>,
+    /// Inclusive days from earliest recorded usage through today in the active timezone.
+    pub all_time_elapsed_days: u32,
     /// Persistent read-only cache handle for checking `PRAGMA data_version` and reloading.
     read_cache: Option<cache::Cache>,
     /// Last observed SQLite `PRAGMA data_version` from `read_cache`.
@@ -347,34 +362,10 @@ impl App {
             show_history: false,
             show_sessions: false,
             cards: [
-                CardData {
-                    label: "Today",
-                    cost: 0.0,
-                    tokens: 0,
-                    sparkline: Vec::new(),
-                    trend: 0,
-                },
-                CardData {
-                    label: "This Week",
-                    cost: 0.0,
-                    tokens: 0,
-                    sparkline: Vec::new(),
-                    trend: 0,
-                },
-                CardData {
-                    label: "This Month",
-                    cost: 0.0,
-                    tokens: 0,
-                    sparkline: Vec::new(),
-                    trend: 0,
-                },
-                CardData {
-                    label: "All Time",
-                    cost: 0.0,
-                    tokens: 0,
-                    sparkline: Vec::new(),
-                    trend: 0,
-                },
+                CardData::new("Today"),
+                CardData::new("This Week"),
+                CardData::new("This Month"),
+                CardData::new("All Time"),
             ],
             card_visibility: SummaryCardVisibility::default(),
             burn_rate: pacemaker::BurnRate::default(),
@@ -420,6 +411,8 @@ impl App {
             all_time_base_start_week: None,
             all_time_base_models: Vec::new(),
             all_time_base_weekly: Vec::new(),
+            all_time_base_first_date: None,
+            all_time_elapsed_days: 1,
             read_cache: None,
             last_data_version: None,
             last_today: timestamp::today_in(config.timezone),
@@ -1039,6 +1032,7 @@ impl App {
             self.all_time_base_start_week = None;
             self.all_time_base_models.clear();
             self.all_time_base_weekly.clear();
+            self.all_time_base_first_date = None;
             return Ok(());
         }
 
@@ -1065,6 +1059,10 @@ impl App {
         let summaries = rollup::aggregate_daily_in(&historical, tz);
         let all_time_base_models = aggregate_summaries_to_models(&summaries, self.group_by);
         let all_time_base_weekly = rollup::aggregate_weekly_in(&historical, tz);
+        let all_time_base_first_date = historical
+            .iter()
+            .map(|r| timestamp::date_for(r.timestamp, tz))
+            .min();
 
         self.all_time_base_cost = all_time_base_cost;
         self.all_time_base_tokens = all_time_base_tokens;
@@ -1072,6 +1070,7 @@ impl App {
         self.all_time_base_start_week = all_time_base_start_week;
         self.all_time_base_models = all_time_base_models;
         self.all_time_base_weekly = all_time_base_weekly;
+        self.all_time_base_first_date = all_time_base_first_date;
         Ok(())
     }
 
@@ -1369,8 +1368,41 @@ impl App {
             card.trend = compute_trend(&card.sparkline);
         }
 
+        let window_first = self
+            .cached_records
+            .iter()
+            .map(|r| timestamp::date_for(r.timestamp, tz))
+            .min();
+        let earliest = match (self.all_time_base_first_date, window_first) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        self.all_time_elapsed_days = earliest.map_or(1, |d| {
+            u32::try_from((today - d).num_days().max(0) + 1).unwrap_or(1)
+        });
+
         self.burn_rate = pacemaker::compute_burn_rate(&self.cached_records);
         self.today_active_pace = pacemaker::compute_today_active_pace(&self.cached_records, tz);
+    }
+
+    /// Resolve the time-horizon cost scale for `scope`.
+    #[must_use]
+    pub fn cost_scale_for(&self, scope: Scope) -> crate::render::CostScale {
+        match scope {
+            Scope::Today => crate::render::CostScale::Daily {
+                budget: self.config.budget.daily,
+            },
+            Scope::Week => crate::render::CostScale::Weekly {
+                budget: self.config.budget.weekly,
+            },
+            Scope::Month => crate::render::CostScale::Monthly {
+                budget: self.config.budget.monthly,
+            },
+            Scope::AllTime => crate::render::CostScale::AllTime {
+                elapsed_days: self.all_time_elapsed_days,
+                daily_budget: self.config.budget.daily,
+            },
+        }
     }
 
     #[allow(clippy::too_many_lines)]
@@ -1964,6 +1996,8 @@ mod tests {
             all_time_base_start_week: None,
             all_time_base_models: Vec::new(),
             all_time_base_weekly: Vec::new(),
+            all_time_base_first_date: None,
+            all_time_elapsed_days: 1,
             read_cache: None,
             last_data_version: None,
             last_today: timestamp::today_in(cfg.timezone),
@@ -1979,5 +2013,13 @@ mod tests {
         assert_eq!(app.detail_total_tokens, 150);
         assert!(app.burn_rate.is_active());
         assert_eq!(app.cards[0].sparkline.iter().sum::<u64>(), 150);
+        assert_eq!(app.all_time_elapsed_days, 1);
+        assert_eq!(
+            app.cost_scale_for(Scope::AllTime),
+            crate::render::CostScale::AllTime {
+                elapsed_days: 1,
+                daily_budget: None,
+            }
+        );
     }
 }

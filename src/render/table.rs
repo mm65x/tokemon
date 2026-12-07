@@ -6,9 +6,10 @@ use tabled::{Table, Tabled};
 use crate::display;
 use crate::types::{Report, SessionReport};
 
+use super::cost_color::CostScale;
 use super::helpers::{
     bold_row, display_width, format_cache_hit, format_cache_hit_styled, format_cost,
-    format_cost_styled, format_tokens, format_tokens_short, format_tokens_styled, style_header,
+    format_cost_styled_for, format_tokens, format_tokens_short, format_tokens_styled, style_header,
     terminal_width, use_color,
 };
 
@@ -157,6 +158,7 @@ fn print_breakdown_table(report: &Report, col_cfg: &crate::config::ColumnConfig)
 
 #[allow(clippy::too_many_lines)]
 fn render_breakdown(report: &Report, color: bool, cols: BreakdownCols) -> String {
+    let cost_scale = CostScale::from_period(&report.period);
     let BreakdownCols {
         show_in,
         show_out,
@@ -241,7 +243,11 @@ fn render_breakdown(report: &Report, color: bool, cols: BreakdownCols) -> String
             row.push(format_tokens_styled(total, color));
         }
         if show_cost {
-            row.push(format_cost_styled(summary.total_cost, color));
+            row.push(format_cost_styled_for(
+                summary.total_cost,
+                cost_scale,
+                color,
+            ));
         }
         bold_row(&mut row, color);
         builder.push_record(row);
@@ -299,7 +305,7 @@ fn render_breakdown(report: &Report, color: bool, cols: BreakdownCols) -> String
                 row.push(format_tokens_styled(model_total, color));
             }
             if show_cost {
-                row.push(format_cost_styled(model.cost_usd, color));
+                row.push(format_cost_styled_for(model.cost_usd, cost_scale, color));
             }
             builder.push_record(row);
         }
@@ -452,6 +458,7 @@ fn print_compact_table(report: &Report, col_cfg: &crate::config::ColumnConfig) {
 
 #[allow(clippy::similar_names, clippy::too_many_lines)]
 fn render_compact(report: &Report, color: bool, cols: BreakdownCols) -> String {
+    let cost_scale = CostScale::from_period(&report.period);
     let BreakdownCols {
         show_in,
         show_out,
@@ -523,7 +530,11 @@ fn render_compact(report: &Report, color: bool, cols: BreakdownCols) -> String {
             row.push(format_tokens_styled(total, color));
         }
         if show_cost {
-            row.push(format_cost_styled(summary.total_cost, color));
+            row.push(format_cost_styled_for(
+                summary.total_cost,
+                cost_scale,
+                color,
+            ));
         }
         builder.push_record(row);
     }
@@ -583,6 +594,8 @@ pub fn print_statusline(
     total_tokens: u64,
     provider_count: usize,
     period_label: &str,
+    cost_scale: CostScale,
+    color: bool,
 ) {
     let provider_str = if provider_count == 1 {
         "1 provider".to_string()
@@ -592,7 +605,7 @@ pub fn print_statusline(
 
     println!(
         "{} | {} | {} | {}",
-        format_cost(total_cost),
+        format_cost_styled_for(total_cost, cost_scale, color),
         format_tokens_short(total_tokens),
         provider_str,
         period_label
@@ -692,7 +705,7 @@ pub fn print_sessions_table(report: &SessionReport) {
             s.client.clone(),
             s.dominant_model.clone(),
             format_tokens_styled(s.total_tokens, color),
-            format_cost_styled(s.cost, color),
+            format_cost_styled_for(s.cost, CostScale::Item, color),
         ];
         builder.push_record(row);
     }

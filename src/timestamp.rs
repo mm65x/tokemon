@@ -38,6 +38,29 @@ pub fn parse_timestamp_millis(ms: i64) -> Option<DateTime<Utc>> {
     DateTime::from_timestamp_millis(ms)
 }
 
+/// Parse a floating-point Unix timestamp, auto-detecting seconds vs milliseconds.
+#[must_use]
+pub fn parse_timestamp_f64(value: f64) -> Option<DateTime<Utc>> {
+    if !value.is_finite() || value <= 1_000_000_000.0 {
+        return None;
+    }
+
+    let seconds_total = if value > 1_000_000_000_000.0 {
+        value / 1_000.0
+    } else {
+        value
+    };
+
+    let mut secs = seconds_total.trunc() as i64;
+    let mut nanos = (seconds_total.fract() * 1_000_000_000.0).round() as u32;
+    if nanos >= 1_000_000_000 {
+        secs = secs.checked_add(1)?;
+        nanos = 0;
+    }
+
+    DateTime::from_timestamp(secs, nanos)
+}
+
 // ── Period start-date helpers ─────────────────────────────────────────────
 
 /// Convert a UTC instant into a calendar date under `tz`.
@@ -177,6 +200,25 @@ mod tests {
 
         // Should produce same instant
         assert_eq!(s.unwrap(), ms.unwrap());
+    }
+
+    #[test]
+    fn test_f64_timestamp_detection() {
+        let secs = parse_timestamp_f64(1_774_803_402.027_99).unwrap();
+        assert_eq!(secs.timestamp(), 1_774_803_402);
+        assert!(secs.timestamp_subsec_nanos() > 27_000_000);
+
+        let millis = parse_timestamp_f64(1_740_052_800_000.0).unwrap();
+        assert_eq!(millis, parse_timestamp_numeric(1_740_052_800).unwrap());
+
+        let rollover = parse_timestamp_f64(1_740_052_800.999_999_999_9).unwrap();
+        assert_eq!(rollover.timestamp(), 1_740_052_801);
+        assert_eq!(rollover.timestamp_subsec_nanos(), 0);
+
+        assert!(parse_timestamp_f64(f64::NAN).is_none());
+        assert!(parse_timestamp_f64(f64::INFINITY).is_none());
+        assert!(parse_timestamp_f64(0.0).is_none());
+        assert!(parse_timestamp_f64(-1.0).is_none());
     }
 
     #[test]

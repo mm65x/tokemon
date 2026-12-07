@@ -7,19 +7,19 @@
     <a href="https://crates.io/crates/tokemon"><img alt="crates.io" src="https://img.shields.io/crates/v/tokemon.svg"></a>
     <a href="https://opensource.org/licenses/MIT"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-blue.svg"></a>
     <a href="https://www.rust-lang.org/"><img alt="Built with Rust" src="https://img.shields.io/badge/built%20with-Rust-orange.svg"></a>
-    <img alt="18 providers" src="https://img.shields.io/badge/providers-18-green.svg">
+    <img alt="20 providers" src="https://img.shields.io/badge/providers-20-green.svg">
   </p>
 </p>
 
 ---
 
-Unified token usage tracking across all your AI coding tools. `tokemon top` provides a live, continuously updating dashboard of your token usage and costs across 18 different providers (plus custom JSONL sources). It reads local session logs, estimates costs via LiteLLM pricing, and presents beautiful TUI monitoring, static reports, or raw JSON.
+Unified token usage tracking across all your AI coding tools. `tokemon top` provides a live, continuously updating dashboard of your token usage and costs across 20 different providers (plus custom sources). It reads local session logs, estimates costs via LiteLLM pricing, and presents beautiful TUI monitoring, static reports, or raw JSON.
 
 ![tokemon dashboard](assets/dashboard.png)
 
 ## Highlights
 
-- **18 providers + custom sources** — Claude Code, Codex, Gemini CLI, Antigravity, Amp, OpenCode, Cline, Roo Code, Kilo Code, Copilot, Continue, Pi Agent, Kimi, Droid, OpenClaw, Qwen Code, Piebald, Cursor (plus declarative JSONL sources via `tokemon source`)
+- **20 providers + custom sources** — Claude Code, Codex, Gemini CLI, Antigravity, Amp, OpenCode, Cline, Roo Code, Kilo Code, Copilot, Continue, Pi Agent, Kimi, Droid, OpenClaw, Qwen Code, Piebald, Cursor, Hermes Agent, Muse Code (plus declarative sources via `tokemon source`)
 - **Auto-discovery** — detects which tools are installed and finds their log directories automatically
 - **Cost estimation** — LiteLLM pricing database with three-level model name matching
 - **SQLite cache** — parsed data is cached for instant repeated runs and survives log rotation
@@ -268,7 +268,7 @@ Prices are in USD per token. Entries are merged by exact model key after the bas
 
 Run `tokemon source configure` to open the interactive source editor. It can create a generic JSONL template or a nested-usage template, edit the root paths and dotted JSON mappings, test a definition against bounded local discovery, and save validated definitions under the configuration directory. Invalid definitions are rejected before saving; the editor never executes commands or writes to a source log.
 
-Use `n` or `N` to add a template, `Enter` to edit a field, `t` to test, `s` to save, `d` to delete, and `Esc` to close. Roots accept comma-separated absolute paths or `~/` paths. This makes it possible to add a compatible local harness without changing the binary.
+Use `n` or `N` to add a template, `Enter` to edit a field, `t` to test, `s` to save, `d` to delete, and `Esc` to close. Roots accept comma-separated absolute paths or `~/` paths. You can also set `format = "antigravity"` in a TOML definition (`schema_version`, `name`, `display_name`, `format`, `roots`) to register additional Antigravity-compatible `brain` directories as their own named provider, or set `TOKEMON_ANTIGRAVITY_DIRS` to include extra `brain` roots under `antigravity`. This makes it possible to add a compatible local harness without changing the binary.
 
 ## Supported Providers
 
@@ -277,7 +277,7 @@ Use `n` or `N` to add a template, `Enter` to edit a field, `t` to test, `s` to s
 | Claude Code | `~/.claude/projects/{project}/{uuid}.jsonl` | JSONL |
 | Codex CLI | `~/.codex/sessions/YYYY/MM/DD/*.jsonl` | JSONL |
 | Gemini CLI | `~/.gemini/tmp/{project}/chats/session-*.json` | JSON |
-| Antigravity | `~/.gemini/antigravity{,-cli}/brain/*/.system_generated/logs/transcript.jsonl` (tokens), `~/.gemini/antigravity{,-cli}/conversations/*.db` (model) | JSONL + SQLite |
+| Antigravity | `~/.gemini/antigravity{,-cli}/brain/*/.system_generated/logs/transcript.jsonl` (tokens), `~/.gemini/antigravity{,-cli}/conversations/*.db` (model), plus `TOKEMON_ANTIGRAVITY_DIRS` | JSONL + SQLite |
 | Amp | `~/.local/share/amp/threads/` | JSONL |
 | OpenCode | `~/.local/share/opencode/opencode.db` | SQLite |
 | Cline | VSCode globalStorage | JSON |
@@ -291,6 +291,8 @@ Use `n` or `N` to add a template, `Enter` to edit a field, `t` to test, `s` to s
 | Kimi | `~/.kimi/sessions/` | JSONL |
 | Droid | `~/.factory/sessions/` | JSONL |
 | OpenClaw | `~/.openclaw/sessions/` | JSONL |
+| Hermes Agent | `~/.hermes/state.db` and `~/.hermes/profiles/*/state.db` (`$HERMES_HOME` override) | SQLite |
+| Muse Code | `~/.local/share/muse/sessions/YYYY/MM/DD/*/session.jsonl` (`$XDG_DATA_HOME` override) | JSONL |
 | Piebald | `~/Library/Application Support/piebald/app.db` | SQLite (stub) |
 
 Adding a new source requires implementing the `Source` trait — see `src/source/jsonl_source.rs` for a template that covers most JSONL-based tools in ~20 lines.

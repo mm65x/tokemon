@@ -119,18 +119,38 @@ impl Default for CustomSourceDefinition {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CustomFormat {
+    Jsonl,
+    Antigravity,
+}
+
+impl CustomFormat {
+    fn parse(raw: &str) -> anyhow::Result<Self> {
+        if raw.eq_ignore_ascii_case("jsonl") {
+            Ok(Self::Jsonl)
+        } else if raw.eq_ignore_ascii_case("antigravity") {
+            Ok(Self::Antigravity)
+        } else {
+            anyhow::bail!("format must be jsonl or antigravity")
+        }
+    }
+}
+
 /// A validated custom source loaded from a local definition.
 pub struct CustomSource {
     definition: CustomSourceDefinition,
+    format: CustomFormat,
     roots: Vec<PathBuf>,
     name: &'static str,
     display_name: &'static str,
+    provider: &'static str,
 }
 
 impl CustomSource {
     /// Build a source after validating its data-only definition.
     pub fn from_definition(definition: CustomSourceDefinition) -> anyhow::Result<Self> {
-        validate_definition(&definition)?;
+        let format = validate_definition(&definition)?;
         let roots = definition
             .roots
             .iter()
@@ -143,11 +163,14 @@ impl CustomSource {
                 .clone()
                 .unwrap_or_else(|| definition.name.clone()),
         );
+        let provider = definition.provider.clone().map_or(name, leak_string);
         Ok(Self {
             definition,
+            format,
             roots,
             name,
             display_name,
+            provider,
         })
     }
 
@@ -237,16 +260,9 @@ impl CustomSource {
                     format!("{}{model}", self.definition.model_prefix)
                 }
             });
-        let provider = self
-            .definition
-            .provider
-            .as_deref()
-            .unwrap_or(self.name)
-            .to_string();
-
         Some(Record {
             timestamp,
-            provider: Cow::Owned(provider),
+            provider: Cow::Borrowed(self.provider),
             model,
             input_tokens: mapped_u64(value, &self.definition.input_tokens),
             output_tokens: mapped_u64(value, &self.definition.output_tokens),
@@ -270,30 +286,47 @@ impl super::Source for CustomSource {
         self.display_name
     }
 
+    fn parser_version(&self) -> u32 {
+        match self.format {
+            CustomFormat::Jsonl => 1,
+            CustomFormat::Antigravity => super::antigravity::PARSER_VERSION,
+        }
+    }
+
     fn data_dir(&self) -> PathBuf {
         self.roots.first().cloned().unwrap_or_default()
     }
 
     fn discover_files(&self) -> Vec<PathBuf> {
-        self.roots
-            .iter()
-            .flat_map(|root| {
-                super::discover::walk_by_ext(
-                    root,
-                    self.definition.extension.trim_start_matches('.'),
-                    self.definition.max_depth,
-                )
-            })
-            .collect()
+        match self.format {
+            CustomFormat::Jsonl => self
+                .roots
+                .iter()
+                .flat_map(|root| {
+                    super::discover::walk_by_ext(
+                        root,
+                        self.definition.extension.trim_start_matches('.'),
+                        self.definition.max_depth,
+                    )
+                })
+                .collect(),
+            CustomFormat::Antigravity => super::antigravity::discover_transcripts(&self.roots),
+        }
     }
 
     fn parse_file(&self, path: &Path) -> crate::error::Result<Vec<Record>> {
-        self.parse_jsonl(path)
-            .map_err(crate::error::TokemonError::Io)
+        match self.format {
+            CustomFormat::Jsonl => self
+                .parse_jsonl(path)
+                .map_err(crate::error::TokemonError::Io),
+            CustomFormat::Antigravity => {
+                super::antigravity::parse_transcript_file(path, self.provider)
+            }
+        }
     }
 }
 
-fn validate_definition(definition: &CustomSourceDefinition) -> anyhow::Result<()> {
+fn validate_definition(definition: &CustomSourceDefinition) -> anyhow::Result<CustomFormat> {
     anyhow::ensure!(
         definition.schema_version == 1,
         "unsupported custom source schema version {}; expected 1",
@@ -307,51 +340,52 @@ fn validate_definition(definition: &CustomSourceDefinition) -> anyhow::Result<()
         !definition.roots.is_empty(),
         "at least one root path is required"
     );
-    anyhow::ensure!(
-        definition.format.eq_ignore_ascii_case("jsonl"),
-        "format must be jsonl"
-    );
-    let extension = definition.extension.trim_start_matches('.');
-    anyhow::ensure!(
-        !extension.is_empty() && extension.chars().all(|c| c.is_ascii_alphanumeric()),
-        "extension must be a simple file extension"
-    );
-    anyhow::ensure!(
-        (1..=MAX_DEPTH).contains(&definition.max_depth),
-        "max_depth must be between 1 and {MAX_DEPTH}"
-    );
-    anyhow::ensure!(
-        !definition.timestamp.trim().is_empty(),
-        "timestamp mapping is required"
-    );
-    for (label, mapping) in [
-        ("timestamp", definition.timestamp.as_str()),
-        ("model", definition.model.as_str()),
-        ("input_tokens", definition.input_tokens.as_str()),
-        ("output_tokens", definition.output_tokens.as_str()),
-        ("cache_read_tokens", definition.cache_read_tokens.as_str()),
-        (
-            "cache_creation_tokens",
-            definition.cache_creation_tokens.as_str(),
-        ),
-        ("thinking_tokens", definition.thinking_tokens.as_str()),
-        ("session_id", definition.session_id.as_str()),
-        ("message_id", definition.message_id.as_str()),
-        ("request_id", definition.request_id.as_str()),
-    ] {
+    let format = CustomFormat::parse(&definition.format)?;
+
+    if format == CustomFormat::Jsonl {
+        let extension = definition.extension.trim_start_matches('.');
         anyhow::ensure!(
-            valid_mapping(mapping),
-            "{label} mapping must contain only dotted JSON object keys"
+            !extension.is_empty() && extension.chars().all(|c| c.is_ascii_alphanumeric()),
+            "extension must be a simple file extension"
+        );
+        anyhow::ensure!(
+            (1..=MAX_DEPTH).contains(&definition.max_depth),
+            "max_depth must be between 1 and {MAX_DEPTH}"
+        );
+        anyhow::ensure!(
+            !definition.timestamp.trim().is_empty(),
+            "timestamp mapping is required"
+        );
+        for (label, mapping) in [
+            ("timestamp", definition.timestamp.as_str()),
+            ("model", definition.model.as_str()),
+            ("input_tokens", definition.input_tokens.as_str()),
+            ("output_tokens", definition.output_tokens.as_str()),
+            ("cache_read_tokens", definition.cache_read_tokens.as_str()),
+            (
+                "cache_creation_tokens",
+                definition.cache_creation_tokens.as_str(),
+            ),
+            ("thinking_tokens", definition.thinking_tokens.as_str()),
+            ("session_id", definition.session_id.as_str()),
+            ("message_id", definition.message_id.as_str()),
+            ("request_id", definition.request_id.as_str()),
+        ] {
+            anyhow::ensure!(
+                valid_mapping(mapping),
+                "{label} mapping must contain only dotted JSON object keys"
+            );
+        }
+        anyhow::ensure!(
+            !definition.input_tokens.trim().is_empty()
+                || !definition.output_tokens.trim().is_empty()
+                || !definition.cache_read_tokens.trim().is_empty()
+                || !definition.cache_creation_tokens.trim().is_empty()
+                || !definition.thinking_tokens.trim().is_empty(),
+            "at least one token mapping is required"
         );
     }
-    anyhow::ensure!(
-        !definition.input_tokens.trim().is_empty()
-            || !definition.output_tokens.trim().is_empty()
-            || !definition.cache_read_tokens.trim().is_empty()
-            || !definition.cache_creation_tokens.trim().is_empty()
-            || !definition.thinking_tokens.trim().is_empty(),
-        "at least one token mapping is required"
-    );
+
     for root in &definition.roots {
         let expanded = expand_root(root)?;
         anyhow::ensure!(
@@ -359,7 +393,7 @@ fn validate_definition(definition: &CustomSourceDefinition) -> anyhow::Result<()
             "root paths must be absolute or start with '~/'"
         );
     }
-    Ok(())
+    Ok(format)
 }
 
 fn expand_root(root: &str) -> anyhow::Result<PathBuf> {
@@ -427,6 +461,7 @@ fn leak_string(value: String) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::source::Source;
     use std::fs;
 
     #[test]
@@ -478,5 +513,54 @@ mod tests {
     fn rejects_unsafe_definition_deletion_paths() {
         assert!(delete_definition("../outside").is_err());
         assert!(remove_definition_file(Path::new("/tmp/outside.toml")).is_err());
+    }
+
+    #[test]
+    fn supports_minimal_antigravity_format_definitions() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let root = directory.path();
+        let brain = root.join("brain");
+        let logs = brain.join("conv-custom/.system_generated/logs");
+        fs::create_dir_all(&logs).expect("create transcript dir");
+        fs::write(
+            logs.join("transcript.jsonl"),
+            r#"{"step_index":1,"type":"PLANNER_RESPONSE","created_at":"2026-04-01T12:00:00Z","model":"alias|claude-sonnet-4-6@default","input_tokens":80,"output_tokens":20,"cache_read_tokens":10}"#,
+        )
+        .expect("write transcript");
+
+        let toml_path = root.join("custom-agy.toml");
+        fs::write(
+            &toml_path,
+            format!(
+                "schema_version = 1\nname = \"custom-agy\"\ndisplay_name = \"Custom AGY\"\nformat = \"antigravity\"\nroots = [\"{}\"]\n",
+                brain.display()
+            ),
+        )
+        .expect("write toml");
+
+        let source = CustomSource::from_file(&toml_path).expect("antigravity custom source");
+        assert_eq!(source.name(), "custom-agy");
+        assert_eq!(source.display_name(), "Custom AGY");
+        assert_eq!(
+            source.parser_version(),
+            crate::source::antigravity::PARSER_VERSION
+        );
+
+        let files = source.discover_files();
+        assert_eq!(files.len(), 1);
+
+        let records = source.parse_file(&files[0]).expect("parse succeeds");
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].provider, "custom-agy");
+        assert_eq!(records[0].model.as_deref(), Some("claude-sonnet-4-6"));
+        assert_eq!(records[0].total_tokens(), 110);
+
+        let bad_format = CustomSourceDefinition {
+            name: "bad".to_string(),
+            roots: vec!["/tmp".to_string()],
+            format: "csv".to_string(),
+            ..CustomSourceDefinition::default()
+        };
+        assert!(CustomSource::from_definition(bad_format).is_err());
     }
 }

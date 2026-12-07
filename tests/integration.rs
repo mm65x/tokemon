@@ -1116,3 +1116,363 @@ fn test_cli_update_help_and_offline_guard() {
         "expected offline error in stderr, got: {stderr}"
     );
 }
+
+#[test]
+fn test_cli_hermes_main_and_profile_databases() {
+    use std::fs;
+    use std::process::Command;
+
+    let sandbox = tempfile::tempdir().expect("create temp sandbox");
+    let home = sandbox.path();
+    let hermes_dir = home.join(".hermes");
+    let profile_dir = hermes_dir.join("profiles/work");
+    fs::create_dir_all(&profile_dir).expect("create hermes profile dir");
+
+    let main_conn = rusqlite::Connection::open(hermes_dir.join("state.db")).expect("open main db");
+    main_conn
+        .execute_batch(
+            "CREATE TABLE sessions (
+                id TEXT PRIMARY KEY,
+                source TEXT NOT NULL,
+                model TEXT,
+                started_at REAL NOT NULL,
+                ended_at REAL,
+                input_tokens INTEGER DEFAULT 0,
+                output_tokens INTEGER DEFAULT 0,
+                cache_read_tokens INTEGER DEFAULT 0,
+                cache_write_tokens INTEGER DEFAULT 0,
+                reasoning_tokens INTEGER DEFAULT 0,
+                billing_provider TEXT,
+                estimated_cost_usd REAL,
+                actual_cost_usd REAL
+            );
+            INSERT INTO sessions VALUES (
+                'h-main', 'cli', 'nvidia/nemotron-3-nano-30b-a3b:free',
+                1774803402.02799, NULL, 1000, 200, 0, 0, 0, 'openrouter', 0.0, NULL
+            );",
+        )
+        .expect("seed main hermes db");
+    drop(main_conn);
+
+    let work_conn = rusqlite::Connection::open(profile_dir.join("state.db")).expect("open work db");
+    work_conn
+        .execute_batch(
+            "CREATE TABLE sessions (
+                id TEXT PRIMARY KEY,
+                source TEXT NOT NULL,
+                model TEXT,
+                started_at REAL NOT NULL,
+                ended_at REAL,
+                input_tokens INTEGER DEFAULT 0,
+                output_tokens INTEGER DEFAULT 0
+            );
+            CREATE TABLE session_model_usage (
+                session_id TEXT,
+                model TEXT,
+                billing_provider TEXT,
+                task TEXT,
+                input_tokens INTEGER,
+                output_tokens INTEGER,
+                cache_read_tokens INTEGER,
+                cache_write_tokens INTEGER,
+                reasoning_tokens INTEGER,
+                estimated_cost_usd REAL,
+                actual_cost_usd REAL,
+                first_seen REAL,
+                last_seen REAL
+            );
+            INSERT INTO sessions VALUES ('h-work', 'cli', 'gpt-4o', 1774804000.0, NULL, 9999, 9999);
+            INSERT INTO session_model_usage VALUES (
+                'h-work', 'gpt-4o', 'openai', 'main', 300, 100, 50, 0, 0, NULL, NULL, 1774804000.0, 1774804050.0
+            );",
+        )
+        .expect("seed work hermes db");
+    drop(work_conn);
+
+    let bin = env!("CARGO_BIN_EXE_tokemon");
+    let out = Command::new(bin)
+        .args(["report", "-p", "hermes", "--offline", "--json", "--no-cost"])
+        .env("TOKEMON_HOME", home)
+        .env_remove("HERMES_HOME")
+        .env_remove("TOKEMON_CACHE_DIR")
+        .env_remove("TOKEMON_CONFIG_DIR")
+        .output()
+        .expect("run tokemon report -p hermes");
+    assert!(
+        out.status.success(),
+        "hermes report failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).expect("parse json");
+    assert_eq!(report["providers_found"], serde_json::json!(["hermes"]));
+    assert_eq!(report["total_tokens"].as_u64(), Some(1200 + 450));
+}
+
+#[test]
+fn test_cli_muse_code_sessions_and_subagents() {
+    use std::fs;
+    use std::process::Command;
+
+    let sandbox = tempfile::tempdir().expect("create temp sandbox");
+    let home = sandbox.path();
+    let main_dir = home.join(".local/share/muse/sessions/2026/12/07/muse-parent");
+    let sub_dir = main_dir.join("subagent/muse-child");
+    fs::create_dir_all(&sub_dir).expect("create muse session dirs");
+
+    fs::write(
+        main_dir.join("session.jsonl"),
+        concat!(
+            r#"{"sequence":1,"recorded_at":"2026-12-07T09:00:00Z","payload":{"run_id":"r1","event":{"kind":"model_completed","model":"muse-spark-1.3","response_id":"m1","usage":{"input_tokens":500,"output_tokens":120,"cache_read_tokens":300,"cache_write_tokens":50,"reasoning_tokens":80}}}}"#,
+            "\n"
+        ),
+    )
+    .expect("write parent muse session");
+    fs::write(
+        sub_dir.join("session.jsonl"),
+        concat!(
+            r#"{"sequence":1,"recorded_at":"2026-12-07T09:05:00Z","payload":{"run_id":"r2","event":{"kind":"model_completed","model":"muse-spark-1.3","response_id":"m2","usage":{"input_tokens":200,"output_tokens":40}}}}"#,
+            "\n"
+        ),
+    )
+    .expect("write child muse session");
+
+    let bin = env!("CARGO_BIN_EXE_tokemon");
+    let report_out = Command::new(bin)
+        .args([
+            "report",
+            "-p",
+            "muse-code",
+            "--offline",
+            "--json",
+            "--no-cost",
+        ])
+        .env("TOKEMON_HOME", home)
+        .env_remove("XDG_DATA_HOME")
+        .env_remove("TOKEMON_CACHE_DIR")
+        .env_remove("TOKEMON_CONFIG_DIR")
+        .output()
+        .expect("run tokemon report -p muse-code");
+    assert!(
+        report_out.status.success(),
+        "muse-code report failed: {}",
+        String::from_utf8_lossy(&report_out.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&report_out.stdout).expect("json");
+    assert_eq!(report["providers_found"], serde_json::json!(["muse-code"]));
+    // Parent: 500 + 50 + 120 = 670, Child: 200 + 40 = 240 => 910
+    assert_eq!(report["total_tokens"].as_u64(), Some(910));
+
+    let sess_out = Command::new(bin)
+        .args([
+            "sessions",
+            "-p",
+            "muse-code",
+            "--offline",
+            "--json",
+            "--no-cost",
+        ])
+        .env("TOKEMON_HOME", home)
+        .env_remove("XDG_DATA_HOME")
+        .env_remove("TOKEMON_CACHE_DIR")
+        .env_remove("TOKEMON_CONFIG_DIR")
+        .output()
+        .expect("run tokemon sessions -p muse-code");
+    assert!(sess_out.status.success());
+    let sess_json: serde_json::Value = serde_json::from_slice(&sess_out.stdout).expect("json");
+    let ids: Vec<&str> = sess_json["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|s| s["session_id"].as_str())
+        .collect();
+    assert!(ids.contains(&"muse-parent"));
+    assert!(ids.contains(&"muse-child"));
+}
+
+#[test]
+fn test_cli_antigravity_custom_format_and_env_dirs() {
+    use std::fs;
+    use std::process::Command;
+
+    fn varint(mut v: u64) -> Vec<u8> {
+        let mut out = Vec::new();
+        loop {
+            let byte = (v & 0x7F) as u8;
+            v >>= 7;
+            if v == 0 {
+                out.push(byte);
+                return out;
+            }
+            out.push(byte | 0x80);
+        }
+    }
+    fn len_field(number: u64, payload: &[u8]) -> Vec<u8> {
+        let mut out = varint(number << 3 | 2);
+        out.extend(varint(payload.len() as u64));
+        out.extend_from_slice(payload);
+        out
+    }
+    fn gen_row(steps: &[u64], id: &str, display: Option<&str>) -> Vec<u8> {
+        let mut meta = len_field(19, id.as_bytes());
+        if let Some(disp) = display {
+            meta.extend(len_field(21, disp.as_bytes()));
+        }
+        let packed: Vec<u8> = steps.iter().flat_map(|s| varint(*s)).collect();
+        let mut blob = len_field(2, &packed);
+        blob.extend(len_field(1, &meta));
+        blob
+    }
+
+    let sandbox = tempfile::tempdir().expect("create temp sandbox");
+    let home = sandbox.path();
+    let custom_root = home.join("custom-agy");
+    let custom_logs = custom_root.join("brain/c1/.system_generated/logs");
+    fs::create_dir_all(&custom_logs).expect("create custom antigravity brain");
+
+    fs::write(
+        custom_logs.join("transcript.jsonl"),
+        concat!(
+            r#"{"step_index":1,"type":"PLANNER_RESPONSE","created_at":"2026-04-02T10:00:00Z","input_tokens":10,"output_tokens":5}"#,
+            "\n",
+            r#"{"step_index":2,"type":"PLANNER_RESPONSE","created_at":"2026-04-02T10:01:00Z","input_tokens":20,"output_tokens":5}"#,
+            "\n",
+            r#"{"step_index":3,"type":"PLANNER_RESPONSE","created_at":"2026-04-02T10:02:00Z","input_tokens":30,"output_tokens":5}"#,
+            "\n",
+            r#"{"step_index":4,"type":"PLANNER_RESPONSE","created_at":"2026-04-02T10:03:00Z","input_tokens":40,"output_tokens":5}"#,
+            "\n",
+            r#"{"step_index":5,"type":"PLANNER_RESPONSE","created_at":"2026-04-02T10:04:00Z","model":"route-x|gpt-5@default","input_tokens":50,"output_tokens":5}"#,
+            "\n",
+        ),
+    )
+    .expect("write transcript");
+
+    let custom_conv = custom_root.join("conversations");
+    fs::create_dir_all(&custom_conv).expect("create conversations dir");
+    let db = rusqlite::Connection::open(custom_conv.join("c1.db")).expect("open c1.db");
+    db.execute_batch("CREATE TABLE gen_metadata (idx integer, data blob, PRIMARY KEY (idx));")
+        .expect("create gen_metadata");
+    let long_id = format!(
+        "alpha-v2|backend/region/checkpoints/{}/step_42",
+        "segment-long/".repeat(10)
+    );
+    assert!(long_id.len() > 128);
+    let rows = [
+        gen_row(&[1], &long_id, Some("Alpha Pro")),
+        gen_row(
+            &[2],
+            "route-3p|claude-sonnet-4-6@default",
+            Some("Claude Sonnet 4.6"),
+        ),
+        gen_row(&[3], "MODEL_CUSTOM_SHARED", Some("Slot Model A")),
+        gen_row(&[4], "MODEL_CUSTOM_SHARED", Some("Slot Model B")),
+    ];
+    for (idx, row) in rows.iter().enumerate() {
+        db.execute(
+            "INSERT INTO gen_metadata (idx, data) VALUES (?1, ?2)",
+            rusqlite::params![idx as i64, row],
+        )
+        .expect("insert gen_metadata");
+    }
+    drop(db);
+
+    let sources_dir = home.join(".config/tokemon/sources");
+    fs::create_dir_all(&sources_dir).expect("create sources dir");
+    let def_path = sources_dir.join("custom-agy.toml");
+    fs::write(
+        &def_path,
+        "schema_version = 1\nname = \"custom-agy\"\ndisplay_name = \"Custom AGY\"\nformat = \"antigravity\"\nroots = [\"~/custom-agy/brain\"]\n",
+    )
+    .expect("write custom source definition");
+
+    let bin = env!("CARGO_BIN_EXE_tokemon");
+    let validate = Command::new(bin)
+        .args(["source", "validate", def_path.to_str().unwrap()])
+        .env("TOKEMON_HOME", home)
+        .env_remove("TOKEMON_CACHE_DIR")
+        .env_remove("TOKEMON_CONFIG_DIR")
+        .output()
+        .expect("run source validate");
+    assert!(
+        validate.status.success(),
+        "validate failed: {}",
+        String::from_utf8_lossy(&validate.stderr)
+    );
+    let validate_out = String::from_utf8_lossy(&validate.stdout);
+    assert!(validate_out.contains("Discovered files: 1"));
+    assert!(validate_out.contains("Parsed records: 5"));
+
+    let custom_report = Command::new(bin)
+        .args([
+            "report",
+            "-p",
+            "custom-agy",
+            "--offline",
+            "--json",
+            "--no-cost",
+        ])
+        .env("TOKEMON_HOME", home)
+        .env_remove("TOKEMON_CACHE_DIR")
+        .env_remove("TOKEMON_CONFIG_DIR")
+        .env_remove("TOKEMON_ANTIGRAVITY_DIRS")
+        .output()
+        .expect("run report for custom-agy");
+    assert!(custom_report.status.success());
+    let custom_json: serde_json::Value = serde_json::from_slice(&custom_report.stdout).unwrap();
+    assert_eq!(custom_json["total_tokens"].as_u64(), Some(175));
+    assert_eq!(
+        custom_json["providers_found"],
+        serde_json::json!(["custom-agy"])
+    );
+    let model_names: Vec<&str> = custom_json["summaries"][0]["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|m| m["model"].as_str())
+        .collect();
+    for expected in [
+        "Alpha Pro",
+        "claude-sonnet-4-6",
+        "Slot Model A",
+        "Slot Model B",
+        "gpt-5",
+    ] {
+        assert!(
+            model_names.contains(&expected),
+            "missing model {expected} in {model_names:?}"
+        );
+    }
+
+    // Also verify TOKEMON_ANTIGRAVITY_DIRS adds extra brain dirs under the built-in antigravity provider.
+    let extra_brain = home.join("extra-agy/brain");
+    let extra_logs = extra_brain.join("c2/.system_generated/logs");
+    fs::create_dir_all(&extra_logs).expect("create extra brain");
+    fs::write(
+        extra_logs.join("transcript.jsonl"),
+        r#"{"step_index":1,"type":"PLANNER_RESPONSE","created_at":"2026-04-03T10:00:00Z","model":"gemini-4-hydrogen","input_tokens":75,"output_tokens":25}"#,
+    )
+    .expect("write extra transcript");
+
+    let env_report = Command::new(bin)
+        .args([
+            "report",
+            "-p",
+            "antigravity",
+            "--offline",
+            "--json",
+            "--no-cost",
+        ])
+        .env("TOKEMON_HOME", home)
+        .env("TOKEMON_ANTIGRAVITY_DIRS", &extra_brain)
+        .env_remove("TOKEMON_CACHE_DIR")
+        .env_remove("TOKEMON_CONFIG_DIR")
+        .output()
+        .expect("run report with TOKEMON_ANTIGRAVITY_DIRS");
+    assert!(env_report.status.success());
+    let env_json: serde_json::Value = serde_json::from_slice(&env_report.stdout).unwrap();
+    assert_eq!(env_json["total_tokens"].as_u64(), Some(100));
+    assert_eq!(
+        env_json["providers_found"],
+        serde_json::json!(["antigravity"])
+    );
+}

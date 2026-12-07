@@ -40,6 +40,12 @@ pub trait Source: Send + Sync {
     /// Get the absolute path to the base data directory
     fn data_dir(&self) -> PathBuf;
 
+    /// Directories to watch for live file-change events.
+    /// Multi-root sources override this to watch every configured root.
+    fn watch_dirs(&self) -> Vec<PathBuf> {
+        vec![self.data_dir()]
+    }
+
     /// Return all data files for this provider on this machine
     fn discover_files(&self) -> Vec<PathBuf>;
 

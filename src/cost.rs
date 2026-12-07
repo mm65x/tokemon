@@ -270,6 +270,17 @@ impl PricingEngine {
         paths::config_dir().join(PRICING_OVERRIDE_FILENAME)
     }
 
+    /// Return the modification timestamps of the pricing cache and override files
+    /// so long-lived processes can reload pricing only when files change on disk.
+    #[must_use]
+    pub fn files_mtime_signature() -> (Option<SystemTime>, Option<SystemTime>) {
+        let modified = |path: PathBuf| fs::metadata(path).and_then(|m| m.modified()).ok();
+        (
+            modified(Self::cache_path()),
+            modified(Self::override_path()),
+        )
+    }
+
     fn apply_overrides_from_path(&mut self, path: &Path) -> Result<()> {
         let data = match fs::read_to_string(path) {
             Ok(data) => data,

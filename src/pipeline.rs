@@ -67,6 +67,28 @@ pub fn load_and_price(
     Ok(load_and_price_with_status(opts, force_offline)?.entries)
 }
 
+/// Load entries and apply pricing using an already-loaded [`PricingEngine`].
+pub fn load_with_pricing(
+    opts: &PipelineOptions,
+    pricing: Option<&cost::PricingEngine>,
+) -> crate::error::Result<LoadedEntries> {
+    let registry = SourceSet::new();
+    let mut entries = parse_with_cache(&registry, opts)?;
+    let mut pricing_available = false;
+
+    if !opts.no_cost {
+        if let Some(engine) = pricing {
+            pricing_available = engine.has_prices();
+            engine.apply_costs(&mut entries);
+        }
+    }
+
+    Ok(LoadedEntries {
+        entries,
+        pricing_available,
+    })
+}
+
 /// Load entries and report whether a pricing table was available.
 pub fn load_and_price_with_status(
     opts: &PipelineOptions,

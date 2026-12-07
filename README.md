@@ -7,25 +7,24 @@
     <a href="https://crates.io/crates/tokemon"><img alt="crates.io" src="https://img.shields.io/crates/v/tokemon.svg"></a>
     <a href="https://opensource.org/licenses/MIT"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-blue.svg"></a>
     <a href="https://www.rust-lang.org/"><img alt="Built with Rust" src="https://img.shields.io/badge/built%20with-Rust-orange.svg"></a>
-    <img alt="18 providers" src="https://img.shields.io/badge/providers-18-green.svg">
+    <img alt="20 providers" src="https://img.shields.io/badge/providers-20-green.svg">
   </p>
 </p>
 
 ---
 
-Unified token usage tracking across all your AI coding tools. `tokemon top` provides a live, continuously updating dashboard of your token usage and costs across 18 different providers (plus custom JSONL sources). It reads local session logs, estimates costs via LiteLLM pricing, and presents beautiful TUI monitoring, static reports, or raw JSON.
+Unified token usage tracking across all your AI coding tools. `tokemon top` provides a live, continuously updating dashboard of your token usage and costs across 20 different providers (plus custom JSONL sources). It reads local session logs, estimates costs via LiteLLM pricing, and presents beautiful TUI monitoring, static reports, or raw JSON.
 
 ![tokemon dashboard](assets/dashboard.png)
 
 ## Highlights
 
-- **18 providers + custom sources** — Claude Code, Codex, Gemini CLI, Antigravity, Amp, OpenCode, Cline, Roo Code, Kilo Code, Copilot, Continue, Pi Agent, Kimi, Droid, OpenClaw, Qwen Code, Piebald, Cursor (plus declarative JSONL sources via `tokemon source`)
+- **20 providers + custom sources** — Claude Code, Codex, Gemini CLI, Antigravity, Amp, OpenCode, Cline, Roo Code, Kilo Code, Copilot, Continue, Pi Agent, Kimi, Droid, OpenClaw, Qwen Code, Piebald, Cursor, Hermes Agent, Muse Code (plus declarative sources via `tokemon source`)
 - **Auto-discovery** — detects which tools are installed and finds their log directories automatically
 - **Cost estimation** — LiteLLM pricing database with three-level model name matching
 - **SQLite cache** — parsed data is cached for instant repeated runs and survives log rotation
 - **Budget pacemaker** — set daily/weekly/monthly spending limits with progress tracking
-- **Statusline mode** — compact one-line output for shell prompts and status bars (`tokemon statusline`)
-- **Versioned status JSON** — stable machine-readable summaries for lightweight clients (`tokemon status --json`)
+- **Status & versioned JSON** — compact one-line summary for shell prompts (`tokemon status`) or stable machine-readable JSON (`tokemon status --json`)
 - **Session breakdown** — per-session cost analysis across all providers (`tokemon sessions`)
 - **MCP server** — expose usage data to AI tools via Model Context Protocol (`tokemon mcp`)
 - **Two display modes** — compact one-row-per-day (default) or detailed per-model breakdown with responsive API Provider and Client columns
@@ -148,15 +147,17 @@ tokemon budget
 # Per-session cost breakdown
 tokemon sessions
 
-# Statusline for shell prompts
-tokemon statusline
+# Statusline for shell prompts (or --json for structured data)
+tokemon status
 # $42.17 | 1.2B | 1 provider | today
 
-tokemon statusline --burn-rate
+tokemon status --burn-rate
 # $42.17 | 1.2B | 1 provider | today | $1.42/hr · 14.5K/m
 
-tokemon statusline -f weekly
+tokemon status -f weekly
 # $313 | 8.4B | 2 providers | this week
+
+tokemon status --json
 
 # Check for or install new releases
 tokemon update --check
@@ -171,8 +172,7 @@ tokemon [OPTIONS] <COMMAND>
 Commands:
   top          Live monitoring dashboard
   report       Generate a static usage report (table, json, or csv)
-  status       Emit a versioned machine-readable status document
-  statusline   Compact one-line output for shell prompts and status bars
+  status       Compact one-line status for shell prompts (or versioned JSON with --json)
   budget       Show spending vs configured limits
   sessions     Show per-session cost breakdown
   discover     List auto-detected providers on this machine
@@ -181,7 +181,7 @@ Commands:
   config       Open the interactive configuration editor
   prune        Delete old preserved data from the cache
   update       Check for or install the latest tokemon release
-  mcp          Start MCP (Model Context Protocol) server over stdio
+  mcp          Start MCP server over stdio, or print client setup config (mcp config)
   help         Print this message or the help of the given subcommand(s)
 
 Options:
@@ -268,7 +268,7 @@ Prices are in USD per token. Entries are merged by exact model key after the bas
 
 Run `tokemon source configure` to open the interactive source editor. It can create a generic JSONL template or a nested-usage template, edit the root paths and dotted JSON mappings, test a definition against bounded local discovery, and save validated definitions under the configuration directory. Invalid definitions are rejected before saving; the editor never executes commands or writes to a source log.
 
-Use `n` or `N` to add a template, `Enter` to edit a field, `t` to test, `s` to save, `d` to delete, and `Esc` to close. Roots accept comma-separated absolute paths or `~/` paths. This makes it possible to add a compatible local harness without changing the binary.
+Use `n` or `N` to add a template, `Enter` to edit a field, `t` to test, `s` to save, `d` to delete, and `Esc` to close. Roots accept comma-separated absolute paths or `~/` paths. You can also set `format = "antigravity"` in a TOML definition (`schema_version`, `name`, `display_name`, `format`, `roots`) to register additional Antigravity-compatible `brain` directories as their own named provider, or set `TOKEMON_ANTIGRAVITY_DIRS` to include extra `brain` roots under `antigravity`. This makes it possible to add a compatible local harness without changing the binary.
 
 ## Supported Providers
 
@@ -277,7 +277,7 @@ Use `n` or `N` to add a template, `Enter` to edit a field, `t` to test, `s` to s
 | Claude Code | `~/.claude/projects/{project}/{uuid}.jsonl` | JSONL |
 | Codex CLI | `~/.codex/sessions/YYYY/MM/DD/*.jsonl` | JSONL |
 | Gemini CLI | `~/.gemini/tmp/{project}/chats/session-*.json` | JSON |
-| Antigravity | `~/.gemini/antigravity{,-cli}/brain/*/.system_generated/logs/transcript.jsonl` (tokens), `~/.gemini/antigravity{,-cli}/conversations/*.db` (model) | JSONL + SQLite |
+| Antigravity | `~/.gemini/antigravity{,-cli}/brain/*/.system_generated/logs/transcript.jsonl` (tokens), `~/.gemini/antigravity{,-cli}/conversations/*.db` (model), plus `TOKEMON_ANTIGRAVITY_DIRS` | JSONL + SQLite |
 | Amp | `~/.local/share/amp/threads/` | JSONL |
 | OpenCode | `~/.local/share/opencode/opencode.db` | SQLite |
 | Cline | VSCode globalStorage | JSON |
@@ -291,6 +291,8 @@ Use `n` or `N` to add a template, `Enter` to edit a field, `t` to test, `s` to s
 | Kimi | `~/.kimi/sessions/` | JSONL |
 | Droid | `~/.factory/sessions/` | JSONL |
 | OpenClaw | `~/.openclaw/sessions/` | JSONL |
+| Hermes Agent | `~/.hermes/state.db` and `~/.hermes/profiles/*/state.db` (`$HERMES_HOME` override) | SQLite |
+| Muse Code | `~/.local/share/muse/sessions/YYYY/MM/DD/*/session.jsonl` (`$XDG_DATA_HOME` override) | JSONL |
 | Piebald | `~/Library/Application Support/piebald/app.db` | SQLite (stub) |
 
 Adding a new source requires implementing the `Source` trait — see `src/source/jsonl_source.rs` for a template that covers most JSONL-based tools in ~20 lines.
@@ -334,7 +336,7 @@ src/
 │   ├── sparkline_data.rs# Rendering sparklines
 │   ├── theme.rs         # TUI color palette
 │   └── widgets/         # TUI components (usage table, summary cards)
-├── mcp.rs               # MCP server (Model Context Protocol)
+├── mcp.rs               # MCP server (tools, resources, prompts, watcher, client config)
 ├── paths.rs             # Platform-specific path resolution
 ├── update.rs            # Self-update checker and release installer
 └── source/

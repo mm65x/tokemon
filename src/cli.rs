@@ -146,10 +146,8 @@ pub enum Frequency {
 pub enum Commands {
     /// Generate a static usage report (table, json, or csv)
     Report,
-    /// Emit a versioned machine-readable status document
-    Status,
-    /// Compact one-line output for shell prompts and status bars
-    Statusline {
+    /// Compact one-line status for shell prompts (or versioned JSON with --json)
+    Status {
         /// Include rolling 60-minute burn rate ($/hr and tok/min)
         #[arg(long)]
         burn_rate: bool,
@@ -179,8 +177,18 @@ pub enum Commands {
         #[arg(long)]
         before: NaiveDate,
     },
-    /// Start MCP (Model Context Protocol) server over stdio
-    Mcp,
+    /// Start MCP (Model Context Protocol) server over stdio, or print client setup config
+    Mcp {
+        /// Optional MCP subcommand (omit to run the stdio MCP server)
+        #[command(subcommand)]
+        command: Option<McpCommands>,
+        /// Disable the in-process background cache-warming watcher
+        #[arg(long)]
+        no_watch: bool,
+        /// Background watcher fallback poll interval in seconds (default: 5)
+        #[arg(long, default_value = "5")]
+        watch_interval: u64,
+    },
     /// Check for or install the latest tokemon release
     Update {
         /// Check for available updates without installing
@@ -208,6 +216,16 @@ pub enum Commands {
         /// Data refresh interval in seconds (0 = use config or default of 2s)
         #[arg(long, default_value = "0")]
         interval: u64,
+    },
+}
+
+#[derive(Subcommand, Debug, Clone)]
+pub enum McpCommands {
+    /// Print ready-to-use MCP client configuration snippet
+    Config {
+        /// Target client: generic (default), claude-desktop, claude-code, cursor, codex
+        #[arg(long, default_value = "generic")]
+        client: String,
     },
 }
 
@@ -250,5 +268,55 @@ mod tests {
 
         let csv_cli = Cli::try_parse_from(["tokemon", "report", "--csv"]).expect("parse cli");
         assert_eq!(csv_cli.output_format(&config), OutputFormat::Csv);
+    }
+
+    #[test]
+    fn cli_parses_unified_status_and_rejects_removed_statusline() {
+        let plain = Cli::try_parse_from(["tokemon", "status"]).expect("parse plain status");
+        assert!(!plain.json);
+        assert!(matches!(
+            plain.command,
+            Commands::Status { burn_rate: false }
+        ));
+
+        let burn =
+            Cli::try_parse_from(["tokemon", "status", "--burn-rate"]).expect("parse --burn-rate");
+        assert!(matches!(burn.command, Commands::Status { burn_rate: true }));
+
+        let json_cmd =
+            Cli::try_parse_from(["tokemon", "status", "--json"]).expect("parse status --json");
+        assert!(json_cmd.json);
+        assert!(matches!(
+            json_cmd.command,
+            Commands::Status { burn_rate: false }
+        ));
+
+        assert!(Cli::try_parse_from(["tokemon", "statusline"]).is_err());
+    }
+
+    #[test]
+    fn cli_parses_mcp_server_flags_and_config_subcommand() {
+        let server =
+            Cli::try_parse_from(["tokemon", "mcp", "--no-watch", "--watch-interval", "15"])
+                .expect("parse mcp server");
+        match server.command {
+            Commands::Mcp {
+                command: None,
+                no_watch: true,
+                watch_interval: 15,
+            } => {}
+            _ => panic!("unexpected parsed command for mcp flags"),
+        }
+
+        let cfg = Cli::try_parse_from(["tokemon", "mcp", "--json", "config", "--client", "codex"])
+            .expect("parse mcp config");
+        assert!(cfg.json);
+        match cfg.command {
+            Commands::Mcp {
+                command: Some(McpCommands::Config { client }),
+                ..
+            } => assert_eq!(client, "codex"),
+            _ => panic!("unexpected parsed command for mcp config"),
+        }
     }
 }

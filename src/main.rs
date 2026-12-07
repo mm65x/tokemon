@@ -34,7 +34,7 @@ mod types;
 mod update;
 
 use cache::Cache;
-use cli::{Cli, Commands, Frequency, OutputFormat, SourceCommands};
+use cli::{Cli, Commands, Frequency, McpCommands, OutputFormat, SourceCommands};
 use config::{Config, TimezoneMode};
 use pipeline::load_and_price;
 use source::{Source, SourceSet};
@@ -46,7 +46,7 @@ fn main() -> anyhow::Result<()> {
 
     match &cli.command {
         Commands::Report => cmd_report(&cli, &config),
-        Commands::Status => cmd_status(&cli, &config),
+        Commands::Status { burn_rate } => cmd_status(&cli, &config, *burn_rate),
         Commands::Discover => {
             cmd_discover();
             Ok(())
@@ -54,11 +54,17 @@ fn main() -> anyhow::Result<()> {
         Commands::Init => cmd_init(),
         Commands::Source { command } => cmd_source(command),
         Commands::Config => tui::run_config(&config, cli.offline || config.offline),
-        Commands::Statusline { burn_rate } => cmd_statusline(&cli, &config, *burn_rate),
         Commands::Budget => cmd_budget(&cli, &config),
         Commands::Sessions { top } => cmd_sessions(&cli, &config, *top),
         Commands::Prune { before } => cmd_prune(*before),
-        Commands::Mcp => mcp::run(&cli, &config),
+        Commands::Mcp {
+            command,
+            no_watch,
+            watch_interval,
+        } => match command {
+            Some(McpCommands::Config { client }) => mcp::print_client_config(client, cli.json),
+            None => mcp::run(&cli, &config, !*no_watch, *watch_interval),
+        },
         Commands::Update {
             check,
             version,
@@ -291,7 +297,15 @@ fn cmd_report(cli: &Cli, config: &Config) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn cmd_status(cli: &Cli, config: &Config) -> anyhow::Result<()> {
+fn cmd_status(cli: &Cli, config: &Config, show_burn_rate: bool) -> anyhow::Result<()> {
+    if cli.json {
+        cmd_status_json(cli, config)
+    } else {
+        cmd_status_line(cli, config, show_burn_rate)
+    }
+}
+
+fn cmd_status_json(cli: &Cli, config: &Config) -> anyhow::Result<()> {
     let freq = cli.frequency(config);
     let pipeline::LoadedEntries {
         entries,
@@ -350,7 +364,7 @@ fn cmd_status(cli: &Cli, config: &Config) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn statusline_cost_scale(freq: Frequency, budget: &config::BudgetConfig) -> render::CostScale {
+fn status_cost_scale(freq: Frequency, budget: &config::BudgetConfig) -> render::CostScale {
     match freq {
         Frequency::Daily => render::CostScale::Daily {
             budget: budget.daily,
@@ -364,16 +378,22 @@ fn statusline_cost_scale(freq: Frequency, budget: &config::BudgetConfig) -> rend
     }
 }
 
-fn cmd_statusline(cli: &Cli, config: &Config, show_burn_rate: bool) -> anyhow::Result<()> {
+fn cmd_status_line(cli: &Cli, config: &Config, show_burn_rate: bool) -> anyhow::Result<()> {
     let freq = cli.frequency(config);
     let since = frequency_since(freq, config.timezone);
     let effective_since = merge_since(cli.since, Some(since));
-    let load_since = if show_burn_rate {
-        effective_since
-            .and_then(|d| d.pred_opt())
-            .or(effective_since)
+    let has_budget = config.budget.daily.is_some()
+        || config.budget.weekly.is_some()
+        || config.budget.monthly.is_some();
+    let base_since = if has_budget {
+        effective_since.map_or(Some(since), |e| Some(e.min(since)))
     } else {
         effective_since
+    };
+    let load_since = if show_burn_rate {
+        base_since.and_then(|d| d.pred_opt()).or(base_since)
+    } else {
+        base_since
     };
     let entries = load_and_price(
         &pipeline::PipelineOptions {
@@ -402,10 +422,7 @@ fn cmd_statusline(cli: &Cli, config: &Config, show_burn_rate: bool) -> anyhow::R
     let provider_count = providers_seen.len();
 
     // Append budget info if configured
-    let budget_str = if config.budget.daily.is_some()
-        || config.budget.weekly.is_some()
-        || config.budget.monthly.is_some()
-    {
+    let budget_str = if has_budget {
         let status = pacemaker::evaluate_in(&entries, &config.budget, config.timezone);
         match freq {
             Frequency::Daily => status.daily.map(|b| format_budget_short(b.spent, b.limit)),
@@ -421,7 +438,7 @@ fn cmd_statusline(cli: &Cli, config: &Config, show_burn_rate: bool) -> anyhow::R
     let burn_suffix = show_burn_rate
         .then(|| pacemaker::format_burn_rate(&pacemaker::compute_burn_rate(&entries)));
 
-    let cost_scale = statusline_cost_scale(freq, &config.budget);
+    let cost_scale = status_cost_scale(freq, &config.budget);
     let use_color = render::use_color();
 
     if budget_str.is_none() && burn_suffix.is_none() {

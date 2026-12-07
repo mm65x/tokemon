@@ -718,7 +718,7 @@ fn test_cli_flags_across_subcommands_date_provider_order_and_mcp() {
     let home = sandbox.path();
 
     // Seed two providers (claude-code and antigravity) across 3 dates,
-    // including entries today so statusline has matching records.
+    // including entries today so status has matching records.
     let today = chrono::Utc::now().date_naive();
     let yesterday = today - chrono::Duration::days(1);
     let older = today - chrono::Duration::days(10);
@@ -842,9 +842,10 @@ fn test_cli_flags_across_subcommands_date_provider_order_and_mcp() {
         vec![today.to_string(), yesterday.to_string(), older.to_string()]
     );
 
-    // 2. status: honors --since, --until, -p, and --frequency
+    // 2. status --json: honors --since, --until, -p, and --frequency
     let status_out: serde_json::Value = serde_json::from_slice(&run(&[
         "status",
+        "--json",
         "--offline",
         "--no-cost",
         "-f",
@@ -865,12 +866,12 @@ fn test_cli_flags_across_subcommands_date_provider_order_and_mcp() {
     assert_eq!(status_out["total_tokens"].as_u64(), Some(240));
     assert_eq!(status_out["providers"], serde_json::json!(["claude-code"]));
 
-    // 3. statusline: --since later than month-start narrows totals, even in fallback mode
+    // 3. status (one-line): --since later than month-start narrows totals, even in fallback mode
     let bad_cache = home.join("not-a-dir");
     fs::write(&bad_cache, "block cache").unwrap();
     let sl_out = Command::new(bin)
         .args([
-            "statusline",
+            "status",
             "--offline",
             "--no-cost",
             "-f",
@@ -882,13 +883,15 @@ fn test_cli_flags_across_subcommands_date_provider_order_and_mcp() {
         .env("TOKEMON_CACHE_DIR", &bad_cache)
         .env_remove("TOKEMON_CONFIG_DIR")
         .output()
-        .expect("run statusline fallback");
+        .expect("run status one-line fallback");
     assert!(sl_out.status.success());
     let sl_text = String::from_utf8_lossy(&sl_out.stdout);
     assert!(
         sl_text.contains("700"),
-        "expected today's 700 tokens (240+460) in statusline, got: {sl_text}"
+        "expected today's 700 tokens (240+460) in status output, got: {sl_text}"
     );
+    let legacy = Command::new(bin).arg("statusline").output().unwrap();
+    assert!(!legacy.status.success(), "statusline should be removed");
 
     // 4. sessions: --since/--until, -p, --top 1, and --csv
     let sess_json: serde_json::Value = serde_json::from_slice(&run(&[

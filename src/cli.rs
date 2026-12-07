@@ -146,10 +146,8 @@ pub enum Frequency {
 pub enum Commands {
     /// Generate a static usage report (table, json, or csv)
     Report,
-    /// Emit a versioned machine-readable status document
-    Status,
-    /// Compact one-line output for shell prompts and status bars
-    Statusline {
+    /// Compact one-line status for shell prompts (or versioned JSON with --json)
+    Status {
         /// Include rolling 60-minute burn rate ($/hr and tok/min)
         #[arg(long)]
         burn_rate: bool,
@@ -250,5 +248,29 @@ mod tests {
 
         let csv_cli = Cli::try_parse_from(["tokemon", "report", "--csv"]).expect("parse cli");
         assert_eq!(csv_cli.output_format(&config), OutputFormat::Csv);
+    }
+
+    #[test]
+    fn cli_parses_unified_status_and_rejects_removed_statusline() {
+        let plain = Cli::try_parse_from(["tokemon", "status"]).expect("parse plain status");
+        assert!(!plain.json);
+        assert!(matches!(
+            plain.command,
+            Commands::Status { burn_rate: false }
+        ));
+
+        let burn =
+            Cli::try_parse_from(["tokemon", "status", "--burn-rate"]).expect("parse --burn-rate");
+        assert!(matches!(burn.command, Commands::Status { burn_rate: true }));
+
+        let json_cmd =
+            Cli::try_parse_from(["tokemon", "status", "--json"]).expect("parse status --json");
+        assert!(json_cmd.json);
+        assert!(matches!(
+            json_cmd.command,
+            Commands::Status { burn_rate: false }
+        ));
+
+        assert!(Cli::try_parse_from(["tokemon", "statusline"]).is_err());
     }
 }

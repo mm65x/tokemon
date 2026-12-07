@@ -211,7 +211,7 @@ pricing = {
 }
 (cache_dir / "pricing.json").write_text(json.dumps(pricing, indent=2), encoding="utf-8")
 
-# Seed isolated config with budgets so budget and statusline work offline
+# Seed isolated config with budgets so budget and status work offline
 config_dir = home / ".config" / "tokemon"
 config_dir.mkdir(parents=True, exist_ok=True)
 (config_dir / "config.toml").write_text(

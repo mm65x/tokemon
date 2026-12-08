@@ -1,4 +1,5 @@
 use std::cmp::Ordering;
+use std::ffi::{OsStr, OsString};
 use std::fmt::{self, Write as _};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read as _};
@@ -11,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 const DEFAULT_API_BASE: &str = "https://api.github.com/repos/mm65x/tokemon";
+const REPO_GIT_URL: &str = "https://github.com/mm65x/tokemon.git";
 const CHECKSUMS_FILENAME: &str = "SHA256SUMS.txt";
 const MAX_ARCHIVE_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_BINARY_BYTES: u64 = 128 * 1024 * 1024;
@@ -32,8 +34,22 @@ pub struct UpdateOptions {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InstallMethod {
     Homebrew,
+    Cargo,
     DevBuild,
     Direct,
+}
+
+impl InstallMethod {
+    /// Stable lowercase identifier for serialized JSON update reports.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Homebrew => "homebrew",
+            Self::Cargo => "cargo",
+            Self::DevBuild => "dev_build",
+            Self::Direct => "direct",
+        }
+    }
 }
 
 /// Parsed semantic version with optional dot-separated pre-release tag.
@@ -185,6 +201,7 @@ struct CheckReport {
     current_version: String,
     latest_version: String,
     update_available: bool,
+    install_method: &'static str,
     release_url: String,
 }
 
@@ -194,11 +211,130 @@ struct UpdateInstallReport {
     target_version: String,
     updated: bool,
     status: &'static str,
+    install_method: &'static str,
     release_url: String,
 }
 
-/// Detect whether `exe_path` is managed by Homebrew, inside a Cargo target
-/// directory, or a directly replaced binary.
+struct CargoExecConfig<'a> {
+    cargo_bin: &'a OsStr,
+    cargo_home: Option<&'a Path>,
+}
+
+struct WindowsBackupGuard {
+    target_exe: PathBuf,
+    backup_path: Option<PathBuf>,
+}
+
+impl WindowsBackupGuard {
+    #[cfg_attr(not(windows), allow(clippy::unnecessary_wraps))]
+    fn prepare(target_exe: &Path) -> anyhow::Result<Self> {
+        #[cfg(windows)]
+        {
+            cleanup_old_windows_backup(target_exe);
+            if target_exe.exists() {
+                let backup = windows_backup_path(target_exe);
+                fs::rename(target_exe, &backup).with_context(|| {
+                    format!(
+                        "failed to move existing {} to backup before cargo update",
+                        target_exe.display()
+                    )
+                })?;
+                return Ok(Self {
+                    target_exe: target_exe.to_path_buf(),
+                    backup_path: Some(backup),
+                });
+            }
+        }
+
+        Ok(Self {
+            target_exe: target_exe.to_path_buf(),
+            backup_path: None,
+        })
+    }
+
+    fn commit(&mut self) {
+        self.backup_path = None;
+    }
+
+    fn restore(&mut self) {
+        if let Some(backup) = self.backup_path.take() {
+            if !self.target_exe.exists() && backup.exists() {
+                let _ = fs::rename(backup, &self.target_exe);
+            }
+        }
+    }
+}
+
+impl Drop for WindowsBackupGuard {
+    fn drop(&mut self) {
+        self.restore();
+    }
+}
+
+fn normalize_path_str(path: &Path) -> String {
+    let mut s = path.to_string_lossy().replace('\\', "/");
+    while s.len() > 1 && s.ends_with('/') {
+        s.pop();
+    }
+    s
+}
+
+fn paths_equivalent(a: &Path, b: &Path) -> bool {
+    if a == b || normalize_path_str(a) == normalize_path_str(b) {
+        return true;
+    }
+    match (a.canonicalize(), b.canonicalize()) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => false,
+    }
+}
+
+fn default_cargo_home_env() -> Option<PathBuf> {
+    std::env::var_os("CARGO_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+}
+
+fn has_cargo_install_record(root: &Path) -> bool {
+    let crates2_path = root.join(".crates2.json");
+    if let Ok(contents) = fs::read_to_string(crates2_path) {
+        if let Ok(json) = serde_json::from_str::<serde_json::Value>(&contents) {
+            if let Some(installs) = json.get("installs").and_then(serde_json::Value::as_object) {
+                let matched = installs.iter().any(|(key, entry)| {
+                    key.starts_with("tokemon ")
+                        || entry
+                            .get("bins")
+                            .and_then(serde_json::Value::as_array)
+                            .is_some_and(|bins| {
+                                bins.iter().any(|b| {
+                                    b.as_str().is_some_and(|name| {
+                                        matches!(name, "tokemon" | "tokemon.exe")
+                                    })
+                                })
+                            })
+                });
+                if matched {
+                    return true;
+                }
+            }
+        }
+    }
+
+    let crates_toml_path = root.join(".crates.toml");
+    if let Ok(contents) = fs::read_to_string(crates_toml_path) {
+        if contents
+            .lines()
+            .any(|line| line.trim_start().starts_with("\"tokemon "))
+        {
+            return true;
+        }
+    }
+
+    false
+}
+
+/// Detect whether `exe_path` is managed by Homebrew, inside a Cargo install
+/// or target directory, or a directly replaced binary.
 #[must_use]
 pub fn detect_install_method(exe_path: &Path) -> InstallMethod {
     let normalized = exe_path.to_string_lossy().replace('\\', "/");
@@ -209,7 +345,7 @@ pub fn detect_install_method(exe_path: &Path) -> InstallMethod {
         return InstallMethod::Homebrew;
     }
 
-    let parts: Vec<&str> = normalized.split('/').collect();
+    let parts: Vec<&str> = normalized.split('/').filter(|p| !p.is_empty()).collect();
     let is_target_build = parts
         .windows(3)
         .any(|w| w[0] == "target" && matches!(w[1], "debug" | "release") && !w[2].is_empty())
@@ -220,10 +356,88 @@ pub fn detect_install_method(exe_path: &Path) -> InstallMethod {
                 && !w[3].is_empty()
         });
     if is_target_build {
-        InstallMethod::DevBuild
-    } else {
-        InstallMethod::Direct
+        return InstallMethod::DevBuild;
     }
+
+    if parts.len() >= 3
+        && parts[parts.len() - 3] == ".cargo"
+        && parts[parts.len() - 2] == "bin"
+        && !parts[parts.len() - 1].is_empty()
+    {
+        return InstallMethod::Cargo;
+    }
+
+    InstallMethod::Direct
+}
+
+fn detect_install_method_with_env(exe_path: &Path, cargo_home: Option<&Path>) -> InstallMethod {
+    let base = detect_install_method(exe_path);
+    if base != InstallMethod::Direct {
+        return base;
+    }
+
+    if let Some(parent) = exe_path.parent() {
+        if let Some(home) = cargo_home {
+            if paths_equivalent(parent, &home.join("bin")) {
+                return InstallMethod::Cargo;
+            }
+        }
+
+        if parent.file_name() == Some(OsStr::new("bin")) {
+            if let Some(root) = parent.parent() {
+                if has_cargo_install_record(root) {
+                    return InstallMethod::Cargo;
+                }
+            }
+        }
+    }
+
+    InstallMethod::Direct
+}
+
+fn resolve_cargo_install_root(target_exe: &Path, cargo_home: Option<&Path>) -> Option<PathBuf> {
+    let bin_dir = target_exe.parent()?;
+    if bin_dir.file_name() != Some(OsStr::new("bin")) {
+        return None;
+    }
+    let root = bin_dir.parent()?;
+    let default_home = cargo_home
+        .map(Path::to_path_buf)
+        .or_else(|| directories::BaseDirs::new().map(|b| b.home_dir().join(".cargo")));
+    if let Some(default) = default_home {
+        if paths_equivalent(root, &default) {
+            return None;
+        }
+    }
+    Some(root.to_path_buf())
+}
+
+/// Build the `cargo` argument list used to update a Cargo-installed `tokemon`.
+#[must_use]
+pub fn build_cargo_install_args(
+    target_ver: &SemVer,
+    tag_name: &str,
+    install_root: Option<&Path>,
+) -> Vec<OsString> {
+    let mut args = vec![OsString::from("install")];
+    if target_ver.pre.is_some() {
+        args.push(OsString::from("--git"));
+        args.push(OsString::from(REPO_GIT_URL));
+        args.push(OsString::from("--tag"));
+        args.push(OsString::from(tag_name));
+        args.push(OsString::from("tokemon"));
+    } else {
+        args.push(OsString::from("tokemon"));
+        args.push(OsString::from("--version"));
+        args.push(OsString::from(format!("={target_ver}")));
+    }
+    args.push(OsString::from("--locked"));
+    args.push(OsString::from("--force"));
+    if let Some(root) = install_root {
+        args.push(OsString::from("--root"));
+        args.push(root.as_os_str().to_os_string());
+    }
+    args
 }
 
 /// Map the current OS/architecture to a published release target triple.
@@ -320,11 +534,27 @@ fn run_with_api_base(
     api_base: &str,
     target_exe: &Path,
 ) -> anyhow::Result<()> {
+    let cargo_home = default_cargo_home_env();
+    let cargo_exec = CargoExecConfig {
+        cargo_bin: OsStr::new("cargo"),
+        cargo_home: cargo_home.as_deref(),
+    };
+    run_with_backend(opts, api_base, target_exe, &cargo_exec)
+}
+
+fn run_with_backend(
+    opts: &UpdateOptions,
+    api_base: &str,
+    target_exe: &Path,
+    cargo_exec: &CargoExecConfig<'_>,
+) -> anyhow::Result<()> {
     if opts.offline {
         bail!(
             "Cannot check for updates while offline mode is enabled (disable offline in config or omit --offline)."
         );
     }
+
+    let install_method = detect_install_method_with_env(target_exe, cargo_exec.cargo_home);
 
     let current = SemVer::parse(env!("CARGO_PKG_VERSION"))
         .context("failed to parse compiled package version")?;
@@ -353,16 +583,23 @@ fn run_with_api_base(
     })?;
 
     if opts.check {
-        return print_check_result(&current, &target_ver, &release.html_url, opts.json);
+        return print_check_result(
+            &current,
+            &target_ver,
+            &release.html_url,
+            install_method,
+            opts.json,
+        );
     }
 
-    enforce_install_guard(target_exe, opts.force)?;
+    enforce_install_guard(install_method, target_exe, opts.force)?;
 
     if !opts.force && requested.is_none() && target_ver <= current {
         return print_up_to_date(
             &current,
             &target_ver,
             &release.html_url,
+            install_method,
             opts.json,
             "tokemon {ver} is already up to date.",
         );
@@ -372,11 +609,34 @@ fn run_with_api_base(
             &current,
             &target_ver,
             &release.html_url,
+            install_method,
             opts.json,
             "tokemon {ver} is already installed. Pass --force to reinstall.",
         );
     }
 
+    if install_method == InstallMethod::Cargo {
+        run_cargo_update(cargo_exec, &target_ver, &release, target_exe, opts.json)?;
+    } else {
+        install_direct_release(&agent, &release, &target_ver, target_exe, opts)?;
+    }
+
+    print_install_result(
+        &current,
+        &target_ver,
+        &release.html_url,
+        install_method,
+        opts.json,
+    )
+}
+
+fn install_direct_release(
+    agent: &ureq::Agent,
+    release: &GitHubRelease,
+    target_ver: &SemVer,
+    target_exe: &Path,
+    opts: &UpdateOptions,
+) -> anyhow::Result<()> {
     let target_triple = current_target().with_context(|| {
         format!(
             "Pre-built binaries are not available for {}-{}. Install via `cargo install tokemon --force`.",
@@ -386,7 +646,7 @@ fn run_with_api_base(
     })?;
     let asset_name = asset_name_for_target(target_triple);
     let (archive_asset, checksum_asset) =
-        resolve_release_assets(&release, &asset_name, opts.allow_unverified)?;
+        resolve_release_assets(release, &asset_name, opts.allow_unverified)?;
 
     // Verify target directory is writable before downloading megabytes.
     cleanup_old_windows_backup(target_exe);
@@ -396,14 +656,14 @@ fn run_with_api_base(
         println!("Downloading {asset_name} ({})...", release.tag_name);
     }
     let archive_bytes = fetch_bytes(
-        &agent,
+        agent,
         &archive_asset.browser_download_url,
         MAX_ARCHIVE_BYTES,
     )
     .with_context(|| format!("failed to download {asset_name}"))?;
 
     verify_release_checksum(
-        &agent,
+        agent,
         checksum_asset,
         &release.tag_name,
         &asset_name,
@@ -414,12 +674,85 @@ fn run_with_api_base(
     install_staged_binary(
         &archive_bytes,
         is_zip,
-        &target_ver,
+        target_ver,
         target_exe,
         &mut staged_guard,
-    )?;
+    )
+}
 
-    print_install_result(&current, &target_ver, &release.html_url, opts.json)
+fn format_cargo_invocation(cargo_bin: &OsStr, args: &[OsString]) -> String {
+    let mut cmd = cargo_bin.to_string_lossy().into_owned();
+    for arg in args {
+        cmd.push(' ');
+        cmd.push_str(&arg.to_string_lossy());
+    }
+    cmd
+}
+
+fn run_cargo_update(
+    exec: &CargoExecConfig<'_>,
+    target_ver: &SemVer,
+    release: &GitHubRelease,
+    target_exe: &Path,
+    as_json: bool,
+) -> anyhow::Result<()> {
+    let install_root = resolve_cargo_install_root(target_exe, exec.cargo_home);
+    let args = build_cargo_install_args(target_ver, &release.tag_name, install_root.as_deref());
+    let cmd_display = format_cargo_invocation(exec.cargo_bin, &args);
+
+    if !as_json {
+        println!("Updating via cargo: {cmd_display}");
+    }
+
+    let mut backup_guard = WindowsBackupGuard::prepare(target_exe)?;
+    let mut command = Command::new(exec.cargo_bin);
+    command.args(&args);
+
+    let result = if as_json {
+        command.output()
+    } else {
+        command.status().map(|status| std::process::Output {
+            status,
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+        })
+    };
+
+    match result {
+        Ok(output) if output.status.success() => {
+            backup_guard.commit();
+            Ok(())
+        }
+        Ok(output) => {
+            backup_guard.restore();
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let detail = if stderr.trim().is_empty() {
+                stdout.trim()
+            } else {
+                stderr.trim()
+            };
+            if detail.is_empty() {
+                bail!("`{cmd_display}` failed with status {}", output.status);
+            }
+            bail!(
+                "`{cmd_display}` failed with status {}:\n{detail}",
+                output.status
+            );
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            backup_guard.restore();
+            bail!(
+                "'cargo' was not found on PATH (detected Cargo installation at {}). Install Rust/Cargo or download a release binary from {}.",
+                target_exe.display(),
+                release.html_url
+            );
+        }
+        Err(err) => {
+            backup_guard.restore();
+            Err(err).with_context(|| format!("failed to run `{cmd_display}`"))
+        }
+    }
 }
 
 fn resolve_release_assets<'a>(
@@ -602,6 +935,7 @@ fn print_check_result(
     current: &SemVer,
     latest: &SemVer,
     release_url: &str,
+    install_method: InstallMethod,
     as_json: bool,
 ) -> anyhow::Result<()> {
     let update_available = latest > current;
@@ -610,13 +944,28 @@ fn print_check_result(
             current_version: current.to_string(),
             latest_version: latest.to_string(),
             update_available,
+            install_method: install_method.as_str(),
             release_url: release_url.to_string(),
         };
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else if update_available {
-        println!(
-            "Update available: {current} -> {latest} (run `tokemon update` to install)\n{release_url}"
-        );
+        match install_method {
+            InstallMethod::Cargo => {
+                println!(
+                    "Update available: {current} -> {latest} (run `tokemon update` to update via cargo)\n{release_url}"
+                );
+            }
+            InstallMethod::Homebrew => {
+                println!(
+                    "Update available: {current} -> {latest} (run `brew upgrade mm65x/tap/tokemon`)\n{release_url}"
+                );
+            }
+            InstallMethod::DevBuild | InstallMethod::Direct => {
+                println!(
+                    "Update available: {current} -> {latest} (run `tokemon update` to install)\n{release_url}"
+                );
+            }
+        }
     } else {
         println!("tokemon {current} is up to date.");
     }
@@ -627,6 +976,7 @@ fn print_up_to_date(
     current: &SemVer,
     target_ver: &SemVer,
     release_url: &str,
+    install_method: InstallMethod,
     as_json: bool,
     template: &str,
 ) -> anyhow::Result<()> {
@@ -636,6 +986,7 @@ fn print_up_to_date(
             target_version: target_ver.to_string(),
             updated: false,
             status: "up_to_date",
+            install_method: install_method.as_str(),
             release_url: release_url.to_string(),
         };
         println!("{}", serde_json::to_string_pretty(&report)?);
@@ -649,6 +1000,7 @@ fn print_install_result(
     current: &SemVer,
     target_ver: &SemVer,
     release_url: &str,
+    install_method: InstallMethod,
     as_json: bool,
 ) -> anyhow::Result<()> {
     if as_json {
@@ -657,20 +1009,27 @@ fn print_install_result(
             target_version: target_ver.to_string(),
             updated: true,
             status: "updated",
+            install_method: install_method.as_str(),
             release_url: release_url.to_string(),
         };
         println!("{}", serde_json::to_string_pretty(&report)?);
+    } else if install_method == InstallMethod::Cargo {
+        println!("Updated tokemon {current} -> {target_ver} (via cargo)");
     } else {
         println!("Updated tokemon {current} -> {target_ver}");
     }
     Ok(())
 }
 
-fn enforce_install_guard(target_exe: &Path, force: bool) -> anyhow::Result<()> {
+fn enforce_install_guard(
+    install_method: InstallMethod,
+    target_exe: &Path,
+    force: bool,
+) -> anyhow::Result<()> {
     if force {
         return Ok(());
     }
-    match detect_install_method(target_exe) {
+    match install_method {
         InstallMethod::Homebrew => {
             bail!(
                 "tokemon appears to be managed by Homebrew ({}). Run `brew upgrade mm65x/tap/tokemon` or pass --force to overwrite.",
@@ -683,7 +1042,7 @@ fn enforce_install_guard(target_exe: &Path, force: bool) -> anyhow::Result<()> {
                 target_exe.display()
             );
         }
-        InstallMethod::Direct => Ok(()),
+        InstallMethod::Cargo | InstallMethod::Direct => Ok(()),
     }
 }
 
@@ -1072,7 +1431,105 @@ mod tests {
         );
         assert_eq!(
             detect_install_method(Path::new("/Users/dev/.cargo/bin/tokemon")),
+            InstallMethod::Cargo
+        );
+        assert_eq!(
+            detect_install_method(Path::new(r"C:\Users\dev\.cargo\bin\tokemon.exe")),
+            InstallMethod::Cargo
+        );
+        assert_eq!(
+            detect_install_method(Path::new("/usr/local/bin/tokemon")),
             InstallMethod::Direct
+        );
+
+        assert_eq!(
+            detect_install_method_with_env(
+                Path::new("/opt/custom-cargo/bin/tokemon"),
+                Some(Path::new("/opt/custom-cargo")),
+            ),
+            InstallMethod::Cargo
+        );
+
+        let root_dir = TempDir::new().unwrap();
+        let root_bin = root_dir.path().join("bin");
+        fs::create_dir_all(&root_bin).unwrap();
+        let root_exe = root_bin.join("tokemon");
+        fs::write(&root_exe, b"bin").unwrap();
+
+        fs::write(
+            root_dir.path().join(".crates2.json"),
+            r#"{"installs":{"tokemon 0.6.0 (registry+https://github.com/rust-lang/crates.io-index)":{"bins":["tokemon"]}}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            detect_install_method_with_env(&root_exe, None),
+            InstallMethod::Cargo
+        );
+
+        fs::write(
+            root_dir.path().join(".crates2.json"),
+            r#"{"installs":{"other 1.0.0 (registry+https://github.com/rust-lang/crates.io-index)":{"bins":["other"]}}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            detect_install_method_with_env(&root_exe, None),
+            InstallMethod::Direct
+        );
+
+        fs::remove_file(root_dir.path().join(".crates2.json")).unwrap();
+        fs::write(
+            root_dir.path().join(".crates.toml"),
+            "[v1]\n\"tokemon 0.6.0 (registry+https://github.com/rust-lang/crates.io-index)\" = [\"tokemon\"]\n",
+        )
+        .unwrap();
+        assert_eq!(
+            detect_install_method_with_env(&root_exe, None),
+            InstallMethod::Cargo
+        );
+    }
+
+    #[test]
+    fn cargo_install_args_for_stable_prerelease_and_custom_root() {
+        let stable = SemVer::parse("0.7.0").unwrap();
+        assert_eq!(
+            build_cargo_install_args(&stable, "v0.7.0", None),
+            vec![
+                OsString::from("install"),
+                OsString::from("tokemon"),
+                OsString::from("--version"),
+                OsString::from("=0.7.0"),
+                OsString::from("--locked"),
+                OsString::from("--force"),
+            ]
+        );
+
+        let pre = SemVer::parse("0.7.1-alpha.1").unwrap();
+        assert_eq!(
+            build_cargo_install_args(&pre, "v0.7.1-alpha.1", None),
+            vec![
+                OsString::from("install"),
+                OsString::from("--git"),
+                OsString::from(REPO_GIT_URL),
+                OsString::from("--tag"),
+                OsString::from("v0.7.1-alpha.1"),
+                OsString::from("tokemon"),
+                OsString::from("--locked"),
+                OsString::from("--force"),
+            ]
+        );
+
+        assert_eq!(
+            build_cargo_install_args(&stable, "v0.7.0", Some(Path::new("/opt/tools"))),
+            vec![
+                OsString::from("install"),
+                OsString::from("tokemon"),
+                OsString::from("--version"),
+                OsString::from("=0.7.0"),
+                OsString::from("--locked"),
+                OsString::from("--force"),
+                OsString::from("--root"),
+                OsString::from("/opt/tools"),
+            ]
         );
     }
 
@@ -1468,6 +1925,212 @@ mod tests {
             run_with_api_base(&unverified_opts, &base_d, &target_exe).unwrap();
             handle_d.join().unwrap();
             assert_eq!(fs::read(&target_exe).unwrap(), script_bytes);
+        }
+    }
+
+    #[test]
+    fn cargo_update_dispatch_and_error_handling() {
+        let dir = TempDir::new().unwrap();
+        let cargo_root = dir.path().join(".cargo");
+        let bin_dir = cargo_root.join("bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        let target_exe = bin_dir.join(if cfg!(windows) {
+            "tokemon.exe"
+        } else {
+            "tokemon"
+        });
+        fs::write(&target_exe, b"existing-cargo-binary").unwrap();
+
+        let opts = UpdateOptions {
+            check: false,
+            version: None,
+            prerelease: false,
+            force: false,
+            allow_unverified: false,
+            json: true,
+            offline: false,
+        };
+
+        // Empty assets confirms the Cargo update path does not need GitHub tarballs/SHA256SUMS.
+        let make_release = |base: &str, tag: &str, pre: bool| {
+            serde_json::json!({
+                "tag_name": tag,
+                "prerelease": pre,
+                "draft": false,
+                "html_url": format!("{base}/releases/{tag}"),
+                "assets": [],
+            })
+            .to_string()
+            .into_bytes()
+        };
+
+        // 1. Missing `cargo` binary yields a clear contextual error and preserves/restores target_exe.
+        let (base_missing, handle_missing) = spawn_mock_server(
+            move |base| {
+                let mut m = HashMap::new();
+                m.insert(
+                    "/releases/latest".to_string(),
+                    (
+                        200,
+                        "application/json".to_string(),
+                        make_release(base, "v99.0.0", false),
+                    ),
+                );
+                m
+            },
+            1,
+        );
+        let missing_exec = CargoExecConfig {
+            cargo_bin: OsStr::new("tokemon-nonexistent-cargo-bin"),
+            cargo_home: None,
+        };
+        let missing_err =
+            run_with_backend(&opts, &base_missing, &target_exe, &missing_exec).unwrap_err();
+        handle_missing.join().unwrap();
+        assert!(
+            missing_err.to_string().contains("not found on PATH"),
+            "{missing_err}"
+        );
+        assert!(target_exe.exists());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            let log_path = dir.path().join("cargo-args.log");
+            let ok_cargo = dir.path().join("fake-cargo-ok");
+            let ok_script = format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"{}\"\n",
+                log_path.display()
+            );
+            fs::write(&ok_cargo, ok_script).unwrap();
+            fs::set_permissions(&ok_cargo, fs::Permissions::from_mode(0o755)).unwrap();
+
+            // 2. Stable release invokes `cargo install tokemon --version =99.0.0 --locked --force --root <cargo_root>`.
+            let (base_stable, handle_stable) = spawn_mock_server(
+                move |base| {
+                    let mut m = HashMap::new();
+                    m.insert(
+                        "/releases/latest".to_string(),
+                        (
+                            200,
+                            "application/json".to_string(),
+                            make_release(base, "v99.0.0", false),
+                        ),
+                    );
+                    m
+                },
+                1,
+            );
+            let ok_exec = CargoExecConfig {
+                cargo_bin: ok_cargo.as_os_str(),
+                cargo_home: None,
+            };
+            run_with_backend(&opts, &base_stable, &target_exe, &ok_exec).unwrap();
+            handle_stable.join().unwrap();
+            let logged_stable: Vec<String> = fs::read_to_string(&log_path)
+                .unwrap()
+                .lines()
+                .map(str::to_string)
+                .collect();
+            assert_eq!(
+                logged_stable,
+                vec![
+                    "install",
+                    "tokemon",
+                    "--version",
+                    "=99.0.0",
+                    "--locked",
+                    "--force",
+                    "--root",
+                    &cargo_root.to_string_lossy(),
+                ]
+            );
+
+            // 3. Pre-release invokes `cargo install --git ... --tag v99.0.0-alpha.2 tokemon --locked --force --root <cargo_root>`.
+            let (base_pre, handle_pre) = spawn_mock_server(
+                move |base| {
+                    let mut m = HashMap::new();
+                    let list = serde_json::json!([
+                        {
+                            "tag_name": "v99.0.0-alpha.2",
+                            "prerelease": true,
+                            "draft": false,
+                            "html_url": format!("{base}/releases/v99.0.0-alpha.2"),
+                            "assets": [],
+                        }
+                    ])
+                    .to_string()
+                    .into_bytes();
+                    m.insert(
+                        "/releases?per_page=100".to_string(),
+                        (200, "application/json".to_string(), list),
+                    );
+                    m
+                },
+                1,
+            );
+            let pre_opts = UpdateOptions {
+                prerelease: true,
+                ..opts.clone()
+            };
+            run_with_backend(&pre_opts, &base_pre, &target_exe, &ok_exec).unwrap();
+            handle_pre.join().unwrap();
+            let logged_pre: Vec<String> = fs::read_to_string(&log_path)
+                .unwrap()
+                .lines()
+                .map(str::to_string)
+                .collect();
+            assert_eq!(
+                logged_pre,
+                vec![
+                    "install",
+                    "--git",
+                    REPO_GIT_URL,
+                    "--tag",
+                    "v99.0.0-alpha.2",
+                    "tokemon",
+                    "--locked",
+                    "--force",
+                    "--root",
+                    &cargo_root.to_string_lossy(),
+                ]
+            );
+
+            // 4. Failing `cargo` subprocess surfaces stderr in JSON mode.
+            let fail_cargo = dir.path().join("fake-cargo-fail");
+            fs::write(
+                &fail_cargo,
+                "#!/bin/sh\necho 'simulated cargo failure' >&2\nexit 1\n",
+            )
+            .unwrap();
+            fs::set_permissions(&fail_cargo, fs::Permissions::from_mode(0o755)).unwrap();
+            let (base_fail, handle_fail) = spawn_mock_server(
+                move |base| {
+                    let mut m = HashMap::new();
+                    m.insert(
+                        "/releases/latest".to_string(),
+                        (
+                            200,
+                            "application/json".to_string(),
+                            make_release(base, "v99.0.0", false),
+                        ),
+                    );
+                    m
+                },
+                1,
+            );
+            let fail_exec = CargoExecConfig {
+                cargo_bin: fail_cargo.as_os_str(),
+                cargo_home: None,
+            };
+            let fail_err =
+                run_with_backend(&opts, &base_fail, &target_exe, &fail_exec).unwrap_err();
+            handle_fail.join().unwrap();
+            assert!(
+                fail_err.to_string().contains("simulated cargo failure"),
+                "{fail_err}"
+            );
         }
     }
 }

@@ -6,6 +6,10 @@ on:
   pull_request:
     branches: [master, develop]
 
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/master' }}
+
 env:
   CARGO_TERM_COLOR: always
 
@@ -42,11 +46,6 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo test
-
-  macos-app:
-    name: macOS menu-bar app
-    runs-on: macos-latest
-    steps:
-      - uses: actions/checkout@v4
       - name: Test menu-bar package
+        if: runner.os == 'macOS'
         run: swift test --package-path macos

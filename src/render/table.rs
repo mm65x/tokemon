@@ -68,6 +68,31 @@ impl BreakdownCols {
             show_cost: self.show_cost && cfg.cost,
         }
     }
+
+    /// Input and Output values as displayed.
+    ///
+    /// CLI report tables do not render a Thinking column, so thinking tokens
+    /// always fold into Output. Hidden cache reads and cache writes fold into
+    /// Input unless their own columns are visible. Cache % still uses raw input.
+    #[must_use]
+    fn folded_in_out(
+        self,
+        input: u64,
+        output: u64,
+        cache_read: u64,
+        cache_write: u64,
+        thinking: u64,
+    ) -> (u64, u64) {
+        let mut shown_input = input;
+        if !self.show_cr {
+            shown_input = shown_input.saturating_add(cache_read);
+        }
+        if !self.show_cw {
+            shown_input = shown_input.saturating_add(cache_write);
+        }
+        let shown_output = output.saturating_add(thinking);
+        (shown_input, shown_output)
+    }
 }
 
 fn print_breakdown_table(report: &Report, col_cfg: &crate::config::ColumnConfig) {
@@ -206,12 +231,6 @@ fn render_breakdown(report: &Report, color: bool, cols: BreakdownCols) -> String
     builder.push_record(header);
 
     for summary in &report.summaries {
-        let total = summary.total_input
-            + summary.total_output
-            + summary.total_cache_creation()
-            + summary.total_cache_read()
-            + summary.total_thinking;
-
         let mut row: Vec<String> = vec![summary.label.clone(), String::new()];
         if show_api {
             row.push(String::new());
@@ -219,36 +238,7 @@ fn render_breakdown(report: &Report, color: bool, cols: BreakdownCols) -> String
         if show_client {
             row.push(String::new());
         }
-        if show_in {
-            row.push(format_tokens_styled(summary.total_input, color));
-        }
-        if show_out {
-            row.push(format_tokens_styled(summary.total_output, color));
-        }
-        if show_cw {
-            row.push(format_tokens_styled(summary.total_cache_creation(), color));
-        }
-        if show_cr {
-            row.push(format_tokens_styled(summary.total_cache_read(), color));
-        }
-        if show_cache_hit {
-            row.push(format_cache_hit_styled(
-                summary.total_input,
-                summary.total_cache_read(),
-                summary.total_cache_creation(),
-                color,
-            ));
-        }
-        if show_total {
-            row.push(format_tokens_styled(total, color));
-        }
-        if show_cost {
-            row.push(format_cost_styled_for(
-                summary.total_cost,
-                cost_scale,
-                color,
-            ));
-        }
+        cols.push_summary_metric_cols(&mut row, summary, cost_scale, color);
         bold_row(&mut row, color);
         builder.push_record(row);
 
@@ -281,11 +271,18 @@ fn render_breakdown(report: &Report, color: bool, cols: BreakdownCols) -> String
             if show_client {
                 row.push(display::display_client(&model.provider).into_owned());
             }
+            let (shown_in, shown_out) = cols.folded_in_out(
+                model.input_tokens,
+                model.output_tokens,
+                model.cache_read_tokens,
+                model.cache_creation_tokens,
+                model.thinking_tokens,
+            );
             if show_in {
-                row.push(format_tokens_styled(model.input_tokens, color));
+                row.push(format_tokens_styled(shown_in, color));
             }
             if show_out {
-                row.push(format_tokens_styled(model.output_tokens, color));
+                row.push(format_tokens_styled(shown_out, color));
             }
             if show_cw {
                 row.push(format_tokens_styled(model.cache_creation_tokens, color));
@@ -311,7 +308,6 @@ fn render_breakdown(report: &Report, color: bool, cols: BreakdownCols) -> String
         }
     }
 
-    let (gi, go, gcw, gcr, gt) = grand_totals(report);
     let mut row: Vec<String> = vec!["TOTAL".into(), String::new()];
     if show_api {
         row.push(String::new());
@@ -319,27 +315,7 @@ fn render_breakdown(report: &Report, color: bool, cols: BreakdownCols) -> String
     if show_client {
         row.push(String::new());
     }
-    if show_in {
-        row.push(format_tokens(gi));
-    }
-    if show_out {
-        row.push(format_tokens(go));
-    }
-    if show_cw {
-        row.push(format_tokens(gcw));
-    }
-    if show_cr {
-        row.push(format_tokens(gcr));
-    }
-    if show_cache_hit {
-        row.push(format_cache_hit(gi, gcr, gcw));
-    }
-    if show_total {
-        row.push(format_tokens(gt));
-    }
-    if show_cost {
-        row.push(format_cost(report.total_cost));
-    }
+    cols.push_grand_total_cols(&mut row, report);
     bold_row(&mut row, color);
     builder.push_record(row);
 
@@ -499,69 +475,13 @@ fn render_compact(report: &Report, color: bool, cols: BreakdownCols) -> String {
     builder.push_record(header);
 
     for summary in &report.summaries {
-        let total = summary.total_input
-            + summary.total_output
-            + summary.total_cache_creation()
-            + summary.total_cache_read()
-            + summary.total_thinking;
-
         let mut row: Vec<String> = vec![summary.label.clone()];
-        if show_in {
-            row.push(format_tokens_styled(summary.total_input, color));
-        }
-        if show_out {
-            row.push(format_tokens_styled(summary.total_output, color));
-        }
-        if show_cw {
-            row.push(format_tokens_styled(summary.total_cache_creation(), color));
-        }
-        if show_cr {
-            row.push(format_tokens_styled(summary.total_cache_read(), color));
-        }
-        if show_cache_hit {
-            row.push(format_cache_hit_styled(
-                summary.total_input,
-                summary.total_cache_read(),
-                summary.total_cache_creation(),
-                color,
-            ));
-        }
-        if show_total {
-            row.push(format_tokens_styled(total, color));
-        }
-        if show_cost {
-            row.push(format_cost_styled_for(
-                summary.total_cost,
-                cost_scale,
-                color,
-            ));
-        }
+        cols.push_summary_metric_cols(&mut row, summary, cost_scale, color);
         builder.push_record(row);
     }
 
-    let (gi, go, gcw, gcr, gt) = grand_totals(report);
     let mut row: Vec<String> = vec!["TOTAL".into()];
-    if show_in {
-        row.push(format_tokens(gi));
-    }
-    if show_out {
-        row.push(format_tokens(go));
-    }
-    if show_cw {
-        row.push(format_tokens(gcw));
-    }
-    if show_cr {
-        row.push(format_tokens(gcr));
-    }
-    if show_cache_hit {
-        row.push(format_cache_hit(gi, gcr, gcw));
-    }
-    if show_total {
-        row.push(format_tokens(gt));
-    }
-    if show_cost {
-        row.push(format_cost(report.total_cost));
-    }
+    cols.push_grand_total_cols(&mut row, report);
     bold_row(&mut row, color);
     builder.push_record(row);
 
@@ -572,21 +492,134 @@ fn render_compact(report: &Report, color: bool, cols: BreakdownCols) -> String {
         .to_string()
 }
 
-fn grand_totals(report: &Report) -> (u64, u64, u64, u64, u64) {
-    let gi: u64 = report.summaries.iter().map(|s| s.total_input).sum();
-    let go: u64 = report.summaries.iter().map(|s| s.total_output).sum();
-    let gcw: u64 = report
+impl BreakdownCols {
+    fn push_summary_metric_cols(
+        self,
+        row: &mut Vec<String>,
+        summary: &crate::types::PeriodSummary,
+        cost_scale: CostScale,
+        color: bool,
+    ) {
+        let cache_write = summary.total_cache_creation();
+        let cache_read = summary.total_cache_read();
+        let total = summary
+            .total_input
+            .saturating_add(summary.total_output)
+            .saturating_add(cache_write)
+            .saturating_add(cache_read)
+            .saturating_add(summary.total_thinking);
+        let (shown_in, shown_out) = self.folded_in_out(
+            summary.total_input,
+            summary.total_output,
+            cache_read,
+            cache_write,
+            summary.total_thinking,
+        );
+        if self.show_in {
+            row.push(format_tokens_styled(shown_in, color));
+        }
+        if self.show_out {
+            row.push(format_tokens_styled(shown_out, color));
+        }
+        if self.show_cw {
+            row.push(format_tokens_styled(cache_write, color));
+        }
+        if self.show_cr {
+            row.push(format_tokens_styled(cache_read, color));
+        }
+        if self.show_cache_hit {
+            row.push(format_cache_hit_styled(
+                summary.total_input,
+                cache_read,
+                cache_write,
+                color,
+            ));
+        }
+        if self.show_total {
+            row.push(format_tokens_styled(total, color));
+        }
+        if self.show_cost {
+            row.push(format_cost_styled_for(
+                summary.total_cost,
+                cost_scale,
+                color,
+            ));
+        }
+    }
+
+    fn push_grand_total_cols(self, row: &mut Vec<String>, report: &Report) {
+        let totals = grand_totals(report);
+        let (shown_in, shown_out) = self.folded_in_out(
+            totals.input,
+            totals.output,
+            totals.cache_read,
+            totals.cache_write,
+            totals.thinking,
+        );
+        if self.show_in {
+            row.push(format_tokens(shown_in));
+        }
+        if self.show_out {
+            row.push(format_tokens(shown_out));
+        }
+        if self.show_cw {
+            row.push(format_tokens(totals.cache_write));
+        }
+        if self.show_cr {
+            row.push(format_tokens(totals.cache_read));
+        }
+        if self.show_cache_hit {
+            row.push(format_cache_hit(
+                totals.input,
+                totals.cache_read,
+                totals.cache_write,
+            ));
+        }
+        if self.show_total {
+            row.push(format_tokens(totals.total));
+        }
+        if self.show_cost {
+            row.push(format_cost(report.total_cost));
+        }
+    }
+}
+
+struct GrandTotals {
+    input: u64,
+    output: u64,
+    cache_write: u64,
+    cache_read: u64,
+    thinking: u64,
+    total: u64,
+}
+
+fn grand_totals(report: &Report) -> GrandTotals {
+    let input: u64 = report.summaries.iter().map(|s| s.total_input).sum();
+    let output: u64 = report.summaries.iter().map(|s| s.total_output).sum();
+    let cache_write: u64 = report
         .summaries
         .iter()
         .map(crate::types::PeriodSummary::total_cache_creation)
         .sum();
-    let gcr: u64 = report
+    let cache_read: u64 = report
         .summaries
         .iter()
         .map(crate::types::PeriodSummary::total_cache_read)
         .sum();
-    let gth: u64 = report.summaries.iter().map(|s| s.total_thinking).sum();
-    (gi, go, gcw, gcr, gi + go + gcw + gcr + gth)
+    let thinking: u64 = report.summaries.iter().map(|s| s.total_thinking).sum();
+    let total = input
+        .saturating_add(output)
+        .saturating_add(cache_write)
+        .saturating_add(cache_read)
+        .saturating_add(thinking);
+    GrandTotals {
+        input,
+        output,
+        cache_write,
+        cache_read,
+        thinking,
+        total,
+    }
 }
 
 pub fn print_statusline(
@@ -821,5 +854,138 @@ mod tests {
         assert!(breakdown.contains("Input"));
         assert!(!breakdown.contains("Total Tokens"));
         assert!(!breakdown.contains("Cost"));
+    }
+
+    #[test]
+    fn cli_tables_fold_hidden_cache_and_thinking_and_preserve_cache_hit() {
+        use super::{render_breakdown, render_compact, BreakdownCols};
+        use crate::types::{ModelUsage, PeriodSummary, Report};
+        use chrono::{NaiveDate, Utc};
+
+        let report = Report {
+            period: "daily".to_string(),
+            generated_at: Utc::now(),
+            providers_found: vec!["codex".to_string()],
+            summaries: vec![PeriodSummary {
+                date: NaiveDate::from_ymd_opt(2026, 1, 1).expect("valid date"),
+                label: "2026-01-01".to_string(),
+                models: vec![ModelUsage {
+                    model: "gpt-5".to_string(),
+                    provider: "codex".to_string(),
+                    input_tokens: 100,
+                    output_tokens: 20,
+                    cache_read_tokens: 300,
+                    cache_creation_tokens: 40,
+                    thinking_tokens: 5,
+                    cost_usd: 1.99,
+                    request_count: 1,
+                    ..Default::default()
+                }],
+                total_input: 100,
+                total_output: 20,
+                total_thinking: 5,
+                total_cost: 1.99,
+                total_requests: 1,
+            }],
+            total_cost: 1.99,
+            total_tokens: 465,
+        };
+
+        let parse_rows = |rendered: &str| -> Vec<Vec<String>> {
+            rendered
+                .lines()
+                .filter(|line| line.starts_with('│'))
+                .map(|line| {
+                    line.trim_matches('│')
+                        .split('│')
+                        .map(|cell| cell.trim().to_string())
+                        .collect()
+                })
+                .collect()
+        };
+
+        let narrow_cols = BreakdownCols {
+            show_in: true,
+            show_out: true,
+            show_cw: false,
+            show_cr: false,
+            show_cache_hit: true,
+            show_client: false,
+            show_api: false,
+            show_total: true,
+            show_cost: true,
+        };
+
+        let compact_narrow = parse_rows(&render_compact(&report, false, narrow_cols));
+        assert_eq!(
+            compact_narrow[1],
+            ["2026-01-01", "440", "25", "68.2%", "465", "$1.99"]
+        );
+        assert_eq!(
+            compact_narrow[2],
+            ["TOTAL", "440", "25", "68.2%", "465", "$1.99"]
+        );
+
+        let breakdown_narrow = parse_rows(&render_breakdown(&report, false, narrow_cols));
+        assert_eq!(
+            breakdown_narrow[1],
+            ["2026-01-01", "", "440", "25", "68.2%", "465", "$1.99"]
+        );
+        assert_eq!(
+            breakdown_narrow[2],
+            ["", "gpt-5", "440", "25", "68.2%", "465", "$1.99"]
+        );
+        assert_eq!(
+            breakdown_narrow[3],
+            ["TOTAL", "", "440", "25", "68.2%", "465", "$1.99"]
+        );
+
+        let wide_cols = BreakdownCols {
+            show_cw: true,
+            show_cr: true,
+            ..narrow_cols
+        };
+        let compact_wide = parse_rows(&render_compact(&report, false, wide_cols));
+        assert_eq!(
+            compact_wide[1],
+            [
+                "2026-01-01",
+                "100",
+                "25",
+                "40",
+                "300",
+                "68.2%",
+                "465",
+                "$1.99"
+            ]
+        );
+        assert_eq!(
+            compact_wide[2],
+            ["TOTAL", "100", "25", "40", "300", "68.2%", "465", "$1.99"]
+        );
+
+        let breakdown_wide = parse_rows(&render_breakdown(&report, false, wide_cols));
+        assert_eq!(
+            breakdown_wide[1],
+            [
+                "2026-01-01",
+                "",
+                "100",
+                "25",
+                "40",
+                "300",
+                "68.2%",
+                "465",
+                "$1.99"
+            ]
+        );
+        assert_eq!(
+            breakdown_wide[2],
+            ["", "gpt-5", "100", "25", "40", "300", "68.2%", "465", "$1.99"]
+        );
+        assert_eq!(
+            breakdown_wide[3],
+            ["TOTAL", "", "100", "25", "40", "300", "68.2%", "465", "$1.99"]
+        );
     }
 }

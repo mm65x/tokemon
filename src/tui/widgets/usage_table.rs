@@ -415,15 +415,15 @@ impl ColumnSet {
     ) -> (u64, u64) {
         let mut shown_input = input;
         if !self.show_cache_read {
-            shown_input += cache_read;
+            shown_input = shown_input.saturating_add(cache_read);
         }
         if !self.show_cache_write {
-            shown_input += cache_write;
+            shown_input = shown_input.saturating_add(cache_write);
         }
         let shown_output = if self.show_thinking {
             output
         } else {
-            output + thinking
+            output.saturating_add(thinking)
         };
         (shown_input, shown_output)
     }
@@ -721,7 +721,7 @@ impl ColumnSet {
 
 /// Choose which columns to display based on terminal width.
 fn choose_columns(width: usize) -> ColumnSet {
-    if width >= 118 {
+    if width >= 120 {
         // All columns including cache, cache hit %, and thinking
         ColumnSet {
             show_api: true,
@@ -778,7 +778,7 @@ fn choose_columns(width: usize) -> ColumnSet {
             show_total: true,
             show_cost: true,
         }
-    } else if width >= 56 {
+    } else if width >= 57 {
         ColumnSet {
             show_api: false,
             show_client: false,
@@ -943,10 +943,32 @@ mod tests {
         assert_eq!(wide.folded_in_out(100, 20, 300, 40, 5), (100, 20));
 
         // Only the hidden class folds: cache writes hidden, reads still shown.
-        let mut partial = ColumnConfig::default();
-        partial.cache_write = false;
+        let partial = ColumnConfig {
+            cache_write: false,
+            ..ColumnConfig::default()
+        };
         let partial = choose_columns(120).mask(&partial);
         assert_eq!(partial.folded_in_out(100, 20, 300, 40, 5), (140, 20));
+    }
+
+    #[test]
+    fn choose_columns_fits_within_available_width() {
+        for width in 32..=140 {
+            let widths = choose_columns(width).widths();
+            let col_sum: u16 = widths
+                .iter()
+                .map(|c| match *c {
+                    Constraint::Length(n) | Constraint::Min(n) => n,
+                    _ => 0,
+                })
+                .sum();
+            let spacing = widths.len().saturating_sub(1);
+            let min_width = usize::from(col_sum) + spacing;
+            assert!(
+                min_width <= width,
+                "width {width}: required {min_width} exceeds available {width}"
+            );
+        }
     }
 
     #[test]
@@ -956,12 +978,14 @@ mod tests {
 
         for width in 20..=140 {
             for toggles in 0u32..32 {
-                let mut config = ColumnConfig::default();
-                config.cache_read = toggles & 1 != 0;
-                config.cache_write = toggles & 2 != 0;
-                config.thinking = toggles & 4 != 0;
-                config.cache_hit = toggles & 8 != 0;
-                config.requests = toggles & 16 != 0;
+                let config = ColumnConfig {
+                    cache_read: toggles & 1 != 0,
+                    cache_write: toggles & 2 != 0,
+                    thinking: toggles & 4 != 0,
+                    cache_hit: toggles & 8 != 0,
+                    requests: toggles & 16 != 0,
+                    ..ColumnConfig::default()
+                };
                 let columns = choose_columns(width).mask(&config);
                 if !(columns.show_input && columns.show_output) {
                     continue;
@@ -992,11 +1016,15 @@ mod tests {
 
     #[test]
     fn cache_hit_percentage_uses_raw_input_not_folded_input() {
-        // Width 100 shows Input, Output and Cache% but not C.Read or C.Write.
-        let columns = choose_columns(100).mask(&ColumnConfig::default());
-        assert!(columns.show_cache_hit && !columns.show_cache_read);
+        use ratatui::buffer::Buffer;
+        use ratatui::widgets::Widget;
 
-        let row = columns.build_row(
+        // Width 100 shows Input, Output and Cache% but not C.Read, C.Write, or Think.
+        let columns = choose_columns(100).mask(&ColumnConfig::default());
+        assert!(columns.show_cache_hit && !columns.show_cache_read && !columns.show_thinking);
+
+        let header = Row::new(columns.headers().into_iter().map(Cell::from));
+        let data_row = Row::new(columns.build_row(
             "model",
             "api",
             "client",
@@ -1012,11 +1040,29 @@ mod tests {
             Style::default(),
             false,
             0.0,
-        );
-        let rendered = format!("{row:?}");
+        ));
+        let total_row = Row::new(columns.build_total_row(1, 100, 20, 300, 40, 5, 465, 0.1));
 
-        // Input folds to 100 + 300 + 40 = 440; Cache% is 300 / 440 = 68.2%.
-        assert!(rendered.contains("\"440\""), "{rendered}");
-        assert!(rendered.contains("\"68.2%\""), "{rendered}");
+        let area = Rect::new(0, 0, 100, 3);
+        let mut buf = Buffer::empty(area);
+        let table = Table::new([data_row, total_row], columns.widths()).header(header);
+        Widget::render(table, area, &mut buf);
+
+        let row_str = |y: u16| -> String {
+            (0..area.width)
+                .map(|x| buf[(x, y)].symbol())
+                .collect::<String>()
+        };
+        let rendered_data = row_str(1);
+        let rendered_total = row_str(2);
+
+        // Input folds to 100 + 300 + 40 = 440, Output folds to 20 + 5 = 25,
+        // Cache% uses raw input (300 / 440 = 68.2%), Total stays 465.
+        for rendered in [&rendered_data, &rendered_total] {
+            assert!(rendered.contains("440"), "{rendered}");
+            assert!(rendered.contains("25"), "{rendered}");
+            assert!(rendered.contains("68.2%"), "{rendered}");
+            assert!(rendered.contains("465"), "{rendered}");
+        }
     }
 }

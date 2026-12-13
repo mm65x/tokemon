@@ -395,6 +395,39 @@ impl ColumnSet {
         }
     }
 
+    /// Input and Output values as displayed.
+    ///
+    /// A token class whose own column is not visible is folded into the
+    /// nearest visible column instead of disappearing: cache reads and writes
+    /// into Input, thinking into Output. This keeps every visible token column
+    /// adding up to Total whatever the window width or column toggles. When
+    /// the cache or thinking columns are shown, the classes stay split.
+    ///
+    /// The cache-hit percentage must keep using the raw input count.
+    #[must_use]
+    fn folded_in_out(
+        self,
+        input: u64,
+        output: u64,
+        cache_read: u64,
+        cache_write: u64,
+        thinking: u64,
+    ) -> (u64, u64) {
+        let mut shown_input = input;
+        if !self.show_cache_read {
+            shown_input = shown_input.saturating_add(cache_read);
+        }
+        if !self.show_cache_write {
+            shown_input = shown_input.saturating_add(cache_write);
+        }
+        let shown_output = if self.show_thinking {
+            output
+        } else {
+            output.saturating_add(thinking)
+        };
+        (shown_input, shown_output)
+    }
+
     fn headers(self) -> Vec<String> {
         let mut h = vec!["Model".to_string()];
         if self.show_api {
@@ -520,10 +553,12 @@ impl ColumnSet {
         }
 
         // Token and cost columns get the green highlight effect
+        let (shown_input, shown_output) =
+            self.folded_in_out(input, output, cache_read, cache_write, thinking);
         if self.show_input {
-            let s = format_tokens_short(input);
+            let s = format_tokens_short(shown_input);
             let normal_style = if use_color {
-                base_style.fg(theme::tokens_color(input))
+                base_style.fg(theme::tokens_color(shown_input))
             } else {
                 base_style
             };
@@ -531,9 +566,9 @@ impl ColumnSet {
             cells.push(Cell::from(Span::styled(s, style)));
         }
         if self.show_output {
-            let s = format_tokens_short(output);
+            let s = format_tokens_short(shown_output);
             let normal_style = if use_color {
-                base_style.fg(theme::tokens_color(output))
+                base_style.fg(theme::tokens_color(shown_output))
             } else {
                 base_style
             };
@@ -628,15 +663,22 @@ impl ColumnSet {
                 style,
             )));
         }
+        let (shown_input, shown_output) = self.folded_in_out(
+            total_input,
+            total_output,
+            total_cache_read,
+            total_cache_write,
+            total_thinking,
+        );
         if self.show_input {
             cells.push(Cell::from(Span::styled(
-                format_tokens_short(total_input),
+                format_tokens_short(shown_input),
                 style,
             )));
         }
         if self.show_output {
             cells.push(Cell::from(Span::styled(
-                format_tokens_short(total_output),
+                format_tokens_short(shown_output),
                 style,
             )));
         }
@@ -679,7 +721,7 @@ impl ColumnSet {
 
 /// Choose which columns to display based on terminal width.
 fn choose_columns(width: usize) -> ColumnSet {
-    if width >= 118 {
+    if width >= 120 {
         // All columns including cache, cache hit %, and thinking
         ColumnSet {
             show_api: true,
@@ -736,7 +778,7 @@ fn choose_columns(width: usize) -> ColumnSet {
             show_total: true,
             show_cost: true,
         }
-    } else if width >= 56 {
+    } else if width >= 57 {
         ColumnSet {
             show_api: false,
             show_client: false,
@@ -886,5 +928,141 @@ mod tests {
             columns.headers(),
             ["Model", "API", "Client", "Reqs", "Input", "Output", "Total", "Cost"]
         );
+    }
+
+    #[test]
+    fn hidden_cache_and_thinking_fold_into_input_and_output() {
+        let config = ColumnConfig::default();
+
+        // Narrow: no cache or thinking columns, so everything folds.
+        let narrow = choose_columns(90).mask(&config);
+        assert_eq!(narrow.folded_in_out(100, 20, 300, 40, 5), (440, 25));
+
+        // Wide: cache and thinking have their own columns, so nothing folds.
+        let wide = choose_columns(120).mask(&config);
+        assert_eq!(wide.folded_in_out(100, 20, 300, 40, 5), (100, 20));
+
+        // Only the hidden class folds: cache writes hidden, reads still shown.
+        let partial = ColumnConfig {
+            cache_write: false,
+            ..ColumnConfig::default()
+        };
+        let partial = choose_columns(120).mask(&partial);
+        assert_eq!(partial.folded_in_out(100, 20, 300, 40, 5), (140, 20));
+    }
+
+    #[test]
+    fn choose_columns_fits_within_available_width() {
+        for width in 32..=140 {
+            let widths = choose_columns(width).widths();
+            let col_sum: u16 = widths
+                .iter()
+                .map(|c| match *c {
+                    Constraint::Length(n) | Constraint::Min(n) => n,
+                    _ => 0,
+                })
+                .sum();
+            let spacing = widths.len().saturating_sub(1);
+            let min_width = usize::from(col_sum) + spacing;
+            assert!(
+                min_width <= width,
+                "width {width}: required {min_width} exceeds available {width}"
+            );
+        }
+    }
+
+    #[test]
+    fn visible_token_columns_always_add_up_to_total() {
+        let (input, output, cache_read, cache_write, thinking) = (100, 20, 300, 40, 5);
+        let total = input + output + cache_read + cache_write + thinking;
+
+        for width in 20..=140 {
+            for toggles in 0u32..32 {
+                let config = ColumnConfig {
+                    cache_read: toggles & 1 != 0,
+                    cache_write: toggles & 2 != 0,
+                    thinking: toggles & 4 != 0,
+                    cache_hit: toggles & 8 != 0,
+                    requests: toggles & 16 != 0,
+                    ..ColumnConfig::default()
+                };
+                let columns = choose_columns(width).mask(&config);
+                if !(columns.show_input && columns.show_output) {
+                    continue;
+                }
+
+                let (shown_input, shown_output) =
+                    columns.folded_in_out(input, output, cache_read, cache_write, thinking);
+                let visible = shown_input
+                    + shown_output
+                    + if columns.show_cache_read {
+                        cache_read
+                    } else {
+                        0
+                    }
+                    + if columns.show_cache_write {
+                        cache_write
+                    } else {
+                        0
+                    }
+                    + if columns.show_thinking { thinking } else { 0 };
+                assert_eq!(
+                    visible, total,
+                    "width {width}, toggles {toggles:#07b}: visible columns must add up to Total"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn cache_hit_percentage_uses_raw_input_not_folded_input() {
+        use ratatui::buffer::Buffer;
+        use ratatui::widgets::Widget;
+
+        // Width 100 shows Input, Output and Cache% but not C.Read, C.Write, or Think.
+        let columns = choose_columns(100).mask(&ColumnConfig::default());
+        assert!(columns.show_cache_hit && !columns.show_cache_read && !columns.show_thinking);
+
+        let header = Row::new(columns.headers().into_iter().map(Cell::from));
+        let data_row = Row::new(columns.build_row(
+            "model",
+            "api",
+            "client",
+            1,
+            100,
+            20,
+            300,
+            40,
+            5,
+            465,
+            0.1,
+            crate::render::CostScale::Item,
+            Style::default(),
+            false,
+            0.0,
+        ));
+        let total_row = Row::new(columns.build_total_row(1, 100, 20, 300, 40, 5, 465, 0.1));
+
+        let area = Rect::new(0, 0, 100, 3);
+        let mut buf = Buffer::empty(area);
+        let table = Table::new([data_row, total_row], columns.widths()).header(header);
+        Widget::render(table, area, &mut buf);
+
+        let row_str = |y: u16| -> String {
+            (0..area.width)
+                .map(|x| buf[(x, y)].symbol())
+                .collect::<String>()
+        };
+        let rendered_data = row_str(1);
+        let rendered_total = row_str(2);
+
+        // Input folds to 100 + 300 + 40 = 440, Output folds to 20 + 5 = 25,
+        // Cache% uses raw input (300 / 440 = 68.2%), Total stays 465.
+        for rendered in [&rendered_data, &rendered_total] {
+            assert!(rendered.contains("440"), "{rendered}");
+            assert!(rendered.contains("25"), "{rendered}");
+            assert!(rendered.contains("68.2%"), "{rendered}");
+            assert!(rendered.contains("465"), "{rendered}");
+        }
     }
 }

@@ -24,10 +24,13 @@ use super::views::date_range::{self, CustomDateRange, DatePreset, DateRangeState
 use super::views::provider_filter::{self, ProviderFilterState, ProviderOption};
 use super::views::settings::{self, MouseAction as SettingsMouseAction};
 use super::widgets::activity_profile::{ActivityProfileBase, ActivityProfileData};
+use super::widgets::bento::{
+    self, BentoClick, BentoData, BentoTileId, BottomRightMode, BreakdownMode, VelocityMode,
+};
 use super::widgets::budget_bar;
 use super::widgets::heatmap::{self, HeatmapBase, HeatmapDay};
 use super::widgets::spike_chart::{self, SpikeSeries};
-use super::widgets::usage_table::ColumnWidths;
+use super::widgets::usage_table::{ColumnWidths, TableTab};
 
 /// Rolling window (in minutes) used to count live active sessions.
 const ACTIVE_SESSION_WINDOW_MINUTES: i64 = 10;
@@ -295,7 +298,9 @@ pub struct CardData {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum HoverTarget {
     Card(Scope),
+    TableTab(TableTab),
     TableRow(usize),
+    Tile(BentoTileId),
 }
 
 /// Active period drilled into from History view.
@@ -560,6 +565,16 @@ pub struct App {
     pub spike_data: Option<SpikeSeries>,
     /// 24×7 activity profile loaded on demand.
     pub activity_profile: Option<ActivityProfileData>,
+    /// Whether adaptive multi-tile Bento panes are enabled on wide/tall terminals.
+    pub bento_enabled: bool,
+    /// Active breakdown mode for the right-sidebar Clients/APIs tile.
+    pub breakdown_mode: BreakdownMode,
+    /// Active timeline mode for the bottom-left Velocity tile.
+    pub velocity_mode: VelocityMode,
+    /// Active sub-view for the bottom-right Bento tile.
+    pub bottom_right_mode: BottomRightMode,
+    /// Precomputed multi-tile analytics backing the adaptive Bento dashboard.
+    pub bento: BentoData,
     /// Whether the settings overlay is shown.
     pub show_settings: bool,
     /// Whether this session should exit when the settings overlay closes.
@@ -712,6 +727,11 @@ impl App {
             heatmap_selected_date: None,
             spike_data: None,
             activity_profile: None,
+            bento_enabled: true,
+            breakdown_mode: BreakdownMode::Clients,
+            velocity_mode: VelocityMode::Today,
+            bottom_right_mode: BottomRightMode::Sessions,
+            bento: BentoData::default(),
             show_settings: false,
             config_only: false,
             settings_state: SettingsState::new(config),
@@ -838,10 +858,11 @@ impl App {
             return false;
         }
         let budget_visible = budget_bar::has_active_budget(self);
-        let layout = dashboard::dashboard_layout(
+        let layout = dashboard::dashboard_layout_with_bento(
             terminal_area,
             self.card_visibility.any_visible(),
             budget_visible,
+            self.bento_enabled,
         );
         let next = layout.usage_table.height.saturating_sub(3);
         let changed = next != self.table_body_rows;
@@ -990,10 +1011,12 @@ impl App {
         let hover_changed = self.set_hover(dashboard::hover_target(terminal_area, self, mouse));
         let action_changed = match dashboard::mouse_action(terminal_area, self, mouse) {
             Some(MouseAction::SelectScope(scope)) => self.select_scope(scope),
+            Some(MouseAction::SwitchTableTab(tab)) => self.switch_table_tab(tab),
             Some(MouseAction::ClickTableHeader) => self.cycle_sort_order(),
             Some(MouseAction::SelectRow(row)) => self.click_row(row),
             Some(MouseAction::ScrollUp) => self.scroll_up(MOUSE_SCROLL_ROWS),
             Some(MouseAction::ScrollDown) => self.scroll_down(MOUSE_SCROLL_ROWS),
+            Some(MouseAction::Bento(click)) => self.handle_bento_click(click),
             None => false,
         };
         hover_changed || action_changed
@@ -1315,6 +1338,18 @@ impl App {
                 self.fullscreen = FullscreenView::ActivityProfile;
                 true
             }
+            KeyCode::Char('z') => {
+                self.bento_enabled = !self.bento_enabled;
+                self.last_notice = Some((
+                    if self.bento_enabled {
+                        "Multi-tile dashboard enabled".to_string()
+                    } else {
+                        "Zen mode (single pane)".to_string()
+                    },
+                    Instant::now(),
+                ));
+                true
+            }
             KeyCode::Char('j') | KeyCode::Down => self.move_selection_down(),
             KeyCode::Char('k') | KeyCode::Up => self.move_selection_up(),
             KeyCode::Left => {
@@ -1359,6 +1394,129 @@ impl App {
         self.sort_order = self.sort_order.next();
         self.reset_view_state();
         true
+    }
+
+    fn switch_table_tab(&mut self, tab: TableTab) -> bool {
+        let already_active = match tab {
+            TableTab::Models => !self.show_history && !self.show_sessions,
+            TableTab::History => self.show_history,
+            TableTab::Sessions => self.show_sessions,
+        };
+        if already_active && self.drill_stack.is_empty() {
+            return false;
+        }
+        self.clear_drill_state();
+        self.show_history = tab == TableTab::History;
+        self.show_sessions = tab == TableTab::Sessions;
+        self.selected_row = None;
+        self.scroll_offset = 0;
+        self.recompute_detail();
+        true
+    }
+
+    fn toggle_client_solo(&mut self, provider_id: &str) -> bool {
+        let mut all_ids: Vec<String> = self
+            .cached_provider_options
+            .iter()
+            .map(|p| p.id.clone())
+            .collect();
+        for item in &self.bento.clients {
+            if !all_ids.iter().any(|id| id == &item.filter_query) {
+                all_ids.push(item.filter_query.clone());
+            }
+        }
+        let others: BTreeSet<String> = all_ids.into_iter().filter(|id| id != provider_id).collect();
+        if others.is_empty() {
+            return false;
+        }
+        let label = display::display_client(provider_id);
+        if self.disabled_providers == others {
+            self.disabled_providers.clear();
+            self.last_notice = Some(("Showing all clients".to_string(), Instant::now()));
+        } else {
+            self.disabled_providers = others;
+            self.last_notice = Some((
+                format!("Client filter: {label} (click again to clear)"),
+                Instant::now(),
+            ));
+        }
+        self.apply_provider_filter_change();
+        true
+    }
+
+    fn handle_bento_click(&mut self, click: BentoClick) -> bool {
+        match click {
+            BentoClick::SetBreakdownMode(mode) => {
+                if self.breakdown_mode == mode {
+                    false
+                } else {
+                    self.breakdown_mode = mode;
+                    true
+                }
+            }
+            BentoClick::ToggleClientSolo(provider_id) => self.toggle_client_solo(&provider_id),
+            BentoClick::FilterByText(query) => {
+                if self.applied_filter.eq_ignore_ascii_case(&query) {
+                    self.applied_filter.clear();
+                    self.filter_text.clear();
+                    self.last_notice = Some(("Filter cleared".to_string(), Instant::now()));
+                } else {
+                    self.applied_filter.clone_from(&query);
+                    self.filter_text.clone_from(&query);
+                    self.last_notice = Some((
+                        format!("Filtered: {query} (click again to clear)"),
+                        Instant::now(),
+                    ));
+                }
+                self.selected_row = None;
+                self.scroll_offset = 0;
+                self.recompute_detail();
+                true
+            }
+            BentoClick::SetVelocityMode(mode) => {
+                if self.velocity_mode == mode {
+                    false
+                } else {
+                    self.velocity_mode = mode;
+                    true
+                }
+            }
+            BentoClick::SetBottomRightMode(mode) => {
+                if self.bottom_right_mode == mode {
+                    false
+                } else {
+                    self.bottom_right_mode = mode;
+                    true
+                }
+            }
+            BentoClick::OpenFullscreen(view) => {
+                match view {
+                    FullscreenView::Heatmap => self.recompute_heatmap(),
+                    FullscreenView::SpikeChart => self.recompute_spike_chart(),
+                    FullscreenView::ActivityProfile => self.recompute_activity_profile(),
+                    FullscreenView::None => {}
+                }
+                self.fullscreen = view;
+                true
+            }
+            BentoClick::ShowSessionsView => self.switch_table_tab(TableTab::Sessions),
+            BentoClick::OpenSession(idx) => {
+                let target_id = self
+                    .bento
+                    .top_sessions
+                    .get(idx)
+                    .map(|s| s.session_id.clone());
+                self.switch_table_tab(TableTab::Sessions);
+                if let Some(id) = target_id {
+                    if let Some(pos) = self.detail_sessions.iter().position(|s| s.session_id == id)
+                    {
+                        self.selected_row = Some(pos);
+                        self.ensure_selected_visible();
+                    }
+                }
+                true
+            }
+        }
     }
 
     fn cycle_theme(&mut self) -> bool {
@@ -3278,6 +3436,29 @@ impl App {
             self.history_summaries.clear();
         }
 
+        // Precompute multi-tile Bento analytics from already-loaded records (zero extra I/O).
+        self.bento = bento::build_bento_data(
+            &period_filtered,
+            source_slice,
+            &self.disabled_providers,
+            self.pricing.as_ref(),
+            tz,
+            self.scope,
+            since,
+            until,
+            today,
+            self.no_cost,
+            self.detail_total_cost,
+            self.detail_total_tokens,
+            self.detail_total_requests,
+            self.detail_total_unpriced,
+            self.detail_total_input,
+            self.detail_total_output,
+            self.detail_total_cache_read,
+            self.detail_total_cache_write,
+            self.detail_total_thinking,
+        );
+
         if self.show_sessions {
             let window_cutoff = Scope::Month.since_in(tz) - Duration::days(30);
             let needs_historical_cache = !self.sample_mode
@@ -3629,6 +3810,9 @@ fn filter_records_by_providers<'a>(
 fn matches_model_filter(m: &ModelUsage, filter_lower: &str) -> bool {
     m.model.to_lowercase().contains(filter_lower)
         || m.provider.to_lowercase().contains(filter_lower)
+        || crate::display::display_client(&m.provider)
+            .to_lowercase()
+            .contains(filter_lower)
         || crate::display::infer_api_provider(m.effective_raw_model())
             .to_lowercase()
             .contains(filter_lower)

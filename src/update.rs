@@ -2,9 +2,9 @@ use std::cmp::Ordering;
 use std::ffi::{OsStr, OsString};
 use std::fmt::{self, Write as _};
 use std::fs::{self, OpenOptions};
-use std::io::{self, Read as _};
+use std::io::{self, IsTerminal as _, Read as _, Write as _};
 use std::path::{Component, Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Context};
@@ -568,6 +568,10 @@ fn run_with_backend(
         .transpose()?;
 
     let agent = build_http_agent();
+    if !opts.json {
+        println!("Checking for updates (current: v{current})...");
+        let _ = io::stdout().flush();
+    }
     let release = fetch_target_release(
         &agent,
         api_base,
@@ -654,6 +658,7 @@ fn install_direct_release(
 
     if !opts.json {
         println!("Downloading {asset_name} ({})...", release.tag_name);
+        let _ = io::stdout().flush();
     }
     let archive_bytes = fetch_bytes(
         agent,
@@ -662,6 +667,10 @@ fn install_direct_release(
     )
     .with_context(|| format!("failed to download {asset_name}"))?;
 
+    if !opts.json && checksum_asset.is_some() {
+        println!("Verifying SHA-256 checksum...");
+        let _ = io::stdout().flush();
+    }
     verify_release_checksum(
         agent,
         checksum_asset,
@@ -670,6 +679,10 @@ fn install_direct_release(
         &archive_bytes,
     )?;
 
+    if !opts.json {
+        println!("Installing tokemon v{target_ver}...");
+        let _ = io::stdout().flush();
+    }
     let is_zip = target_triple.contains("windows");
     install_staged_binary(
         &archive_bytes,
@@ -689,6 +702,22 @@ fn format_cargo_invocation(cargo_bin: &OsStr, args: &[OsString]) -> String {
     cmd
 }
 
+fn configure_streaming_cargo_command(command: &mut Command, stderr_is_tty: bool) {
+    command
+        .stdin(Stdio::inherit())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit());
+    if stderr_is_tty {
+        if std::env::var_os("CARGO_TERM_PROGRESS_WHEN").is_none() {
+            command.env("CARGO_TERM_PROGRESS_WHEN", "always");
+        }
+        if std::env::var_os("CARGO_TERM_COLOR").is_none() && std::env::var_os("NO_COLOR").is_none()
+        {
+            command.env("CARGO_TERM_COLOR", "always");
+        }
+    }
+}
+
 fn run_cargo_update(
     exec: &CargoExecConfig<'_>,
     target_ver: &SemVer,
@@ -702,6 +731,7 @@ fn run_cargo_update(
 
     if !as_json {
         println!("Updating via cargo: {cmd_display}");
+        let _ = io::stdout().flush();
     }
 
     let mut backup_guard = WindowsBackupGuard::prepare(target_exe)?;
@@ -711,6 +741,7 @@ fn run_cargo_update(
     let result = if as_json {
         command.output()
     } else {
+        configure_streaming_cargo_command(&mut command, io::stderr().is_terminal());
         command.status().map(|status| std::process::Output {
             status,
             stdout: Vec::new(),
@@ -1350,7 +1381,7 @@ fn extract_zip_binary_with_limit(
 mod tests {
     use super::*;
     use std::collections::HashMap;
-    use std::io::{BufRead, BufReader, Write as _};
+    use std::io::{BufRead, BufReader};
     use std::net::TcpListener;
     use tempfile::TempDir;
 
@@ -2131,6 +2162,29 @@ mod tests {
                 fail_err.to_string().contains("simulated cargo failure"),
                 "{fail_err}"
             );
+
+            // 5. Interactive (non-JSON) mode streams cargo output directly via inherited stdio.
+            let (base_stream, handle_stream) = spawn_mock_server(
+                move |base| {
+                    let mut m = HashMap::new();
+                    m.insert(
+                        "/releases/latest".to_string(),
+                        (
+                            200,
+                            "application/json".to_string(),
+                            make_release(base, "v99.0.0", false),
+                        ),
+                    );
+                    m
+                },
+                1,
+            );
+            let stream_opts = UpdateOptions {
+                json: false,
+                ..opts
+            };
+            run_with_backend(&stream_opts, &base_stream, &target_exe, &ok_exec).unwrap();
+            handle_stream.join().unwrap();
         }
     }
 }

@@ -300,6 +300,7 @@ fn query_session_model_usage(
             output_tokens: row.output_tokens.max(0) as u64,
             cache_read_tokens: row.cache_read_tokens.max(0) as u64,
             cache_creation_tokens: row.cache_write_tokens.max(0) as u64,
+            cache_creation_1h_tokens: 0,
             thinking_tokens: row.reasoning_tokens.max(0) as u64,
             cost_usd: resolve_cost(row.actual_cost_usd, row.estimated_cost_usd),
             message_id: Some(message_id),
@@ -391,6 +392,7 @@ fn query_sessions(
             output_tokens: row.output_tokens.max(0) as u64,
             cache_read_tokens: row.cache_read_tokens.max(0) as u64,
             cache_creation_tokens: row.cache_write_tokens.max(0) as u64,
+            cache_creation_1h_tokens: 0,
             thinking_tokens: row.reasoning_tokens.max(0) as u64,
             cost_usd: resolve_cost(row.actual_cost_usd, row.estimated_cost_usd),
             message_id: Some(row.session_id.clone()),
@@ -417,6 +419,10 @@ impl super::Source for HermesSource {
 
     fn watch_dirs(&self) -> Vec<PathBuf> {
         self.root_dirs.clone()
+    }
+
+    fn env_overrides(&self) -> &'static [&'static str] {
+        &[ENV_HERMES_HOME]
     }
 
     fn discover_files(&self) -> Vec<PathBuf> {

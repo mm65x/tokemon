@@ -158,6 +158,7 @@ impl super::Source for ContinueSource {
                 output_tokens: generated_tokens,
                 cache_read_tokens: 0,
                 cache_creation_tokens: 0,
+                cache_creation_1h_tokens: 0,
                 thinking_tokens: 0,
                 cost_usd: None,
                 message_id: None,

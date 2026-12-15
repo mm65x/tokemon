@@ -124,6 +124,7 @@ mod tests {
             thinking_tokens: 0,
             cost_usd: cost,
             request_count: 1,
+            unpriced_requests: 0,
         }
     }
 

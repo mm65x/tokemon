@@ -35,6 +35,7 @@ pub struct PipelineOptions {
 pub struct LoadedEntries {
     pub entries: Vec<types::Record>,
     pub pricing_available: bool,
+    pub dedup_dropped: usize,
 }
 
 impl PipelineOptions {
@@ -73,7 +74,19 @@ pub fn load_with_pricing(
     pricing: Option<&cost::PricingEngine>,
 ) -> crate::error::Result<LoadedEntries> {
     let registry = SourceSet::new();
-    let mut entries = parse_with_cache(&registry, opts)?;
+    load_with_registry_discovered(&registry, opts, pricing, None)
+}
+
+/// Load entries using an existing [`SourceSet`] and optional pre-discovered
+/// `(source, path)` pairs so callers such as `tokemon doctor` avoid redundant
+/// registry construction and filesystem scans.
+pub fn load_with_registry_discovered(
+    registry: &SourceSet,
+    opts: &PipelineOptions,
+    pricing: Option<&cost::PricingEngine>,
+    prediscovered: Option<Vec<(&dyn source::Source, std::path::PathBuf)>>,
+) -> crate::error::Result<LoadedEntries> {
+    let (mut entries, dedup_dropped) = parse_with_cache(registry, opts, prediscovered)?;
     let mut pricing_available = false;
 
     if !opts.no_cost {
@@ -86,6 +99,7 @@ pub fn load_with_pricing(
     Ok(LoadedEntries {
         entries,
         pricing_available,
+        dedup_dropped,
     })
 }
 
@@ -95,7 +109,7 @@ pub fn load_and_price_with_status(
     force_offline: bool,
 ) -> crate::error::Result<LoadedEntries> {
     let registry = SourceSet::new();
-    let mut entries = parse_with_cache(&registry, opts)?;
+    let (mut entries, dedup_dropped) = parse_with_cache(&registry, opts, None)?;
     let mut pricing_available = false;
 
     if !opts.no_cost {
@@ -116,18 +130,19 @@ pub fn load_and_price_with_status(
     Ok(LoadedEntries {
         entries,
         pricing_available,
+        dedup_dropped,
     })
 }
 
 /// Parse entries using cache. Strategy:
 /// 1. Get all cached (file, mtime) pairs in one query
 /// 2. Discover provider files and check which have changed
-/// 3. Only parse changed files, store results in cache
-#[allow(clippy::too_many_lines)]
+/// 3. Only parse changed files, dedup per file, and store results in cache
 fn parse_with_cache(
     registry: &SourceSet,
     opts: &PipelineOptions,
-) -> crate::error::Result<Vec<types::Record>> {
+    prediscovered: Option<Vec<(&dyn source::Source, std::path::PathBuf)>>,
+) -> crate::error::Result<(Vec<types::Record>, usize)> {
     let mut cache = match Cache::open() {
         Ok(c) => Some(c),
         Err(e) => {
@@ -147,9 +162,19 @@ fn parse_with_cache(
         ));
     };
 
+    parse_with_cache_inner(cache, &providers, opts, prediscovered)
+}
+
+#[allow(clippy::too_many_lines)]
+fn parse_with_cache_inner(
+    cache: &mut Cache,
+    providers: &[&dyn source::Source],
+    opts: &PipelineOptions,
+    prediscovered: Option<Vec<(&dyn source::Source, std::path::PathBuf)>>,
+) -> crate::error::Result<(Vec<types::Record>, usize)> {
     // Rebuild cached records for any source whose parser output changed since
     // they were cached (best-effort; a failure only leaves older records).
-    for provider in &providers {
+    for provider in providers {
         if let Err(e) = cache.sync_parser_version(provider.name(), provider.parser_version()) {
             eprintln!(
                 "[tokemon] Warning: failed to check parser version for {}: {e}",
@@ -172,10 +197,10 @@ fn parse_with_cache(
 
     // If cache is fresh and no --refresh/--reparse flag, skip discovery entirely
     if !opts.refresh && !opts.reparse && !cache.should_rediscover(REDISCOVERY_INTERVAL_SECS) {
-        let mut entries = if has_filters {
-            cache.load_entries_filtered(query_since, query_until, &opts.providers)?
+        let (mut entries, dedup_dropped) = if has_filters {
+            cache.load_entries_filtered_with_stats(query_since, query_until, &opts.providers)?
         } else {
-            cache.load_all_entries()?
+            cache.load_all_entries_with_stats()?
         };
         if opts.timezone == TimezoneMode::Local && (opts.since.is_some() || opts.until.is_some()) {
             entries =
@@ -183,7 +208,7 @@ fn parse_with_cache(
         }
         // Dedup is handled inside load_all_entries / load_entries_filtered.
         entries.sort_by_key(|e| e.timestamp);
-        return Ok(entries);
+        return Ok((entries, dedup_dropped));
     }
 
     // When --reparse, ignore cached mtimes so every file gets re-parsed
@@ -193,16 +218,19 @@ fn parse_with_cache(
         cache.cached_file_mtimes().unwrap_or_default()
     };
 
-    // Discover all files and collect their paths for preservation tracking
-    let all_discovered: Vec<(&dyn source::Source, std::path::PathBuf)> = providers
-        .iter()
-        .flat_map(|provider| {
-            provider
-                .discover_files()
-                .into_iter()
-                .map(move |file| (*provider, file))
-        })
-        .collect();
+    // Discover all files (or reuse pre-discovered files) and collect paths for preservation tracking
+    let all_discovered: Vec<(&dyn source::Source, std::path::PathBuf)> = prediscovered
+        .unwrap_or_else(|| {
+            providers
+                .iter()
+                .flat_map(|provider| {
+                    provider
+                        .discover_files()
+                        .into_iter()
+                        .map(move |file| (*provider, file))
+                })
+                .collect()
+        });
 
     let discovered_files: std::collections::HashSet<String> = all_discovered
         .iter()
@@ -233,8 +261,9 @@ fn parse_with_cache(
         })
         .collect();
 
-    // Parse changed files in parallel, then store in a single transaction
+    // Parse changed files in parallel, dedup each file before writing, then store in a single transaction
     let mut parsed_fallback = Vec::new();
+    let mut per_file_dedup_dropped = 0usize;
     if files_to_parse.is_empty() {
         // No files changed, but update the discovery timestamp so we
         // don't re-discover on the next invocation within the interval.
@@ -244,11 +273,15 @@ fn parse_with_cache(
     } else {
         use rayon::prelude::*;
 
-        // Parse in parallel
-        let parsed: Vec<_> = files_to_parse
+        // Parse and deduplicate each file in parallel before writing to SQLite
+        // so partial streaming chunks never pollute usage.db or double-count across midnight.
+        let parsed_with_stats: Vec<_> = files_to_parse
             .par_iter()
             .filter_map(|(provider, file, mtime)| match provider.parse_file(file) {
-                Ok(entries) => Some((provider.name(), file.as_path(), *mtime, entries)),
+                Ok(entries) => {
+                    let (deduped, dropped) = dedup::deduplicate_with_stats(entries);
+                    Some(((provider.name(), file.as_path(), *mtime, deduped), dropped))
+                }
                 Err(e) => {
                     eprintln!(
                         "[tokemon] Warning: failed to parse {}: {}",
@@ -259,6 +292,12 @@ fn parse_with_cache(
                 }
             })
             .collect();
+
+        let mut parsed = Vec::with_capacity(parsed_with_stats.len());
+        for (item, dropped) in parsed_with_stats {
+            per_file_dedup_dropped = per_file_dedup_dropped.saturating_add(dropped);
+            parsed.push(item);
+        }
 
         // Write all parsed results in a single transaction
         if !parsed.is_empty() {
@@ -282,30 +321,26 @@ fn parse_with_cache(
         }
     }
 
-    let mut entries = if has_filters {
-        cache.load_entries_filtered(query_since, query_until, &opts.providers)?
+    let (mut entries, loaded_dedup_dropped) = if has_filters {
+        cache.load_entries_filtered_with_stats(query_since, query_until, &opts.providers)?
     } else {
-        cache.load_all_entries()?
+        cache.load_all_entries_with_stats()?
     };
+    let mut dedup_dropped = per_file_dedup_dropped.saturating_add(loaded_dedup_dropped);
 
     if !parsed_fallback.is_empty() {
-        let filtered_fallback = crate::rollup::filter_by_date_in(
-            parsed_fallback,
-            opts.since,
-            opts.until,
-            opts.timezone,
-        );
-        entries.extend(filtered_fallback);
-        entries = dedup::deduplicate(entries);
-    }
-
-    if opts.timezone == TimezoneMode::Local && (opts.since.is_some() || opts.until.is_some()) {
+        entries.extend(parsed_fallback);
+        let (deduped, extra_dropped) = dedup::deduplicate_with_stats(entries);
+        entries = crate::rollup::filter_by_date_in(deduped, opts.since, opts.until, opts.timezone);
+        dedup_dropped = dedup_dropped.saturating_add(extra_dropped);
+    } else if opts.timezone == TimezoneMode::Local && (opts.since.is_some() || opts.until.is_some())
+    {
         entries = crate::rollup::filter_by_date_in(entries, opts.since, opts.until, opts.timezone);
     }
 
-    // Dedup is handled inside load_all_entries / load_entries_filtered.
+    // Dedup is handled per-file before write and cross-file inside load_all_entries / load_entries_filtered.
     entries.sort_by_key(|e| e.timestamp);
-    Ok(entries)
+    Ok((entries, dedup_dropped))
 }
 
 fn resolve_source_refs<'a>(
@@ -331,7 +366,7 @@ fn parse_all_directly(
     since: Option<NaiveDate>,
     until: Option<NaiveDate>,
     tz: TimezoneMode,
-) -> Vec<types::Record> {
+) -> (Vec<types::Record>, usize) {
     let mut entries = Vec::new();
     for provider in providers {
         match provider.parse_all() {
@@ -339,8 +374,124 @@ fn parse_all_directly(
             Err(e) => eprintln!("[tokemon] Warning: {}: {}", provider.name(), e),
         }
     }
-    let mut entries =
-        dedup::deduplicate(crate::rollup::filter_by_date_in(entries, since, until, tz));
+    let (deduped, dropped) = dedup::deduplicate_with_stats(entries);
+    let mut entries = crate::rollup::filter_by_date_in(deduped, since, until, tz);
     entries.sort_by_key(|e| e.timestamp);
-    entries
+    (entries, dropped)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::borrow::Cow;
+    use std::fs;
+    use std::path::{Path, PathBuf};
+
+    use chrono::{DateTime, NaiveDate};
+
+    use super::*;
+
+    struct MidnightStreamingSource {
+        dir: PathBuf,
+        file: PathBuf,
+    }
+
+    impl source::Source for MidnightStreamingSource {
+        fn name(&self) -> &'static str {
+            "claude-code"
+        }
+
+        fn display_name(&self) -> &'static str {
+            "Claude Code"
+        }
+
+        fn data_dir(&self) -> PathBuf {
+            self.dir.clone()
+        }
+
+        fn discover_files(&self) -> Vec<PathBuf> {
+            vec![self.file.clone()]
+        }
+
+        fn parse_file(&self, _path: &Path) -> crate::error::Result<Vec<types::Record>> {
+            let chunk1 = types::Record {
+                timestamp: DateTime::parse_from_rfc3339("2026-04-01T23:59:59Z")
+                    .unwrap()
+                    .to_utc(),
+                provider: Cow::Borrowed("claude-code"),
+                model: Some("claude-sonnet-4-6".to_string()),
+                input_tokens: 100,
+                output_tokens: 4,
+                cache_read_tokens: 0,
+                cache_creation_tokens: 0,
+                cache_creation_1h_tokens: 0,
+                thinking_tokens: 0,
+                cost_usd: None,
+                message_id: Some("msg_midnight".to_string()),
+                request_id: Some("req_midnight".to_string()),
+                session_id: Some("sess_midnight".to_string()),
+            };
+            let chunk2 = types::Record {
+                timestamp: DateTime::parse_from_rfc3339("2026-04-02T00:00:01Z")
+                    .unwrap()
+                    .to_utc(),
+                output_tokens: 250,
+                ..chunk1.clone()
+            };
+            Ok(vec![chunk1, chunk2])
+        }
+    }
+
+    #[test]
+    fn midnight_spanning_streaming_request_counted_once_in_cache_and_direct_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("sess.jsonl");
+        fs::write(&file, "{}\n").unwrap();
+
+        let src = MidnightStreamingSource {
+            dir: dir.path().to_path_buf(),
+            file,
+        };
+        let providers: Vec<&dyn source::Source> = vec![&src];
+        let day1 = NaiveDate::from_ymd_opt(2026, 4, 1).unwrap();
+        let day2 = NaiveDate::from_ymd_opt(2026, 4, 2).unwrap();
+
+        // 1. Cached path: per-file dedup prevents the 23:59:59 partial chunk from entering usage.db
+        let mut cache = Cache::open_in_memory_for_test();
+        let day1_opts = PipelineOptions {
+            since: Some(day1),
+            until: Some(day1),
+            timezone: TimezoneMode::Utc,
+            refresh: true,
+            ..PipelineOptions::default()
+        };
+        let (day1_entries, day1_dropped) =
+            parse_with_cache_inner(&mut cache, &providers, &day1_opts, None).unwrap();
+        assert_eq!(day1_dropped, 1);
+        assert!(day1_entries.is_empty());
+
+        let day2_opts = PipelineOptions {
+            since: Some(day2),
+            until: Some(day2),
+            timezone: TimezoneMode::Utc,
+            ..PipelineOptions::default()
+        };
+        let (day2_entries, _) =
+            parse_with_cache_inner(&mut cache, &providers, &day2_opts, None).unwrap();
+        assert_eq!(day2_entries.len(), 1);
+        assert_eq!(day2_entries[0].output_tokens, 250);
+
+        // Verify SQLite itself only holds the single deduplicated final chunk
+        let all_cached = cache.load_all_entries().unwrap();
+        assert_eq!(all_cached.len(), 1);
+        assert_eq!(all_cached[0].output_tokens, 250);
+
+        // 2. Direct fallback path: dedup runs BEFORE date filtering
+        let (direct_day1, _) =
+            parse_all_directly(&providers, Some(day1), Some(day1), TimezoneMode::Utc);
+        let (direct_day2, _) =
+            parse_all_directly(&providers, Some(day2), Some(day2), TimezoneMode::Utc);
+        assert!(direct_day1.is_empty());
+        assert_eq!(direct_day2.len(), 1);
+        assert_eq!(direct_day2[0].output_tokens, 250);
+    }
 }

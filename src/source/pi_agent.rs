@@ -123,6 +123,7 @@ impl super::Source for PiAgentSource {
                     output_tokens: usage.output.unwrap_or(0),
                     cache_read_tokens: usage.cache_read.unwrap_or(0),
                     cache_creation_tokens: usage.cache_write.unwrap_or(0),
+                    cache_creation_1h_tokens: 0,
                     thinking_tokens: 0,
                     cost_usd: None,
                     message_id: None,

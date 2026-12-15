@@ -4,13 +4,61 @@ use chrono::{DateTime, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 
 /// Information about a discovered usage provider
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProviderInfo {
     pub name: String,
     pub display_name: String,
     pub available: bool,
     pub data_dir: String,
     pub file_count: usize,
+}
+
+/// JSON report emitted by `tokemon discover --json`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiscoverReport {
+    pub providers: Vec<ProviderInfo>,
+    pub total_providers: usize,
+    pub detected_count: usize,
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_zero_u64(n: &u64) -> bool {
+    *n == 0
+}
+
+struct Fnv1aHasher(u64);
+
+impl Fnv1aHasher {
+    const OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+    const PRIME: u64 = 0x0100_0000_01b3;
+
+    fn new() -> Self {
+        Self(Self::OFFSET_BASIS)
+    }
+
+    fn write_bytes(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 ^= u64::from(b);
+            self.0 = self.0.wrapping_mul(Self::PRIME);
+        }
+    }
+
+    fn write_u64(&mut self, v: u64) {
+        self.write_bytes(&v.to_le_bytes());
+    }
+
+    fn write_i64(&mut self, v: i64) {
+        self.write_bytes(&v.to_le_bytes());
+    }
+
+    fn write_str(&mut self, s: &str) {
+        self.write_u64(s.len() as u64);
+        self.write_bytes(s.as_bytes());
+    }
+
+    fn finish(self) -> u64 {
+        self.0
+    }
 }
 
 /// A single usage entry from any provider
@@ -22,7 +70,12 @@ pub struct Record {
     pub input_tokens: u64,
     pub output_tokens: u64,
     pub cache_read_tokens: u64,
+    /// Ephemeral 5-minute (or unsplit flat) cache creation tokens.
     pub cache_creation_tokens: u64,
+    /// Ephemeral 1-hour cache creation tokens, tracked separately from 5-minute
+    /// `cache_creation_tokens` so `total_tokens()` never double-counts.
+    #[serde(default)]
+    pub cache_creation_1h_tokens: u64,
     pub thinking_tokens: u64,
     pub cost_usd: Option<f64>,
     pub message_id: Option<String>,
@@ -31,44 +84,100 @@ pub struct Record {
 }
 
 impl Record {
+    /// Total tokens across all non-overlapping token classes:
+    /// `input + output + cache_read + cache_creation_tokens + cache_creation_1h_tokens + thinking`.
     #[must_use]
     pub fn total_tokens(&self) -> u64 {
         self.input_tokens
             + self.output_tokens
             + self.cache_read_tokens
             + self.cache_creation_tokens
+            + self.cache_creation_1h_tokens
             + self.thinking_tokens
     }
 
-    /// Generate a dedup hash from available identity fields.
-    /// Uses message_id + request_id when available, falls back to a
-    /// content-based hash (timestamp + provider + model + tokens) so that
-    /// sources without message_id (Codex, Cline, Cursor, etc.) still dedup.
+    #[must_use]
+    fn dedup_timestamp_key(&self) -> i64 {
+        self.timestamp
+            .timestamp_nanos_opt()
+            .unwrap_or_else(|| self.timestamp.timestamp_millis())
+    }
+
+    /// Generate a deterministic 64-bit FNV-1a dedup hash from available identity fields.
+    /// Uses `message_id` + `request_id` when available, and falls back to a
+    /// content-based hash including all token counters so streaming/partial
+    /// or cache-split records without full IDs remain distinguishable.
     #[must_use]
     pub fn dedup_hash(&self) -> u64 {
-        use std::hash::{Hash, Hasher};
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        let mut hasher = Fnv1aHasher::new();
         match (&self.message_id, &self.request_id) {
             (Some(msg), Some(req)) => {
-                msg.hash(&mut hasher);
-                req.hash(&mut hasher);
+                hasher.write_bytes(&[1]);
+                hasher.write_str(msg);
+                hasher.write_str(req);
             }
             (Some(msg), None) => {
-                msg.hash(&mut hasher);
-                self.model.as_deref().unwrap_or("unknown").hash(&mut hasher);
-                self.input_tokens.hash(&mut hasher);
-                self.output_tokens.hash(&mut hasher);
+                hasher.write_bytes(&[2]);
+                hasher.write_str(msg);
+                hasher.write_str(self.model.as_deref().unwrap_or("unknown"));
+                hasher.write_u64(self.input_tokens);
+                hasher.write_u64(self.output_tokens);
+                hasher.write_u64(self.cache_read_tokens);
+                hasher.write_u64(self.cache_creation_tokens);
+                hasher.write_u64(self.cache_creation_1h_tokens);
+                hasher.write_u64(self.thinking_tokens);
             }
             _ => {
                 // Content-based dedup for records without message_id
-                self.timestamp.hash(&mut hasher);
-                self.provider.hash(&mut hasher);
-                self.model.as_deref().unwrap_or("unknown").hash(&mut hasher);
-                self.input_tokens.hash(&mut hasher);
-                self.output_tokens.hash(&mut hasher);
+                hasher.write_bytes(&[3]);
+                hasher.write_i64(self.dedup_timestamp_key());
+                hasher.write_str(&self.provider);
+                hasher.write_str(self.model.as_deref().unwrap_or("unknown"));
+                hasher.write_u64(self.input_tokens);
+                hasher.write_u64(self.output_tokens);
+                hasher.write_u64(self.cache_read_tokens);
+                hasher.write_u64(self.cache_creation_tokens);
+                hasher.write_u64(self.cache_creation_1h_tokens);
+                hasher.write_u64(self.thinking_tokens);
             }
         }
         hasher.finish()
+    }
+
+    /// Exact identity comparison matching [`Self::dedup_hash`], used to guard
+    /// against 64-bit hash collisions during deduplication.
+    #[must_use]
+    pub fn same_dedup_identity(&self, other: &Self) -> bool {
+        match (
+            (&self.message_id, &self.request_id),
+            (&other.message_id, &other.request_id),
+        ) {
+            ((Some(m1), Some(r1)), (Some(m2), Some(r2))) => m1 == m2 && r1 == r2,
+            ((Some(m1), None), (Some(m2), None)) => {
+                m1 == m2
+                    && self.model.as_deref().unwrap_or("unknown")
+                        == other.model.as_deref().unwrap_or("unknown")
+                    && self.input_tokens == other.input_tokens
+                    && self.output_tokens == other.output_tokens
+                    && self.cache_read_tokens == other.cache_read_tokens
+                    && self.cache_creation_tokens == other.cache_creation_tokens
+                    && self.cache_creation_1h_tokens == other.cache_creation_1h_tokens
+                    && self.thinking_tokens == other.thinking_tokens
+            }
+            ((None, _), (None, _)) => {
+                self.dedup_timestamp_key() == other.dedup_timestamp_key()
+                    && self.provider == other.provider
+                    && self.model.as_deref().unwrap_or("unknown")
+                        == other.model.as_deref().unwrap_or("unknown")
+                    && self.input_tokens == other.input_tokens
+                    && self.output_tokens == other.output_tokens
+                    && self.cache_read_tokens == other.cache_read_tokens
+                    && self.cache_creation_tokens == other.cache_creation_tokens
+                    && self.cache_creation_1h_tokens == other.cache_creation_1h_tokens
+                    && self.thinking_tokens == other.thinking_tokens
+            }
+            _ => false,
+        }
     }
 
     /// Generate a string dedup key for cache storage.
@@ -80,19 +189,30 @@ impl Record {
             (Some(msg), None) => {
                 let model = self.model.as_deref().unwrap_or("unknown");
                 format!(
-                    "{}\0{}\0{}\0{}",
-                    msg, model, self.input_tokens, self.output_tokens
+                    "{}\0{}\0{}\0{}\0{}\0{}\0{}\0{}",
+                    msg,
+                    model,
+                    self.input_tokens,
+                    self.output_tokens,
+                    self.cache_read_tokens,
+                    self.cache_creation_tokens,
+                    self.cache_creation_1h_tokens,
+                    self.thinking_tokens,
                 )
             }
             _ => {
                 let model = self.model.as_deref().unwrap_or("unknown");
                 format!(
-                    "{}\0{}\0{}\0{}\0{}",
-                    self.timestamp.timestamp_millis(),
+                    "{}\0{}\0{}\0{}\0{}\0{}\0{}\0{}\0{}",
+                    self.dedup_timestamp_key(),
                     self.provider,
                     model,
                     self.input_tokens,
-                    self.output_tokens
+                    self.output_tokens,
+                    self.cache_read_tokens,
+                    self.cache_creation_tokens,
+                    self.cache_creation_1h_tokens,
+                    self.thinking_tokens,
                 )
             }
         }
@@ -118,6 +238,8 @@ pub struct ModelUsage {
     pub thinking_tokens: u64,
     pub cost_usd: f64,
     pub request_count: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub unpriced_requests: u64,
 }
 
 impl ModelUsage {
@@ -152,6 +274,7 @@ impl ModelUsage {
         self.thinking_tokens += other.thinking_tokens;
         self.cost_usd += other.cost_usd;
         self.request_count += other.request_count;
+        self.unpriced_requests += other.unpriced_requests;
     }
 }
 
@@ -166,22 +289,38 @@ pub struct PeriodSummary {
     pub total_thinking: u64,
     pub total_cost: f64,
     pub total_requests: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub unpriced_requests: u64,
+    /// Optional preserved cache-creation total when `models` is truncated for display (e.g. `--top`).
+    #[serde(skip)]
+    pub total_cache_creation_override: Option<u64>,
+    /// Optional preserved cache-read total when `models` is truncated for display (e.g. `--top`).
+    #[serde(skip)]
+    pub total_cache_read_override: Option<u64>,
 }
 
 impl PeriodSummary {
     #[must_use]
     pub fn total_cache_creation(&self) -> u64 {
-        self.models.iter().map(|m| m.cache_creation_tokens).sum()
+        self.total_cache_creation_override
+            .unwrap_or_else(|| self.models.iter().map(|m| m.cache_creation_tokens).sum())
     }
 
     #[must_use]
     pub fn total_cache_read(&self) -> u64 {
-        self.models.iter().map(|m| m.cache_read_tokens).sum()
+        self.total_cache_read_override
+            .unwrap_or_else(|| self.models.iter().map(|m| m.cache_read_tokens).sum())
     }
 
     #[must_use]
     pub fn total_cache(&self) -> u64 {
         self.total_cache_creation() + self.total_cache_read()
+    }
+
+    /// Snapshot current cache totals before truncating `self.models` for display.
+    pub fn preserve_cache_totals(&mut self) {
+        self.total_cache_creation_override = Some(self.total_cache_creation());
+        self.total_cache_read_override = Some(self.total_cache_read());
     }
 }
 
@@ -194,6 +333,14 @@ pub struct Report {
     pub summaries: Vec<PeriodSummary>,
     pub total_cost: f64,
     pub total_tokens: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub unpriced_requests: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unpriced_models: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priced_coverage_pct: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub truncation_note: Option<String>,
 }
 
 /// Stable machine-readable status document for lightweight clients.
@@ -211,6 +358,12 @@ pub struct StatusReport {
     pub total_tokens: u64,
     pub total_requests: u64,
     pub capabilities: StatusCapabilities,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub unpriced_requests: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unpriced_models: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priced_coverage_pct: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -305,13 +458,24 @@ mod tests {
             output_tokens: 20,
             cache_read_tokens: 5,
             cache_creation_tokens: 15,
+            cache_creation_1h_tokens: 25,
             thinking_tokens: 50,
             cost_usd: None,
             message_id: None,
             request_id: None,
             session_id: None,
         };
-        assert_eq!(record.total_tokens(), 100);
+        assert_eq!(record.total_tokens(), 125);
+    }
+
+    #[test]
+    fn fnv1a_hasher_matches_reference_vectors() {
+        let h_empty = Fnv1aHasher::new();
+        assert_eq!(h_empty.finish(), 0xcbf2_9ce4_8422_2325);
+
+        let mut h_foobar = Fnv1aHasher::new();
+        h_foobar.write_bytes(b"foobar");
+        assert_eq!(h_foobar.finish(), 0x8594_4171_f739_67e8);
     }
 
     #[test]
@@ -324,6 +488,7 @@ mod tests {
             output_tokens: 20,
             cache_read_tokens: 0,
             cache_creation_tokens: 0,
+            cache_creation_1h_tokens: 0,
             thinking_tokens: 0,
             cost_usd: None,
             message_id: Some("msg1".into()),
@@ -333,24 +498,63 @@ mod tests {
 
         let mut r2 = r1.clone();
         assert_eq!(r1.dedup_hash(), r2.dedup_hash());
+        // Deterministic value: streaming chunks with same msg+req hash identically
+        r2.output_tokens = 200;
+        assert_eq!(r1.dedup_hash(), r2.dedup_hash());
+        r2.output_tokens = 20;
 
         // Different request ID should change hash when both are present
         r2.request_id = Some("req2".into());
         assert_ne!(r1.dedup_hash(), r2.dedup_hash());
 
-        // Message ID only
+        // Message ID only: cache/thinking token differences change fallback hash & key
         r1.request_id = None;
         r2.request_id = None;
         assert_eq!(r1.dedup_hash(), r2.dedup_hash());
+        assert_eq!(r1.dedup_key(), r2.dedup_key());
+
+        r2.cache_read_tokens = 5;
+        assert_ne!(r1.dedup_hash(), r2.dedup_hash());
+        assert_ne!(r1.dedup_key(), r2.dedup_key());
+        r2.cache_read_tokens = 0;
+
+        r2.cache_creation_1h_tokens = 7;
+        assert_ne!(r1.dedup_hash(), r2.dedup_hash());
+        assert_ne!(r1.dedup_key(), r2.dedup_key());
+        r2.cache_creation_1h_tokens = 0;
+
+        r2.thinking_tokens = 9;
+        assert_ne!(r1.dedup_hash(), r2.dedup_hash());
+        assert_ne!(r1.dedup_key(), r2.dedup_key());
+        r2.thinking_tokens = 0;
 
         // No IDs
         r1.message_id = None;
         r2.message_id = None;
         assert_eq!(r1.dedup_hash(), r2.dedup_hash());
 
-        // Changing content without IDs changes hash
+        // Changing content without IDs changes hash & key
         r2.input_tokens = 11;
         assert_ne!(r1.dedup_hash(), r2.dedup_hash());
+        r2.input_tokens = 10;
+
+        r2.cache_creation_tokens = 4;
+        assert_ne!(r1.dedup_hash(), r2.dedup_hash());
+        assert_ne!(r1.dedup_key(), r2.dedup_key());
+        assert!(!r1.same_dedup_identity(&r2));
+        r2.cache_creation_tokens = 0;
+
+        // Sub-millisecond timestamps must stay consistent across dedup_hash, dedup_key, and identity
+        r1.timestamp = Utc.timestamp_opt(1000, 123_456_789).unwrap();
+        r2.timestamp = Utc.timestamp_opt(1000, 123_456_790).unwrap();
+        assert_ne!(r1.dedup_hash(), r2.dedup_hash());
+        assert_ne!(r1.dedup_key(), r2.dedup_key());
+        assert!(!r1.same_dedup_identity(&r2));
+
+        r2.timestamp = r1.timestamp;
+        assert_eq!(r1.dedup_hash(), r2.dedup_hash());
+        assert_eq!(r1.dedup_key(), r2.dedup_key());
+        assert!(r1.same_dedup_identity(&r2));
     }
 
     #[test]
@@ -366,6 +570,7 @@ mod tests {
             thinking_tokens: 1,
             cost_usd: 1.0,
             request_count: 1,
+            unpriced_requests: 1,
         };
 
         let u2 = ModelUsage {
@@ -379,6 +584,7 @@ mod tests {
             thinking_tokens: 10,
             cost_usd: 10.0,
             request_count: 5,
+            unpriced_requests: 2,
         };
 
         u1.accumulate(&u2);
@@ -391,6 +597,7 @@ mod tests {
         assert_eq!(u1.total_tokens(), 418);
         assert_eq!(u1.cost_usd, 11.0);
         assert_eq!(u1.request_count, 6);
+        assert_eq!(u1.unpriced_requests, 3);
     }
 
     #[test]
@@ -446,6 +653,9 @@ mod tests {
                 periodic_summaries: true,
                 session_view: true,
             },
+            unpriced_requests: 0,
+            unpriced_models: Vec::new(),
+            priced_coverage_pct: None,
         };
 
         let value = serde_json::to_value(&status).expect("status should serialize");
@@ -456,6 +666,9 @@ mod tests {
         assert_eq!(value["providers"], serde_json::json!([]));
         assert_eq!(value["total_tokens"], 0);
         assert_eq!(value["total_requests"], 0);
+        assert!(value.get("unpriced_requests").is_none());
+        assert!(value.get("unpriced_models").is_none());
+        assert!(value.get("priced_coverage_pct").is_none());
         assert!(value["capabilities"]["periodic_summaries"]
             .as_bool()
             .unwrap_or(false));

@@ -26,6 +26,7 @@ pub mod config;
 pub mod cost;
 pub mod dedup;
 pub mod display;
+pub mod doctor;
 pub mod error;
 pub mod pacemaker;
 pub mod paths;

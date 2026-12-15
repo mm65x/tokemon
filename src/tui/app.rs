@@ -257,6 +257,7 @@ pub struct App {
     pub detail_models: Vec<ModelUsage>,
     /// Detail totals.
     pub detail_total_cost: f64,
+    pub detail_total_unpriced: u64,
     pub detail_total_tokens: u64,
     pub detail_total_requests: u64,
     pub detail_total_input: u64,
@@ -372,6 +373,7 @@ impl App {
             today_active_pace: pacemaker::BurnRate::default(),
             detail_models: Vec::new(),
             detail_total_cost: 0.0,
+            detail_total_unpriced: 0,
             detail_total_tokens: 0,
             detail_total_requests: 0,
             detail_total_input: 0,
@@ -1447,6 +1449,11 @@ impl App {
         sort_models(&mut models, self.sort_order);
 
         self.detail_total_cost = models.iter().map(|m| m.cost_usd).sum();
+        self.detail_total_unpriced = if self.no_cost {
+            0
+        } else {
+            models.iter().map(|m| m.unpriced_requests).sum()
+        };
         self.detail_total_tokens = models
             .iter()
             .map(super::super::types::ModelUsage::total_tokens)
@@ -1501,6 +1508,7 @@ impl App {
             sort_sessions(&mut sessions, self.sort_order);
 
             self.detail_total_cost = sessions.iter().map(|s| s.cost).sum();
+            self.detail_total_unpriced = 0;
             self.detail_total_tokens = sessions.iter().map(|s| s.total_tokens).sum();
             self.detail_total_requests = 0;
             self.detail_total_input = sessions.iter().map(|s| s.input_tokens).sum();
@@ -1608,11 +1616,7 @@ fn sort_sessions(sessions: &mut [SessionSummary], order: SortOrder) {
 }
 
 fn recompute_summary_totals(summary: &mut PeriodSummary) {
-    summary.total_input = summary.models.iter().map(|m| m.input_tokens).sum();
-    summary.total_output = summary.models.iter().map(|m| m.output_tokens).sum();
-    summary.total_thinking = summary.models.iter().map(|m| m.thinking_tokens).sum();
-    summary.total_cost = summary.models.iter().map(|m| m.cost_usd).sum();
-    summary.total_requests = summary.models.iter().map(|m| m.request_count).sum();
+    rollup::recompute_summary_totals(summary);
 }
 
 /// Merge two sets of period summaries (e.g. historical All Time base + current
@@ -1746,6 +1750,9 @@ mod tests {
             total_thinking: 0,
             total_cost: 0.0,
             total_requests: 0,
+            unpriced_requests: 0,
+            total_cache_creation_override: None,
+            total_cache_read_override: None,
         }
     }
 
@@ -1863,6 +1870,9 @@ mod tests {
             total_thinking: 0,
             total_cost: 0.5,
             total_requests: 1,
+            unpriced_requests: 0,
+            total_cache_creation_override: None,
+            total_cache_read_override: None,
         };
         let boundary_base = PeriodSummary {
             date: NaiveDate::from_ymd_opt(2026, 2, 2).expect("valid date"),
@@ -1879,6 +1889,9 @@ mod tests {
             total_thinking: 0,
             total_cost: 1.0,
             total_requests: 2,
+            unpriced_requests: 0,
+            total_cache_creation_override: None,
+            total_cache_read_override: None,
         };
         let boundary_recent = PeriodSummary {
             date: NaiveDate::from_ymd_opt(2026, 2, 2).expect("valid date"),
@@ -1895,6 +1908,9 @@ mod tests {
             total_thinking: 0,
             total_cost: 1.5,
             total_requests: 3,
+            unpriced_requests: 0,
+            total_cache_creation_override: None,
+            total_cache_read_override: None,
         };
 
         let merged = merge_period_summaries(&[old_week, boundary_base], &[boundary_recent]);
@@ -1933,6 +1949,7 @@ mod tests {
             output_tokens: 30,
             cache_read_tokens: 0,
             cache_creation_tokens: 0,
+            cache_creation_1h_tokens: 0,
             thinking_tokens: 0,
             cost_usd: Some(0.5),
             message_id: None,
@@ -1957,6 +1974,7 @@ mod tests {
             card_visibility: SummaryCardVisibility::default(),
             detail_models: Vec::new(),
             detail_total_cost: 0.0,
+            detail_total_unpriced: 0,
             detail_total_tokens: 0,
             detail_total_requests: 0,
             detail_total_input: 0,

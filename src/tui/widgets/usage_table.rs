@@ -98,6 +98,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
                 sess.thinking_tokens,
                 sess.total_tokens,
                 sess.cost,
+                0,
                 crate::render::CostScale::Item,
                 theme::text(),
                 false,
@@ -153,6 +154,11 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
                 summary.total_thinking,
                 total,
                 summary.total_cost,
+                if app.config.no_cost {
+                    0
+                } else {
+                    summary.unpriced_requests
+                },
                 period_scale,
                 header_style,
                 is_current,
@@ -212,6 +218,11 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
                         mu.thinking_tokens,
                         model_total,
                         mu.cost_usd,
+                        if app.config.no_cost {
+                            0
+                        } else {
+                            mu.unpriced_requests
+                        },
                         crate::render::CostScale::Item,
                         sub_style,
                         is_current,
@@ -272,6 +283,11 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
                 mu.thinking_tokens,
                 total,
                 mu.cost_usd,
+                if app.config.no_cost {
+                    0
+                } else {
+                    mu.unpriced_requests
+                },
                 app.cost_scale_for(app.scope),
                 row_style,
                 true,
@@ -291,6 +307,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
         app.detail_total_thinking,
         app.detail_total_tokens,
         app.detail_total_cost,
+        app.detail_total_unpriced,
     );
     rows.push(Row::new(total_cells).height(1));
 
@@ -518,6 +535,7 @@ impl ColumnSet {
         thinking: u64,
         total: u64,
         cost: f64,
+        unpriced_requests: u64,
         cost_scale: crate::render::CostScale,
         base_style: Style,
         use_color: bool,
@@ -624,14 +642,14 @@ impl ColumnSet {
         }
 
         if self.show_cost {
-            let cost_s = format_cost(cost);
-            let normal_cost = if use_color {
-                base_style.fg(theme::cost_color_for(cost, cost_scale))
-            } else {
-                base_style
-            };
-            let cost_style = apply_highlight(normal_cost, highlight_intensity);
-            cells.push(Cell::from(Span::styled(cost_s, cost_style)));
+            cells.push(build_cost_cell(
+                cost,
+                unpriced_requests,
+                cost_scale,
+                base_style,
+                use_color,
+                highlight_intensity,
+            ));
         }
 
         cells
@@ -648,6 +666,7 @@ impl ColumnSet {
         total_thinking: u64,
         total_tokens: u64,
         total_cost: f64,
+        total_unpriced: u64,
     ) -> Vec<Cell<'static>> {
         let style = theme::total_row();
         let mut cells: Vec<Cell> = vec![Cell::from(Span::styled("TOTAL", style))];
@@ -713,10 +732,45 @@ impl ColumnSet {
             )));
         }
         if self.show_cost {
-            cells.push(Cell::from(Span::styled(format_cost(total_cost), style)));
+            let cost_s = if total_unpriced > 0 && total_cost == 0.0 {
+                "—".to_string()
+            } else {
+                format_cost(total_cost)
+            };
+            cells.push(Cell::from(Span::styled(cost_s, style)));
         }
         cells
     }
+}
+
+fn build_cost_cell(
+    cost: f64,
+    unpriced_requests: u64,
+    cost_scale: crate::render::CostScale,
+    base_style: Style,
+    use_color: bool,
+    highlight_intensity: f64,
+) -> Cell<'static> {
+    let (cost_s, normal_cost) = if unpriced_requests > 0 && cost == 0.0 {
+        (
+            "—".to_string(),
+            if use_color {
+                theme::text_dim()
+            } else {
+                base_style
+            },
+        )
+    } else {
+        let s = format_cost(cost);
+        let style = if use_color {
+            base_style.fg(theme::cost_color_for(cost, cost_scale))
+        } else {
+            base_style
+        };
+        (s, style)
+    };
+    let cost_style = apply_highlight(normal_cost, highlight_intensity);
+    Cell::from(Span::styled(cost_s, cost_style))
 }
 
 /// Choose which columns to display based on terminal width.
@@ -893,12 +947,13 @@ mod tests {
             0,
             5,
             0.1,
+            0,
             crate::render::CostScale::Item,
             Style::default(),
             false,
             0.0,
         );
-        let total = columns.build_total_row(1, 2, 3, 0, 0, 0, 5, 0.1);
+        let total = columns.build_total_row(1, 2, 3, 0, 0, 0, 5, 0.1, 0);
 
         assert_eq!(row.len(), columns.headers().len());
         assert_eq!(total.len(), columns.headers().len());
@@ -1036,12 +1091,13 @@ mod tests {
             5,
             465,
             0.1,
+            0,
             crate::render::CostScale::Item,
             Style::default(),
             false,
             0.0,
         ));
-        let total_row = Row::new(columns.build_total_row(1, 100, 20, 300, 40, 5, 465, 0.1));
+        let total_row = Row::new(columns.build_total_row(1, 100, 20, 300, 40, 5, 465, 0.1, 0));
 
         let area = Rect::new(0, 0, 100, 3);
         let mut buf = Buffer::empty(area);
@@ -1063,6 +1119,50 @@ mod tests {
             assert!(rendered.contains("25"), "{rendered}");
             assert!(rendered.contains("68.2%"), "{rendered}");
             assert!(rendered.contains("465"), "{rendered}");
+        }
+    }
+
+    #[test]
+    fn unpriced_zero_cost_rows_render_em_dash_in_tui_table() {
+        use ratatui::buffer::Buffer;
+        use ratatui::widgets::Widget;
+
+        let columns = choose_columns(100).mask(&ColumnConfig::default());
+        let header = Row::new(columns.headers().into_iter().map(Cell::from));
+        let data_row = Row::new(columns.build_row(
+            "custom-local",
+            "",
+            "Custom",
+            2,
+            100,
+            50,
+            0,
+            0,
+            0,
+            150,
+            0.0,
+            2,
+            crate::render::CostScale::Item,
+            Style::default(),
+            false,
+            0.0,
+        ));
+        let total_row = Row::new(columns.build_total_row(2, 100, 50, 0, 0, 0, 150, 0.0, 2));
+
+        let area = Rect::new(0, 0, 100, 3);
+        let mut buf = Buffer::empty(area);
+        let table = Table::new([data_row, total_row], columns.widths()).header(header);
+        Widget::render(table, area, &mut buf);
+
+        let row_str = |y: u16| -> String {
+            (0..area.width)
+                .map(|x| buf[(x, y)].symbol())
+                .collect::<String>()
+        };
+        for y in [1, 2] {
+            let rendered = row_str(y);
+            assert!(rendered.contains('—'), "row {y}: {rendered}");
+            assert!(!rendered.contains("$0.00"), "row {y}: {rendered}");
         }
     }
 }

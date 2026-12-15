@@ -12,17 +12,17 @@ final class StatusQueryTests: XCTestCase {
         )
     }
 
-    func testWeekStartsOnMonday() {
+    func testWeekStartsOnMondayAndRequestsDailyBuckets() {
         XCTAssertEqual(
             StatusQuery(scope: .week).arguments(now: now),
-            ["--frequency", "weekly", "--since", "2026-08-10", "--until", "2026-08-12"]
+            ["--frequency", "daily", "--since", "2026-08-10", "--until", "2026-08-12"]
         )
     }
 
-    func testMonthStartsOnTheFirstDay() {
+    func testMonthStartsOnTheFirstDayAndRequestsDailyBuckets() {
         XCTAssertEqual(
             StatusQuery(scope: .month).arguments(now: now),
-            ["--frequency", "monthly", "--since", "2026-08-01", "--until", "2026-08-12"]
+            ["--frequency", "daily", "--since", "2026-08-01", "--until", "2026-08-12"]
         )
     }
 

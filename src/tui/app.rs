@@ -1414,6 +1414,36 @@ impl App {
         true
     }
 
+    fn toggle_client_solo(&mut self, provider_id: &str) -> bool {
+        let mut all_ids: Vec<String> = self
+            .cached_provider_options
+            .iter()
+            .map(|p| p.id.clone())
+            .collect();
+        for item in &self.bento.clients {
+            if !all_ids.iter().any(|id| id == &item.filter_query) {
+                all_ids.push(item.filter_query.clone());
+            }
+        }
+        let others: BTreeSet<String> = all_ids.into_iter().filter(|id| id != provider_id).collect();
+        if others.is_empty() {
+            return false;
+        }
+        let label = display::display_client(provider_id);
+        if self.disabled_providers == others {
+            self.disabled_providers.clear();
+            self.last_notice = Some(("Showing all clients".to_string(), Instant::now()));
+        } else {
+            self.disabled_providers = others;
+            self.last_notice = Some((
+                format!("Client filter: {label} (click again to clear)"),
+                Instant::now(),
+            ));
+        }
+        self.apply_provider_filter_change();
+        true
+    }
+
     fn handle_bento_click(&mut self, click: BentoClick) -> bool {
         match click {
             BentoClick::SetBreakdownMode(mode) => {
@@ -1424,6 +1454,7 @@ impl App {
                     true
                 }
             }
+            BentoClick::ToggleClientSolo(provider_id) => self.toggle_client_solo(&provider_id),
             BentoClick::FilterByText(query) => {
                 if self.applied_filter.eq_ignore_ascii_case(&query) {
                     self.applied_filter.clear();
@@ -3413,6 +3444,8 @@ impl App {
             self.pricing.as_ref(),
             tz,
             self.scope,
+            since,
+            until,
             today,
             self.no_cost,
             self.detail_total_cost,
@@ -3777,6 +3810,9 @@ fn filter_records_by_providers<'a>(
 fn matches_model_filter(m: &ModelUsage, filter_lower: &str) -> bool {
     m.model.to_lowercase().contains(filter_lower)
         || m.provider.to_lowercase().contains(filter_lower)
+        || crate::display::display_client(&m.provider)
+            .to_lowercase()
+            .contains(filter_lower)
         || crate::display::infer_api_provider(m.effective_raw_model())
             .to_lowercase()
             .contains(filter_lower)

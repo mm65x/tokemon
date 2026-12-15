@@ -59,6 +59,7 @@ pub enum BottomRightMode {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum BentoClick {
     SetBreakdownMode(BreakdownMode),
+    ToggleClientSolo(String),
     FilterByText(String),
     SetVelocityMode(VelocityMode),
     SetBottomRightMode(BottomRightMode),
@@ -141,6 +142,8 @@ pub fn build_bento_data(
     pricing: Option<&PricingEngine>,
     tz: TimezoneMode,
     scope: Scope,
+    scope_since: NaiveDate,
+    scope_until: Option<NaiveDate>,
     today: NaiveDate,
     no_cost: bool,
     scope_total_cost: f64,
@@ -174,17 +177,20 @@ pub fn build_bento_data(
         cache_savings_usd,
     };
 
-    // Breakdown by Client and API Provider for the active scope
+    // Breakdown by Client (all clients in active date range so dimmed ones stay clickable)
+    // and by API Provider (active enabled scope records).
     let mut client_map: BTreeMap<String, BreakdownAccum> = BTreeMap::new();
-    let mut api_map: BTreeMap<String, BreakdownAccum> = BTreeMap::new();
-    for r in scope_records {
+    for r in all_window_records {
+        let d = timestamp::date_for(r.timestamp, tz);
+        if d < scope_since || scope_until.is_some_and(|u| d > u) {
+            continue;
+        }
         let tok = r.total_tokens();
         let cost = if no_cost {
             0.0
         } else {
             r.cost_usd.unwrap_or(0.0)
         };
-
         let client_id = r.provider.to_string();
         let client_entry = client_map
             .entry(client_id.clone())
@@ -195,6 +201,16 @@ pub fn build_bento_data(
         client_entry.cost += cost;
         client_entry.tokens = client_entry.tokens.saturating_add(tok);
         client_entry.requests = client_entry.requests.saturating_add(1);
+    }
+
+    let mut api_map: BTreeMap<String, BreakdownAccum> = BTreeMap::new();
+    for r in scope_records {
+        let tok = r.total_tokens();
+        let cost = if no_cost {
+            0.0
+        } else {
+            r.cost_usd.unwrap_or(0.0)
+        };
 
         let api = provider_name(r);
         let api_entry = api_map
@@ -781,45 +797,77 @@ pub fn render_breakdown(frame: &mut Frame, area: Rect, app: &App, hovered: bool)
         .take(max_rows)
         .enumerate()
         .map(|(idx, item)| {
-            let is_active_filter = !filter_lower.is_empty()
-                && (filter_lower == item.filter_query.to_lowercase()
-                    || filter_lower == item.label.to_lowercase());
-            let name = truncate_str(&item.label, label_w);
-            let filled = ((item.share_pct / 100.0) * (bar_w as f64)).round() as usize;
-            let filled = filled.min(bar_w);
-            let empty = bar_w.saturating_sub(filled);
-            let val_text = if app.no_cost {
-                format_tokens_short(item.tokens)
-            } else {
-                format_cost(item.cost)
-            };
-            let bar_color = breakdown_bar_color(idx);
-            let name_style = if is_active_filter {
-                Style::default()
-                    .fg(theme::yellow())
-                    .bg(theme::bg())
-                    .add_modifier(Modifier::BOLD)
-            } else {
-                theme::text()
-            };
-            Line::from(vec![
-                Span::styled(format!("{name:<label_w$}"), name_style),
-                Span::styled(" ", theme::text_dim()),
-                Span::styled(
-                    "█".repeat(filled),
-                    Style::default().fg(bar_color).bg(theme::bg()),
-                ),
-                Span::styled(
-                    "░".repeat(empty),
-                    Style::default().fg(theme::border_color()).bg(theme::bg()),
-                ),
-                Span::styled(format!(" {:>3.0}%", item.share_pct), theme::text_dim()),
-                Span::styled(format!(" {val_text:>val_w$}"), theme::text_bold()),
-            ])
+            render_breakdown_row(app, idx, item, &filter_lower, label_w, bar_w, val_w)
         })
         .collect();
 
     frame.render_widget(Paragraph::new(lines), inner);
+}
+
+fn render_breakdown_row(
+    app: &App,
+    idx: usize,
+    item: &BreakdownItem,
+    filter_lower: &str,
+    label_w: usize,
+    bar_w: usize,
+    val_w: usize,
+) -> Line<'static> {
+    let is_active_filter = match app.breakdown_mode {
+        BreakdownMode::Clients => {
+            !app.disabled_providers.is_empty() && app.provider_enabled(&item.filter_query)
+        }
+        BreakdownMode::ApiProviders => {
+            !filter_lower.is_empty()
+                && (filter_lower == item.filter_query.to_lowercase()
+                    || filter_lower == item.label.to_lowercase())
+        }
+    };
+    let is_dimmed =
+        app.breakdown_mode == BreakdownMode::Clients && !app.provider_enabled(&item.filter_query);
+    let name = truncate_str(&item.label, label_w);
+    let filled = ((item.share_pct / 100.0) * (bar_w as f64)).round() as usize;
+    let filled = filled.min(bar_w);
+    let empty = bar_w.saturating_sub(filled);
+    let val_text = if app.no_cost {
+        format_tokens_short(item.tokens)
+    } else {
+        format_cost(item.cost)
+    };
+    let bar_color = if is_dimmed {
+        theme::dim()
+    } else {
+        breakdown_bar_color(idx)
+    };
+    let name_style = if is_active_filter {
+        Style::default()
+            .fg(theme::yellow())
+            .bg(theme::bg())
+            .add_modifier(Modifier::BOLD)
+    } else if is_dimmed {
+        theme::text_dim()
+    } else {
+        theme::text()
+    };
+    let val_style = if is_dimmed {
+        theme::text_dim()
+    } else {
+        theme::text_bold()
+    };
+    Line::from(vec![
+        Span::styled(format!("{name:<label_w$}"), name_style),
+        Span::styled(" ", theme::text_dim()),
+        Span::styled(
+            "█".repeat(filled),
+            Style::default().fg(bar_color).bg(theme::bg()),
+        ),
+        Span::styled(
+            "░".repeat(empty),
+            Style::default().fg(theme::border_color()).bg(theme::bg()),
+        ),
+        Span::styled(format!(" {:>3.0}%", item.share_pct), theme::text_dim()),
+        Span::styled(format!(" {val_text:>val_w$}"), val_style),
+    ])
 }
 
 fn active_breakdown_items(app: &App) -> &[BreakdownItem] {
@@ -854,11 +902,10 @@ pub(crate) fn breakdown_hit(area: Rect, app: &App, col: u16, row: u16) -> Option
         let idx = usize::from(row - inner_top);
         let items = active_breakdown_items(app);
         if let Some(item) = items.get(idx) {
-            let query = match app.breakdown_mode {
-                BreakdownMode::Clients => item.filter_query.clone(),
-                BreakdownMode::ApiProviders => item.label.clone(),
-            };
-            return Some(BentoClick::FilterByText(query));
+            return Some(match app.breakdown_mode {
+                BreakdownMode::Clients => BentoClick::ToggleClientSolo(item.filter_query.clone()),
+                BreakdownMode::ApiProviders => BentoClick::FilterByText(item.label.clone()),
+            });
         }
     }
     None
@@ -1669,6 +1716,8 @@ mod tests {
             TimezoneMode::Utc,
             Scope::Today,
             today,
+            Some(today),
+            today,
             false,
             8.0,
             19_400,
@@ -1727,7 +1776,7 @@ mod tests {
         );
         assert!(matches!(
             breakdown_hit(area, &app, 5, 1),
-            Some(BentoClick::FilterByText(_))
+            Some(BentoClick::ToggleClientSolo(_))
         ));
 
         let vel = Rect::new(0, 0, 58, 10);

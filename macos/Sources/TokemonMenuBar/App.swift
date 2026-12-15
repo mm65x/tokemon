@@ -1,6 +1,10 @@
 import AppKit
 import SwiftUI
 
+enum PreferencesWindow {
+    static let id = "preferences"
+}
+
 @main
 struct TokemonMenuBarApp: App {
     @StateObject private var model = AppModel()
@@ -19,5 +23,11 @@ struct TokemonMenuBarApp: App {
                 }
         }
         .menuBarExtraStyle(.window)
+
+        Window("Tokemon Preferences", id: PreferencesWindow.id) {
+            PreferencesView(model: model)
+        }
+        .windowResizability(.contentSize)
+        .defaultPosition(.center)
     }
 }

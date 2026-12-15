@@ -2,19 +2,30 @@ import Foundation
 
 public enum UsageFormatting {
     public static func formatCost(_ cost: Double) -> String {
-        let safe = cost.isFinite ? cost : 0
+        let safe = cost.isFinite ? max(0, cost) : 0
+        let rounded4 = (safe * 10_000).rounded() / 10_000
+        if rounded4 == 0 {
+            return "$0.00"
+        }
+        if rounded4 < 0.01 {
+            return String(format: "$%.4f", locale: posixLocale, rounded4)
+        }
         return String(format: "$%.2f", locale: posixLocale, safe)
     }
 
     public static func formatCompactCost(_ cost: Double) -> String {
         let safe = cost.isFinite ? max(0, cost) : 0
-        if safe == 0 {
+        let rounded4 = (safe * 10_000).rounded() / 10_000
+        if rounded4 == 0 {
             return "$0"
         }
-        if safe < 10 {
+        if rounded4 < 0.01 {
+            return String(format: "$%.4f", locale: posixLocale, rounded4)
+        }
+        if safe < 9.995 {
             return String(format: "$%.2f", locale: posixLocale, safe)
         }
-        if safe < 1_000 {
+        if safe < 999.5 {
             return String(format: "$%.0f", locale: posixLocale, safe)
         }
         return String(format: "$%.1fK", locale: posixLocale, safe / 1_000)
@@ -57,7 +68,35 @@ public enum UsageFormatting {
         return result
     }
 
-    private static let posixLocale = Locale(identifier: "en_US_POSIX")
+    public static func formatCompactDateLabel(date: String, fallbackLabel: String) -> String {
+        let parts = date.split(separator: "-")
+        if parts.count == 3,
+           parts[0].count == 4,
+           let month = Int(parts[1]),
+           (1...12).contains(month),
+           let day = Int(parts[2]),
+           (1...31).contains(day)
+        {
+            return "\(shortMonthNames[month - 1]) \(day)"
+        }
+        if parts.count == 2,
+           parts[0].count == 4,
+           let year = Int(parts[0]),
+           let month = Int(parts[1]),
+           (1...12).contains(month)
+        {
+            return String(format: "%@ '%02d", locale: posixLocale, shortMonthNames[month - 1], year % 100)
+        }
+        let trimmedFallback = fallbackLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmedFallback.isEmpty ? date : trimmedFallback
+    }
+
+    static let posixLocale = Locale(identifier: "en_US_POSIX")
+
+    private static let shortMonthNames = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+        "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ]
 }
 
 public enum BudgetSeverity: String, Equatable, Sendable {
@@ -160,7 +199,8 @@ public struct BudgetProgressSummary: Equatable, Sendable {
     }
 
     public var formattedLabel: String {
-        let pct = String(format: "%.0f%%", locale: Locale(identifier: "en_US_POSIX"), actualPercent.rounded())
+        let safePercent = actualPercent.isFinite ? max(0, actualPercent) : 0
+        let pct = String(format: "%.0f%%", locale: UsageFormatting.posixLocale, safePercent.rounded())
         return "\(UsageFormatting.formatCost(spent)) / \(UsageFormatting.formatCost(limit)) (\(pct))"
     }
 }
@@ -175,6 +215,7 @@ public struct PopoverAnalytics: Equatable, Sendable {
     public let budgetProgress: BudgetProgressSummary?
     public let copySummaryText: String
     public let costAvailable: Bool
+    public let usesCostPrimary: Bool
 
     public init(
         topModels: [ModelShareItem],
@@ -182,7 +223,8 @@ public struct PopoverAnalytics: Equatable, Sendable {
         trendPoints: [TrendBarPoint],
         budgetProgress: BudgetProgressSummary?,
         copySummaryText: String,
-        costAvailable: Bool
+        costAvailable: Bool,
+        usesCostPrimary: Bool? = nil
     ) {
         self.topModels = topModels
         self.cacheHitRate = cacheHitRate
@@ -190,6 +232,7 @@ public struct PopoverAnalytics: Equatable, Sendable {
         self.budgetProgress = budgetProgress
         self.copySummaryText = copySummaryText
         self.costAvailable = costAvailable
+        self.usesCostPrimary = usesCostPrimary ?? costAvailable
     }
 
     public var formattedCacheHitRate: String? {
@@ -199,20 +242,24 @@ public struct PopoverAnalytics: Equatable, Sendable {
     public static func build(
         from report: StatusReport,
         scope: StatusScopeSelection,
+        metric: StatusMetric = .combined,
         budgetThresholdUSD: Double?
     ) -> PopoverAnalytics {
         let costAvailable = report.capabilities.cost
-        let topModels = computeTopModels(from: report.summaries, costAvailable: costAvailable)
+        let useCost = costAvailable && metric != .tokens
+        let topModels = computeTopModels(from: report.summaries, costAvailable: costAvailable, metric: metric)
         let cacheHitRate = computeCacheHitRate(from: report.summaries)
-        let trendPoints = computeTrendPoints(from: report.summaries, costAvailable: costAvailable)
+        let trendPoints = computeTrendPoints(from: report.summaries, costAvailable: costAvailable, metric: metric)
+        let scopedBudget = scope == .allTime ? nil : budgetThresholdUSD
         let budgetProgress = computeBudgetProgress(
             spent: report.totalCost,
-            budgetThresholdUSD: budgetThresholdUSD,
+            budgetThresholdUSD: scopedBudget,
             costAvailable: costAvailable
         )
         let copySummaryText = buildCopySummary(
             report: report,
             scope: scope,
+            metric: metric,
             cacheHitRate: cacheHitRate,
             topModels: topModels
         )
@@ -223,13 +270,15 @@ public struct PopoverAnalytics: Equatable, Sendable {
             trendPoints: trendPoints,
             budgetProgress: budgetProgress,
             copySummaryText: copySummaryText,
-            costAvailable: costAvailable
+            costAvailable: costAvailable,
+            usesCostPrimary: useCost
         )
     }
 
     public static func computeTopModels(
         from summaries: [PeriodSummary],
         costAvailable: Bool,
+        metric: StatusMetric = .combined,
         limit: Int = maxTopModels
     ) -> [ModelShareItem] {
         struct ModelKey: Hashable {
@@ -262,11 +311,12 @@ public struct PopoverAnalytics: Equatable, Sendable {
 
         guard !aggregates.isEmpty else { return [] }
 
+        let useCost = costAvailable && metric != .tokens
         let totalCost = aggregates.values.reduce(0.0) { $0 + $1.cost }
         let totalTokens = aggregates.values.reduce(UInt64(0)) { $0 &+ $1.tokens }
 
         let sorted = aggregates.sorted { lhs, rhs in
-            if costAvailable {
+            if useCost {
                 if lhs.value.cost != rhs.value.cost {
                     return lhs.value.cost > rhs.value.cost
                 }
@@ -277,16 +327,27 @@ public struct PopoverAnalytics: Equatable, Sendable {
                 if lhs.value.tokens != rhs.value.tokens {
                     return lhs.value.tokens > rhs.value.tokens
                 }
+                if costAvailable, lhs.value.cost != rhs.value.cost {
+                    return lhs.value.cost > rhs.value.cost
+                }
+            }
+            let nameOrder = lhs.key.displayName.localizedCaseInsensitiveCompare(rhs.key.displayName)
+            if nameOrder != .orderedSame {
+                return nameOrder == .orderedAscending
             }
             if lhs.key.displayName != rhs.key.displayName {
-                return lhs.key.displayName.localizedCaseInsensitiveCompare(rhs.key.displayName) == .orderedAscending
+                return lhs.key.displayName < rhs.key.displayName
             }
-            return lhs.key.provider.localizedCaseInsensitiveCompare(rhs.key.provider) == .orderedAscending
+            let providerOrder = lhs.key.provider.localizedCaseInsensitiveCompare(rhs.key.provider)
+            if providerOrder != .orderedSame {
+                return providerOrder == .orderedAscending
+            }
+            return lhs.key.provider < rhs.key.provider
         }
 
         return sorted.prefix(max(0, limit)).map { key, aggregate in
             let rawShare: Double
-            if costAvailable, totalCost > 0 {
+            if useCost, totalCost > 0 {
                 rawShare = aggregate.cost / totalCost
             } else if totalTokens > 0 {
                 rawShare = Double(aggregate.tokens) / Double(totalTokens)
@@ -332,12 +393,15 @@ public struct PopoverAnalytics: Equatable, Sendable {
     public static func computeTrendPoints(
         from summaries: [PeriodSummary],
         costAvailable: Bool,
+        metric: StatusMetric = .combined,
         maxBuckets: Int = maxTrendBuckets
     ) -> [TrendBarPoint] {
         guard !summaries.isEmpty, maxBuckets > 0 else { return [] }
-        let slice = Array(summaries.suffix(maxBuckets))
+        let useCost = costAvailable && metric != .tokens
+        let ordered = summaries.sorted { $0.date < $1.date }
+        let slice = Array(ordered.suffix(maxBuckets))
         let rawValues: [Double] = slice.map { summary in
-            if costAvailable {
+            if useCost {
                 return summary.totalCost.isFinite ? max(0, summary.totalCost) : 0
             }
             return Double(summary.effectiveTotalTokens)
@@ -347,13 +411,17 @@ public struct PopoverAnalytics: Equatable, Sendable {
         return zip(slice.enumerated(), rawValues).map { indexed, value in
             let (offset, summary) = indexed
             let normalized = maxValue > 0 ? min(max(value / maxValue, 0.0), 1.0) : 0.0
-            let formattedValue = costAvailable
+            let formattedValue = useCost
                 ? UsageFormatting.formatCost(value)
                 : UsageFormatting.formatShortTokens(summary.effectiveTotalTokens)
+            let compactLabel = UsageFormatting.formatCompactDateLabel(
+                date: summary.date,
+                fallbackLabel: summary.label
+            )
             return TrendBarPoint(
                 id: "\(offset)-\(summary.date)",
                 date: summary.date,
-                label: summary.label,
+                label: compactLabel,
                 value: value,
                 normalizedHeight: normalized,
                 formattedValue: formattedValue
@@ -373,9 +441,11 @@ public struct PopoverAnalytics: Equatable, Sendable {
         }
 
         let safeSpent = spent.isFinite ? max(0, spent) : 0
-        let ratio = safeSpent / limit
-        let clampedFraction = min(max(ratio, 0.0), 1.0)
-        let actualPercent = ratio * 100.0
+        let rawRatio = safeSpent / limit
+        let safeRatio = rawRatio.isFinite ? max(0, rawRatio) : 0
+        let clampedFraction = min(safeRatio, 1.0)
+        let rawPercent = safeRatio * 100.0
+        let actualPercent = rawPercent.isFinite ? rawPercent : 0
         let severity = BudgetSeverity.evaluate(spent: safeSpent, limit: limit)
 
         return BudgetProgressSummary(
@@ -390,6 +460,7 @@ public struct PopoverAnalytics: Equatable, Sendable {
     public static func buildCopySummary(
         report: StatusReport,
         scope: StatusScopeSelection,
+        metric: StatusMetric = .combined,
         cacheHitRate: Double?,
         topModels: [ModelShareItem]
     ) -> String {
@@ -408,14 +479,19 @@ public struct PopoverAnalytics: Equatable, Sendable {
         }
         lines.append(metricSegments.joined(separator: " · "))
 
+        let useCost = report.capabilities.cost && metric != .tokens
         let previewModels = Array(topModels.prefix(3))
         if !previewModels.isEmpty {
             lines.append("Top models:")
             for item in previewModels {
                 let providerSuffix = item.provider.isEmpty ? "" : " (\(item.provider))"
-                if report.capabilities.cost {
+                if useCost {
                     lines.append(
                         "- \(item.displayName)\(providerSuffix): \(item.formattedCost) (\(item.formattedSharePercent), \(item.formattedTokens))"
+                    )
+                } else if report.capabilities.cost {
+                    lines.append(
+                        "- \(item.displayName)\(providerSuffix): \(item.formattedTokens) (\(item.formattedSharePercent), \(item.formattedCost))"
                     )
                 } else {
                     lines.append(

@@ -273,4 +273,179 @@ final class PopoverAnalyticsTests: XCTestCase {
         XCTAssertFalse(analytics.copySummaryText.contains("Cache hit:"))
         XCTAssertFalse(analytics.copySummaryText.contains("Top models:"))
     }
+
+    func testTopModelsComparatorMaintainsStrictWeakOrderingOnCaseCollidingNames() {
+        let collidingPairs: [(String, String)] = [
+            ("a", "z"),
+            ("A", "a"),
+            ("a", "b"),
+            ("A", "Z"),
+            ("a", "A"),
+        ]
+        let permutations: [[(String, String)]] = [
+            collidingPairs,
+            collidingPairs.reversed(),
+            [("a", "b"), ("a", "z"), ("A", "Z"), ("A", "a"), ("a", "A")],
+            [("A", "Z"), ("a", "A"), ("a", "z"), ("a", "b"), ("A", "a")],
+        ]
+
+        let expectedIds = permutations.map { pairs -> [String] in
+            let models = pairs.map { name, provider in
+                ModelUsage(model: name, provider: provider, inputTokens: 100, costUSD: 1.0)
+            }
+            let summary = PeriodSummary(date: "2026-08-12", label: "Aug 12", models: models)
+            return PopoverAnalytics.computeTopModels(from: [summary], costAvailable: true, limit: 10).map(\.id)
+        }
+
+        XCTAssertEqual(expectedIds[0], ["a::A", "Z::A", "A::a", "b::a", "z::a"])
+        for ids in expectedIds.dropFirst() {
+            XCTAssertEqual(ids, expectedIds[0])
+        }
+    }
+
+    func testTokensMetricRanksModelsComputesSharesAndPlotsTrendByTokensEvenWhenCostIsAvailable() {
+        let day1 = PeriodSummary(
+            date: "2026-08-10",
+            label: "Aug 10",
+            models: [
+                ModelUsage(model: "expensive-small", provider: "anthropic", inputTokens: 100, outputTokens: 100, costUSD: 50.0),
+                ModelUsage(model: "cheap-huge", provider: "openai", inputTokens: 800, outputTokens: 200, costUSD: 1.0),
+            ],
+            totalInput: 900,
+            totalOutput: 300,
+            totalCost: 51.0,
+            totalRequests: 10
+        )
+        let day2 = PeriodSummary(
+            date: "2026-08-11",
+            label: "Aug 11",
+            models: [
+                ModelUsage(model: "cheap-huge", provider: "openai", inputTokens: 2000, outputTokens: 1000, costUSD: 2.0),
+            ],
+            totalInput: 2000,
+            totalOutput: 1000,
+            totalCost: 2.0,
+            totalRequests: 5
+        )
+        let report = StatusReport(
+            schemaVersion: 1,
+            generatedAt: "2026-08-11T15:00:00Z",
+            state: "populated",
+            scope: StatusScope(frequency: "daily", since: "2026-08-10", until: "2026-08-11"),
+            providers: ["anthropic", "openai"],
+            summaries: [day1, day2],
+            totalCost: 53.0,
+            totalTokens: 4_200,
+            totalRequests: 15,
+            capabilities: StatusCapabilities(cost: true)
+        )
+
+        let tokenAnalytics = PopoverAnalytics.build(
+            from: report,
+            scope: .week,
+            metric: .tokens,
+            budgetThresholdUSD: 100
+        )
+        XCTAssertTrue(tokenAnalytics.costAvailable)
+        XCTAssertFalse(tokenAnalytics.usesCostPrimary)
+        XCTAssertEqual(tokenAnalytics.topModels.map(\.displayName), ["cheap-huge", "expensive-small"])
+        XCTAssertEqual(tokenAnalytics.topModels[0].share, 4000.0 / 4200.0, accuracy: 0.0001)
+        XCTAssertEqual(tokenAnalytics.topModels[1].share, 200.0 / 4200.0, accuracy: 0.0001)
+
+        // Day 2 has 3000 tokens vs Day 1's 1200 tokens, even though Day 1 cost $51 vs $2.
+        XCTAssertEqual(tokenAnalytics.trendPoints.count, 2)
+        XCTAssertEqual(tokenAnalytics.trendPoints[0].normalizedHeight, 1200.0 / 3000.0, accuracy: 0.0001)
+        XCTAssertEqual(tokenAnalytics.trendPoints[0].formattedValue, "1.2K")
+        XCTAssertEqual(tokenAnalytics.trendPoints[1].normalizedHeight, 1.0, accuracy: 0.0001)
+        XCTAssertEqual(tokenAnalytics.trendPoints[1].formattedValue, "3.0K")
+
+        let costAnalytics = PopoverAnalytics.build(
+            from: report,
+            scope: .week,
+            metric: .cost,
+            budgetThresholdUSD: 100
+        )
+        XCTAssertTrue(costAnalytics.usesCostPrimary)
+        XCTAssertEqual(costAnalytics.topModels.map(\.displayName), ["expensive-small", "cheap-huge"])
+        XCTAssertEqual(costAnalytics.trendPoints[0].normalizedHeight, 1.0, accuracy: 0.0001)
+        XCTAssertEqual(costAnalytics.trendPoints[0].formattedValue, "$51.00")
+    }
+
+    func testUsageFormattingHandlesNegativesSubCentValuesAndCompactBoundaries() {
+        XCTAssertEqual(UsageFormatting.formatCost(-5.0), "$0.00")
+        XCTAssertEqual(UsageFormatting.formatCost(.nan), "$0.00")
+        XCTAssertEqual(UsageFormatting.formatCost(.infinity), "$0.00")
+        XCTAssertEqual(UsageFormatting.formatCost(0.0), "$0.00")
+        XCTAssertEqual(UsageFormatting.formatCost(0.0042), "$0.0042")
+        XCTAssertEqual(UsageFormatting.formatCost(0.00999), "$0.01")
+        XCTAssertEqual(UsageFormatting.formatCost(9.999), "$10.00")
+        XCTAssertEqual(UsageFormatting.formatCost(999.6), "$999.60")
+
+        XCTAssertEqual(UsageFormatting.formatCompactCost(-5.0), "$0")
+        XCTAssertEqual(UsageFormatting.formatCompactCost(0.0), "$0")
+        XCTAssertEqual(UsageFormatting.formatCompactCost(0.0042), "$0.0042")
+        XCTAssertEqual(UsageFormatting.formatCompactCost(9.999), "$10")
+        XCTAssertEqual(UsageFormatting.formatCompactCost(999.6), "$1.0K")
+    }
+
+    func testTrendPointsSortSummariesByDateAndFormatCompactLabels() {
+        let unsorted = [
+            PeriodSummary(date: "2026-08-12", label: "2026-08-12 to 2026-08-18", totalCost: 30),
+            PeriodSummary(date: "2026-08-10", label: "2026-08-10 to 2026-08-16", totalCost: 10),
+            PeriodSummary(date: "2026-08-11", label: "2026-08-11", totalCost: 20),
+        ]
+        let dailyPoints = PopoverAnalytics.computeTrendPoints(from: unsorted, costAvailable: true)
+        XCTAssertEqual(dailyPoints.map(\.date), ["2026-08-10", "2026-08-11", "2026-08-12"])
+        XCTAssertEqual(dailyPoints.map(\.label), ["Aug 10", "Aug 11", "Aug 12"])
+
+        let monthly = [
+            PeriodSummary(date: "2026-08", label: "2026-08", totalCost: 120),
+            PeriodSummary(date: "2026-01", label: "2026-01", totalCost: 40),
+        ]
+        let monthlyPoints = PopoverAnalytics.computeTrendPoints(from: monthly, costAvailable: true)
+        XCTAssertEqual(monthlyPoints.map(\.date), ["2026-01", "2026-08"])
+        XCTAssertEqual(monthlyPoints.map(\.label), ["Jan '26", "Aug '26"])
+    }
+
+    func testAllTimeScopeSuppressesBudgetProgressEvenWhenCostAndThresholdArePresent() {
+        let report = StatusReport(
+            schemaVersion: 1,
+            generatedAt: "2026-08-12T15:30:00Z",
+            state: "populated",
+            scope: StatusScope(frequency: "monthly"),
+            providers: ["anthropic"],
+            summaries: [],
+            totalCost: 842.0,
+            totalTokens: 10_000_000,
+            totalRequests: 500,
+            capabilities: StatusCapabilities(cost: true)
+        )
+
+        let analytics = PopoverAnalytics.build(
+            from: report,
+            scope: .allTime,
+            budgetThresholdUSD: 50
+        )
+        XCTAssertNil(analytics.budgetProgress)
+    }
+
+    func testBudgetProgressLabelGuardsNonFiniteActualPercent() {
+        let infinite = BudgetProgressSummary(
+            spent: 10,
+            limit: 50,
+            fraction: 1.0,
+            actualPercent: .infinity,
+            severity: .critical
+        )
+        XCTAssertEqual(infinite.formattedLabel, "$10.00 / $50.00 (0%)")
+
+        let nanSummary = BudgetProgressSummary(
+            spent: 10,
+            limit: 50,
+            fraction: 0.0,
+            actualPercent: .nan,
+            severity: .normal
+        )
+        XCTAssertEqual(nanSummary.formattedLabel, "$10.00 / $50.00 (0%)")
+    }
 }

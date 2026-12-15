@@ -3,6 +3,7 @@ import SwiftUI
 
 struct MenuContentView: View {
     @ObservedObject var model: AppModel
+    @Environment(\.openWindow) private var openWindow
     @State private var dashboardError: String?
     @State private var copiedFeedback = false
     @State private var copiedResetTask: Task<Void, Never>?
@@ -39,7 +40,7 @@ struct MenuContentView: View {
             }
 
             if let models = analytics?.topModels, !models.isEmpty {
-                topModelsSection(models, costAvailable: analytics?.costAvailable ?? false)
+                topModelsSection(models, usesCostPrimary: analytics?.usesCostPrimary ?? false)
             }
 
             if let trendPoints = analytics?.trendPoints, trendPoints.count > 1 {
@@ -67,11 +68,10 @@ struct MenuContentView: View {
         }
         .padding(14)
         .frame(minWidth: 320, idealWidth: 344)
-        .sheet(isPresented: $model.showingPreferences) {
-            PreferencesView(model: model)
-        }
         .onDisappear {
             copiedResetTask?.cancel()
+            copiedResetTask = nil
+            copiedFeedback = false
         }
     }
 
@@ -85,7 +85,7 @@ struct MenuContentView: View {
                         .lineLimit(1)
                         .minimumScaleFactor(0.8)
 
-                    Text("\(model.preferences.scope.label) · \(model.providerLabel) · \(model.updatedLabel)")
+                    Text("\(model.displayScope.label) · \(model.providerLabel) · \(model.updatedLabel)")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
@@ -109,7 +109,7 @@ struct MenuContentView: View {
                         statPill(text: "\(cacheLabel) cache")
                     }
 
-                    if model.preferences.metric != .tokens, report.capabilities.cost {
+                    if model.preferences.metric == .cost, report.capabilities.cost {
                         statPill(text: UsageFormatting.formatShortTokens(report.totalTokens))
                     } else if model.preferences.metric == .tokens, report.capabilities.cost {
                         statPill(text: UsageFormatting.formatCost(report.totalCost))
@@ -166,7 +166,7 @@ struct MenuContentView: View {
     private func budgetSection(_ budget: BudgetProgressSummary) -> some View {
         VStack(alignment: .leading, spacing: 5) {
             HStack {
-                Text("Budget")
+                Text(model.displayScope.budgetLabel ?? "Budget")
                     .font(.caption.weight(.medium))
                     .foregroundStyle(.secondary)
                 Spacer()
@@ -184,7 +184,7 @@ struct MenuContentView: View {
                         .fill(budgetBarColor(for: budget.severity))
                         .frame(
                             width: budget.fraction > 0
-                                ? max(5, proxy.size.width * CGFloat(budget.fraction))
+                                ? min(proxy.size.width, max(5, proxy.size.width * CGFloat(budget.fraction)))
                                 : 0
                         )
                 }
@@ -193,8 +193,15 @@ struct MenuContentView: View {
         }
     }
 
-    private func topModelsSection(_ models: [ModelShareItem], costAvailable: Bool) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
+    private func topModelsSection(_ models: [ModelShareItem], usesCostPrimary: Bool) -> some View {
+        let duplicateNames = Set(
+            Dictionary(grouping: models, by: \.displayName)
+                .filter { $0.value.count > 1 }
+                .keys
+        )
+        let hasMultipleProviders = Set(models.map(\.provider).filter { !$0.isEmpty }).count > 1
+
+        return VStack(alignment: .leading, spacing: 6) {
             Text("Top models")
                 .font(.caption.weight(.medium))
                 .foregroundStyle(.secondary)
@@ -208,6 +215,15 @@ struct MenuContentView: View {
                                 .lineLimit(1)
                                 .truncationMode(.middle)
 
+                            if !item.provider.isEmpty,
+                               duplicateNames.contains(item.displayName) || hasMultipleProviders
+                            {
+                                Text(item.provider)
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+
                             Spacer(minLength: 4)
 
                             Text(item.formattedSharePercent)
@@ -215,7 +231,7 @@ struct MenuContentView: View {
                                 .monospacedDigit()
                                 .foregroundStyle(.secondary)
 
-                            Text(modelPrimaryMetric(item, costAvailable: costAvailable))
+                            Text(modelPrimaryMetric(item, usesCostPrimary: usesCostPrimary))
                                 .font(.caption.weight(.medium))
                                 .monospacedDigit()
                         }
@@ -228,7 +244,7 @@ struct MenuContentView: View {
                                     .fill(accentFillColor)
                                     .frame(
                                         width: item.share > 0
-                                            ? max(4, proxy.size.width * CGFloat(item.share))
+                                            ? min(proxy.size.width, max(4, proxy.size.width * CGFloat(item.share)))
                                             : 0
                                     )
                             }
@@ -331,7 +347,8 @@ struct MenuContentView: View {
                 .controlSize(.small)
 
                 Button {
-                    model.showingPreferences = true
+                    openWindow(id: PreferencesWindow.id)
+                    NSApp.activate(ignoringOtherApps: true)
                 } label: {
                     Label("Preferences…", systemImage: "gearshape")
                         .frame(maxWidth: .infinity)
@@ -387,11 +404,8 @@ struct MenuContentView: View {
         }
     }
 
-    private func modelPrimaryMetric(_ item: ModelShareItem, costAvailable: Bool) -> String {
-        if costAvailable, model.preferences.metric != .tokens {
-            return item.formattedCost
-        }
-        return item.formattedTokens
+    private func modelPrimaryMetric(_ item: ModelShareItem, usesCostPrimary: Bool) -> String {
+        usesCostPrimary ? item.formattedCost : item.formattedTokens
     }
 
     private var metricBinding: Binding<StatusMetric> {
@@ -427,6 +441,7 @@ struct MenuContentView: View {
             try? await Task.sleep(nanoseconds: 1_500_000_000)
             guard !Task.isCancelled else { return }
             copiedFeedback = false
+            copiedResetTask = nil
         }
     }
 

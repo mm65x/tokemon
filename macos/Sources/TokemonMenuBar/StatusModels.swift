@@ -248,6 +248,15 @@ public enum StatusScopeSelection: String, CaseIterable, Identifiable, Codable, S
         case .allTime: "All"
         }
     }
+
+    public var budgetLabel: String? {
+        switch self {
+        case .today: "Daily budget"
+        case .week: "Weekly budget"
+        case .month: "Monthly budget"
+        case .allTime: nil
+        }
+    }
 }
 
 public enum StatusDecoder {

@@ -2,18 +2,118 @@ name: Release
 
 on:
   push:
+    branches:
+      - master
     tags:
       - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Optional existing tag (e.g. v0.8.0) to release or sync Homebrew for"
+        required: false
+        type: string
+      homebrew_only:
+        description: "Only update mm65x/homebrew-tap from an existing GitHub Release's SHA256SUMS.txt"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  resolve:
+    name: Resolve Release Target
+    runs-on: ubuntu-latest
+    outputs:
+      should_release: ${{ steps.resolve.outputs.should_release }}
+      homebrew_only: ${{ steps.resolve.outputs.homebrew_only }}
+      tag: ${{ steps.resolve.outputs.tag }}
+      version: ${{ steps.resolve.outputs.version }}
+      create_tag: ${{ steps.resolve.outputs.create_tag }}
+      is_prerelease: ${{ steps.resolve.outputs.is_prerelease }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Determine release metadata
+        id: resolve
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_HOMEBREW_ONLY: ${{ inputs.homebrew_only }}
+        run: |
+          CARGO_VER="$(python3 -c 'import re; text = open("Cargo.toml", encoding="utf-8").read(); m = re.search(r"(?m)^version\s*=\s*\"([^\"]+)\"", text); assert m; print(m.group(1))')"
+          if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
+            TAG="${INPUT_TAG:-v${CARGO_VER}}"
+            TAG_VER="${TAG#v}"
+            IS_PRE="false"
+            if [[ "$TAG_VER" == *-* ]]; then
+              IS_PRE="true"
+            fi
+            CREATE_TAG="false"
+            if ! git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
+              CREATE_TAG="true"
+            fi
+            HB_ONLY="false"
+            if [[ "${INPUT_HOMEBREW_ONLY}" == "true" ]]; then
+              HB_ONLY="true"
+            fi
+            echo "should_release=true" >> "$GITHUB_OUTPUT"
+            echo "homebrew_only=$HB_ONLY" >> "$GITHUB_OUTPUT"
+            echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+            echo "version=$TAG_VER" >> "$GITHUB_OUTPUT"
+            echo "create_tag=$CREATE_TAG" >> "$GITHUB_OUTPUT"
+            echo "is_prerelease=$IS_PRE" >> "$GITHUB_OUTPUT"
+            echo "Manual dispatch for $TAG (homebrew_only=$HB_ONLY, create_tag=$CREATE_TAG, prerelease=$IS_PRE)"
+          elif [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            TAG="${GITHUB_REF_NAME}"
+            TAG_VER="${TAG#v}"
+            IS_PRE="false"
+            if [[ "$TAG_VER" == *-* ]]; then
+              IS_PRE="true"
+            fi
+            echo "should_release=true" >> "$GITHUB_OUTPUT"
+            echo "homebrew_only=false" >> "$GITHUB_OUTPUT"
+            echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+            echo "version=$TAG_VER" >> "$GITHUB_OUTPUT"
+            echo "create_tag=false" >> "$GITHUB_OUTPUT"
+            echo "is_prerelease=$IS_PRE" >> "$GITHUB_OUTPUT"
+            echo "Triggered by tag $TAG (prerelease=$IS_PRE)"
+          else
+            if [[ ! "$CARGO_VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              echo "Cargo.toml version '$CARGO_VER' is not a stable X.Y.Z semver; skipping automatic master release."
+              echo "should_release=false" >> "$GITHUB_OUTPUT"
+              echo "homebrew_only=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            TAG="v${CARGO_VER}"
+            if git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
+              echo "Tag ${TAG} already exists; skipping automatic master release."
+              echo "should_release=false" >> "$GITHUB_OUTPUT"
+              echo "homebrew_only=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            echo "should_release=true" >> "$GITHUB_OUTPUT"
+            echo "homebrew_only=false" >> "$GITHUB_OUTPUT"
+            echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+            echo "version=$CARGO_VER" >> "$GITHUB_OUTPUT"
+            echo "create_tag=true" >> "$GITHUB_OUTPUT"
+            echo "is_prerelease=false" >> "$GITHUB_OUTPUT"
+            echo "Detected new version $CARGO_VER on master; will tag and release $TAG."
+          fi
+
   verify:
     name: Verify Release
+    needs: resolve
+    if: needs.resolve.outputs.should_release == 'true' && needs.resolve.outputs.homebrew_only != 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -27,8 +127,10 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       - name: Verify tag matches Cargo.toml version
+        env:
+          RELEASE_TAG: ${{ needs.resolve.outputs.tag }}
         run: |
-          TAG="${GITHUB_REF_NAME}"
+          TAG="${RELEASE_TAG}"
           CARGO_VER="$(python3 -c 'import re; text = open("Cargo.toml", encoding="utf-8").read(); m = re.search(r"(?m)^version\s*=\s*\"([^\"]+)\"", text); assert m; print(m.group(1))')"
           TAG_VER="${TAG#v}"
           if [[ "$TAG_VER" == *-* ]]; then
@@ -54,12 +156,13 @@ jobs:
         run: cargo test
 
       - name: Publish dry-run
-        if: ${{ !contains(github.ref_name, '-') }}
+        if: needs.resolve.outputs.is_prerelease != 'true'
         run: cargo publish --dry-run
 
   build:
     name: Build (${{ matrix.label }})
-    needs: verify
+    needs: [resolve, verify]
+    if: needs.resolve.outputs.should_release == 'true' && needs.resolve.outputs.homebrew_only != 'true'
     runs-on: ${{ matrix.os }}
     strategy:
       matrix:
@@ -125,10 +228,13 @@ jobs:
 
   release:
     name: Release
-    needs: build
+    needs: [resolve, build]
+    if: needs.resolve.outputs.should_release == 'true' && needs.resolve.outputs.homebrew_only != 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - uses: actions/download-artifact@v4
         with:
@@ -139,37 +245,212 @@ jobs:
         run: |
           cd artifacts
           sha256sum tokemon-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tokemon-checksums
+          path: artifacts/SHA256SUMS.txt
+          if-no-files-found: error
+
+      - name: Create and push release tag
+        if: needs.resolve.outputs.create_tag == 'true'
+        env:
+          RELEASE_TAG: ${{ needs.resolve.outputs.tag }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if ! git rev-parse -q --verify "refs/tags/${RELEASE_TAG}" >/dev/null; then
+            git tag -a "${RELEASE_TAG}" -m "Release ${RELEASE_TAG}" "${GITHUB_SHA}"
+            git push origin "refs/tags/${RELEASE_TAG}"
+          fi
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ needs.resolve.outputs.tag }}
           generate_release_notes: true
-          prerelease: ${{ contains(github.ref_name, '-') }}
+          prerelease: ${{ needs.resolve.outputs.is_prerelease == 'true' }}
           files: artifacts/*
 
   publish:
     name: Publish to crates.io
-    needs: [verify, build]
-    if: ${{ !contains(github.ref_name, '-') }}
+    needs: [resolve, verify, build]
+    if: needs.resolve.outputs.should_release == 'true' && needs.resolve.outputs.homebrew_only != 'true' && needs.resolve.outputs.is_prerelease != 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - run: cargo publish
+      - name: Publish crate if not already on crates.io
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+          RELEASE_VERSION: ${{ needs.resolve.outputs.version }}
+        run: |
+          status="$(curl -s -o /dev/null -w '%{http_code}' -A 'tokemon-release-ci' "https://crates.io/api/v1/crates/tokemon/${RELEASE_VERSION}")"
+          if [[ "$status" == "200" ]]; then
+            echo "tokemon ${RELEASE_VERSION} is already published on crates.io; skipping."
+            exit 0
+          fi
+          cargo publish
 
   homebrew:
     name: Update Homebrew tap
-    needs: release
-    if: ${{ !contains(github.ref_name, '-') }}
+    needs: [resolve, release]
+    if: always() && needs.resolve.result == 'success' && needs.resolve.outputs.should_release == 'true' && needs.resolve.outputs.is_prerelease != 'true' && (needs.release.result == 'success' || needs.resolve.outputs.homebrew_only == 'true')
     runs-on: ubuntu-latest
     steps:
-      - name: Update Homebrew formula
-        uses: mislav/bump-homebrew-formula-action@v3
+      - name: Download checksums artifact
+        if: needs.resolve.outputs.homebrew_only != 'true'
+        uses: actions/download-artifact@v4
         with:
-          formula-name: tokemon
-          homebrew-tap: mm65x/homebrew-tap
-          download-url: https://github.com/mm65x/tokemon/archive/refs/tags/${{ github.ref_name }}.tar.gz
+          name: tokemon-checksums
+          path: checksums
+
+      - name: Download SHA256SUMS.txt from GitHub Release
+        if: needs.resolve.outputs.homebrew_only == 'true'
         env:
-          COMMITTER_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          RELEASE_TAG: ${{ needs.resolve.outputs.tag }}
+        run: |
+          mkdir -p checksums
+          curl -fsSL "https://github.com/mm65x/tokemon/releases/download/${RELEASE_TAG}/SHA256SUMS.txt" -o checksums/SHA256SUMS.txt
+          cat checksums/SHA256SUMS.txt
+
+      - name: Generate and validate Formula/tokemon.rb
+        env:
+          RELEASE_TAG: ${{ needs.resolve.outputs.tag }}
+          RELEASE_VERSION: ${{ needs.resolve.outputs.version }}
+        run: |
+          python3 - <<'PY'
+          import os, pathlib, textwrap
+
+          tag = os.environ["RELEASE_TAG"]
+          ver = os.environ["RELEASE_VERSION"]
+          sums = {}
+          for line in pathlib.Path("checksums/SHA256SUMS.txt").read_text(encoding="utf-8").splitlines():
+              parts = line.split()
+              if len(parts) >= 2:
+                  sums[parts[1].lstrip("*")] = parts[0]
+
+          required = [
+              "tokemon-aarch64-apple-darwin.tar.gz",
+              "tokemon-x86_64-apple-darwin.tar.gz",
+              "tokemon-aarch64-unknown-linux-gnu.tar.gz",
+              "tokemon-x86_64-unknown-linux-gnu.tar.gz",
+          ]
+          for name in required:
+              if name not in sums:
+                  raise SystemExit(f"Missing checksum for {name} in SHA256SUMS.txt")
+
+          base = f"https://github.com/mm65x/tokemon/releases/download/{tag}"
+          formula = textwrap.dedent(f'''\
+            class Tokemon < Formula
+              desc "Unified LLM token usage tracking across all providers"
+              homepage "https://github.com/mm65x/tokemon"
+              version "{ver}"
+              license "MIT"
+
+              on_macos do
+                on_arm do
+                  url "{base}/tokemon-aarch64-apple-darwin.tar.gz"
+                  sha256 "{sums["tokemon-aarch64-apple-darwin.tar.gz"]}"
+                end
+                on_intel do
+                  url "{base}/tokemon-x86_64-apple-darwin.tar.gz"
+                  sha256 "{sums["tokemon-x86_64-apple-darwin.tar.gz"]}"
+                end
+              end
+
+              on_linux do
+                on_arm do
+                  url "{base}/tokemon-aarch64-unknown-linux-gnu.tar.gz"
+                  sha256 "{sums["tokemon-aarch64-unknown-linux-gnu.tar.gz"]}"
+                end
+                on_intel do
+                  url "{base}/tokemon-x86_64-unknown-linux-gnu.tar.gz"
+                  sha256 "{sums["tokemon-x86_64-unknown-linux-gnu.tar.gz"]}"
+                end
+              end
+
+              def install
+                bin.install "tokemon"
+              end
+
+              test do
+                assert_match version.to_s, shell_output("#{{bin}}/tokemon --version")
+              end
+            end
+          ''')
+          pathlib.Path("tokemon.rb").write_text(formula, encoding="utf-8")
+          PY
+          ruby -c tokemon.rb
+          cat tokemon.rb
+
+      - name: Push Formula/tokemon.rb to mm65x/homebrew-tap
+        env:
+          HOMEBREW_TAP_DEPLOY_KEY: ${{ secrets.HOMEBREW_TAP_DEPLOY_KEY }}
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          RELEASE_VERSION: ${{ needs.resolve.outputs.version }}
+        run: |
+          if [[ -n "${HOMEBREW_TAP_DEPLOY_KEY}" ]]; then
+            KEY_FILE="$(mktemp)"
+            KNOWN_HOSTS="$(mktemp)"
+            trap 'rm -f "${KEY_FILE}" "${KNOWN_HOSTS}"' EXIT
+            printf '%s\n' "${HOMEBREW_TAP_DEPLOY_KEY}" > "${KEY_FILE}"
+            chmod 600 "${KEY_FILE}"
+            ssh-keyscan -t ed25519 github.com > "${KNOWN_HOSTS}" 2>/dev/null
+            export GIT_SSH_COMMAND="ssh -i ${KEY_FILE} -o IdentitiesOnly=yes -o UserKnownHostsFile=${KNOWN_HOSTS} -o StrictHostKeyChecking=yes"
+            git clone "git@github.com:mm65x/homebrew-tap.git" tap
+          elif [[ -n "${HOMEBREW_TAP_TOKEN}" ]]; then
+            git clone "https://x-access-token:${HOMEBREW_TAP_TOKEN}@github.com/mm65x/homebrew-tap.git" tap
+          else
+            echo "::error::Neither HOMEBREW_TAP_DEPLOY_KEY nor HOMEBREW_TAP_TOKEN secret is configured." >&2
+            exit 1
+          fi
+
+          mkdir -p tap/Formula
+          cp tokemon.rb tap/Formula/tokemon.rb
+          cd tap
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if git diff --quiet && [[ -z "$(git status --porcelain)" ]]; then
+            echo "Formula/tokemon.rb is already up to date."
+            exit 0
+          fi
+          git add Formula/tokemon.rb
+          git commit -m "tokemon ${RELEASE_VERSION}"
+          git push origin HEAD
+
+  sync-develop:
+    name: Sync master back to develop
+    needs: [resolve, release]
+    if: needs.resolve.outputs.should_release == 'true' && needs.resolve.outputs.homebrew_only != 'true' && needs.resolve.outputs.is_prerelease != 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Merge master into develop and clean up release/next
+        env:
+          RELEASE_TAG: ${{ needs.resolve.outputs.tag }}
+        run: |
+          git fetch origin master develop --prune
+          if git merge-base --is-ancestor origin/master origin/develop; then
+            echo "origin/develop already contains origin/master; nothing to sync."
+            exit 0
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -B develop origin/develop
+          if git merge --no-ff origin/master -m "chore(release): sync master (${RELEASE_TAG}) into develop"; then
+            git push origin develop
+          else
+            git merge --abort || true
+            echo "::warning::Could not auto-merge origin/master into develop cleanly due to conflicts; please sync develop manually."
+          fi
+
+          # Clean up rolling release/next branch if it matches or was merged
+          if git ls-remote --exit-code --heads origin release/next >/dev/null 2>&1; then
+            git push origin --delete release/next || true
+          fi

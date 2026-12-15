@@ -1,5 +1,25 @@
 import Foundation
 
+public enum MenuBarDisplayStyle: String, CaseIterable, Identifiable, Codable, Sendable {
+    case text
+    case iconAndText
+    case compact
+    case badge
+    case trafficLight
+
+    public var id: String { rawValue }
+
+    public var label: String {
+        switch self {
+        case .text: "Text"
+        case .iconAndText: "Icon & Text"
+        case .compact: "Compact"
+        case .badge: "Badge"
+        case .trafficLight: "Traffic Light"
+        }
+    }
+}
+
 public struct AppPreferences: Equatable, Sendable {
     public static let minimumRefreshInterval: TimeInterval = 5
     public static let maximumRefreshInterval: TimeInterval = 86_400
@@ -9,28 +29,58 @@ public struct AppPreferences: Equatable, Sendable {
     public var scope: StatusScopeSelection
     public var refreshInterval: TimeInterval
     public var providers: [String]
+    public var displayStyle: MenuBarDisplayStyle
+    public var monochrome: Bool
+    public var budgetThresholdUSD: Double?
 
     public init(
         executablePath: String = "",
         metric: StatusMetric = .combined,
         scope: StatusScopeSelection = .today,
         refreshInterval: TimeInterval = 60,
-        providers: [String] = []
+        providers: [String] = [],
+        displayStyle: MenuBarDisplayStyle = .iconAndText,
+        monochrome: Bool = false,
+        budgetThresholdUSD: Double? = nil
     ) {
         self.executablePath = executablePath
         self.metric = metric
         self.scope = scope
         self.refreshInterval = Self.clampedRefreshInterval(refreshInterval)
         self.providers = Self.normalizedProviders(providers)
+        self.displayStyle = displayStyle
+        self.monochrome = monochrome
+        self.budgetThresholdUSD = Self.sanitizedBudgetThreshold(budgetThresholdUSD)
+    }
+
+    public func sanitized() -> AppPreferences {
+        AppPreferences(
+            executablePath: executablePath,
+            metric: metric,
+            scope: scope,
+            refreshInterval: refreshInterval,
+            providers: providers,
+            displayStyle: displayStyle,
+            monochrome: monochrome,
+            budgetThresholdUSD: budgetThresholdUSD
+        )
     }
 
     public static func load(from defaults: UserDefaults = .standard) -> AppPreferences {
-        AppPreferences(
+        let rawBudget: Double? = defaults.object(forKey: Keys.budgetThresholdUSD) as? Double
+            ?? (defaults.object(forKey: Keys.budgetThresholdUSD) as? NSNumber)?.doubleValue
+
+        return AppPreferences(
             executablePath: defaults.string(forKey: Keys.executablePath) ?? "",
             metric: StatusMetric(rawValue: defaults.string(forKey: Keys.metric) ?? "") ?? .combined,
             scope: StatusScopeSelection(rawValue: defaults.string(forKey: Keys.scope) ?? "") ?? .today,
             refreshInterval: defaults.double(forKey: Keys.refreshInterval).nonZeroOr(60),
-            providers: defaults.stringArray(forKey: Keys.providers) ?? []
+            providers: defaults.stringArray(forKey: Keys.providers) ?? [],
+            displayStyle: MenuBarDisplayStyle(
+                rawValue: defaults.string(forKey: Keys.displayStyle) ?? ""
+            ) ?? .iconAndText,
+            monochrome: defaults.bool(forKey: Keys.monochrome),
+            budgetThresholdUSD: rawBudget
         )
     }
 
@@ -38,8 +88,30 @@ public struct AppPreferences: Equatable, Sendable {
         defaults.set(executablePath, forKey: Keys.executablePath)
         defaults.set(metric.rawValue, forKey: Keys.metric)
         defaults.set(scope.rawValue, forKey: Keys.scope)
-        defaults.set(refreshInterval, forKey: Keys.refreshInterval)
+        defaults.set(Self.clampedRefreshInterval(refreshInterval), forKey: Keys.refreshInterval)
         defaults.set(Self.normalizedProviders(providers), forKey: Keys.providers)
+        defaults.set(displayStyle.rawValue, forKey: Keys.displayStyle)
+        defaults.set(monochrome, forKey: Keys.monochrome)
+        if let sanitizedBudget = Self.sanitizedBudgetThreshold(budgetThresholdUSD) {
+            defaults.set(sanitizedBudget, forKey: Keys.budgetThresholdUSD)
+        } else {
+            defaults.removeObject(forKey: Keys.budgetThresholdUSD)
+        }
+    }
+
+    public static func sanitizedBudgetThreshold(_ value: Double?) -> Double? {
+        guard let value, value.isFinite, value > 0 else { return nil }
+        return value
+    }
+
+    public static func parseBudgetThreshold(_ text: String) -> Double? {
+        let trimmed = text
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "$", with: "")
+            .replacingOccurrences(of: ",", with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let value = Double(trimmed) else { return nil }
+        return sanitizedBudgetThreshold(value)
     }
 
     public static func normalizedProviders(_ providers: [String]) -> [String] {
@@ -61,6 +133,9 @@ public struct AppPreferences: Equatable, Sendable {
         static let scope = "tokemonMenuBar.scope"
         static let refreshInterval = "tokemonMenuBar.refreshInterval"
         static let providers = "tokemonMenuBar.providers"
+        static let displayStyle = "tokemonMenuBar.displayStyle"
+        static let monochrome = "tokemonMenuBar.monochrome"
+        static let budgetThresholdUSD = "tokemonMenuBar.budgetThresholdUSD"
     }
 }
 

@@ -13,8 +13,7 @@ struct TokemonMenuBarApp: App {
         MenuBarExtra {
             MenuContentView(model: model)
         } label: {
-            Text(model.menuBarTitle)
-                .monospacedDigit()
+            MenuBarLabelView(content: model.labelContent)
                 .onAppear {
                     model.start()
                 }

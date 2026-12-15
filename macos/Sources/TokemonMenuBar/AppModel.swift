@@ -70,7 +70,11 @@ public final class AppModel: ObservableObject {
         refreshTask = nil
     }
 
-    public func refresh() {
+    public func refresh(force: Bool = false) {
+        if force {
+            refreshTask?.cancel()
+            refreshTask = nil
+        }
         guard refreshTask == nil else { return }
 
         state = .loading
@@ -93,10 +97,46 @@ public final class AppModel: ObservableObject {
     }
 
     public func apply(_ preferences: AppPreferences) {
-        self.preferences = preferences
-        preferences.save(to: defaults)
-        restartTimer()
-        refresh()
+        let sanitized = preferences.sanitized()
+        let previous = self.preferences
+        self.preferences = sanitized
+        sanitized.save(to: defaults)
+
+        if sanitized.refreshInterval != previous.refreshInterval {
+            restartTimer()
+        }
+
+        let queryChanged = sanitized.executablePath != previous.executablePath
+            || sanitized.scope != previous.scope
+            || sanitized.providers != previous.providers
+        let shouldRecover: Bool
+        if report == nil {
+            shouldRecover = true
+        } else if case .failed = state {
+            shouldRecover = true
+        } else {
+            shouldRecover = false
+        }
+
+        if queryChanged {
+            refresh(force: true)
+        } else if shouldRecover {
+            refresh()
+        }
+    }
+
+    public var labelContent: MenuBarLabelContent {
+        MenuBarLabelFormatter.format(report: report, state: state, preferences: preferences)
+    }
+
+    public var analytics: PopoverAnalytics? {
+        report.map {
+            PopoverAnalytics.build(
+                from: $0,
+                scope: preferences.scope,
+                budgetThresholdUSD: preferences.budgetThresholdUSD
+            )
+        }
     }
 
     public var menuBarTitle: String {
@@ -112,14 +152,21 @@ public final class AppModel: ObservableObject {
 
         switch preferences.metric {
         case .tokens:
-            return Self.formatTokens(report.totalTokens)
+            return UsageFormatting.formatTokensWithUnit(report.totalTokens)
         case .cost:
-            return report.capabilities.cost ? Self.formatCost(report.totalCost) : "Cost unavailable"
+            return report.capabilities.cost ? UsageFormatting.formatCost(report.totalCost) : "Cost unavailable"
         case .combined:
-            let tokens = Self.formatTokens(report.totalTokens)
-            let cost = report.capabilities.cost ? Self.formatCost(report.totalCost) : "Cost unavailable"
+            let tokens = UsageFormatting.formatTokensWithUnit(report.totalTokens)
+            let cost = report.capabilities.cost ? UsageFormatting.formatCost(report.totalCost) : "Cost unavailable"
             return "\(tokens) · \(cost)"
         }
+    }
+
+    public var headlineValue: String {
+        guard let report else {
+            return state == .loading ? "Loading…" : "No usage data"
+        }
+        return MenuBarLabelFormatter.headlineText(for: report, metric: preferences.metric)
     }
 
     public var isEmpty: Bool {
@@ -237,23 +284,6 @@ public final class AppModel: ObservableObject {
             return "The configured tokemon executable was not found. Update its path in Preferences."
         }
         return "The configured tokemon path is not executable. Update its path in Preferences."
-    }
-
-    private static func formatTokens(_ tokens: UInt64) -> String {
-        switch tokens {
-        case 1_000_000_000...:
-            String(format: "%.1fB tok", Double(tokens) / 1_000_000_000)
-        case 1_000_000...:
-            String(format: "%.1fM tok", Double(tokens) / 1_000_000)
-        case 1_000...:
-            String(format: "%.1fK tok", Double(tokens) / 1_000)
-        default:
-            "\(tokens) tok"
-        }
-    }
-
-    private static func formatCost(_ cost: Double) -> String {
-        String(format: "$%.2f", cost)
     }
 
     private static func formatDate(_ date: Date) -> String {

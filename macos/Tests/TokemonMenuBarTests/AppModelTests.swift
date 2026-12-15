@@ -98,6 +98,43 @@ final class AppModelTests: XCTestCase {
         )
     }
 
+    func testApplyPresentationOnlyChangesUpdatesAnalyticsWithoutRedundantRefresh() async throws {
+        let runner = RecordingRunner(result: StatusCommandResult(report: report, stderr: ""))
+        let defaults = UserDefaults(suiteName: "TokemonMenuBarTests-\(UUID().uuidString)")!
+        let fixedDate = ISO8601DateFormatter().date(from: "2026-08-12T15:30:00Z")!
+        let model = AppModel(
+            preferences: AppPreferences(metric: .combined, scope: .today),
+            defaults: defaults,
+            runner: runner,
+            clock: { fixedDate }
+        )
+
+        model.refresh()
+        try await waitUntil { model.state == .loaded }
+        XCTAssertEqual(runner.invocationCount, 1)
+
+        var updated = model.preferences
+        updated.displayStyle = .trafficLight
+        updated.monochrome = true
+        updated.budgetThresholdUSD = 0.25
+        updated.metric = .cost
+        model.apply(updated)
+
+        XCTAssertEqual(runner.invocationCount, 1)
+        XCTAssertEqual(model.labelContent.style, .trafficLight)
+        XCTAssertEqual(model.labelContent.severity, .critical)
+        XCTAssertEqual(model.labelContent.indicatorTone, .monochrome)
+        XCTAssertEqual(model.analytics?.budgetProgress?.severity, .critical)
+
+        updated.scope = .month
+        model.apply(updated)
+        try await waitUntil { runner.invocationCount == 2 && model.state == .loaded }
+        XCTAssertEqual(
+            runner.arguments,
+            ["--frequency", "monthly", "--since", "2026-08-01", "--until", "2026-08-12"]
+        )
+    }
+
     private func waitUntil(
         timeout: TimeInterval = 2,
         condition: @escaping @MainActor () -> Bool
@@ -136,6 +173,7 @@ private final class RecordingRunner: StatusRunning, @unchecked Sendable {
     private let lock = NSLock()
     private let result: StatusCommandResult
     private var recordedArguments: [String] = []
+    private var count: Int = 0
     private var failureMessage: String?
 
     init(result: StatusCommandResult) {
@@ -148,6 +186,12 @@ private final class RecordingRunner: StatusRunning, @unchecked Sendable {
         return recordedArguments
     }
 
+    var invocationCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return count
+    }
+
     func fail(with message: String) {
         lock.lock()
         failureMessage = message
@@ -157,6 +201,7 @@ private final class RecordingRunner: StatusRunning, @unchecked Sendable {
     func runOffline(arguments: [String]) throws -> StatusCommandResult {
         lock.lock()
         recordedArguments = arguments
+        count += 1
         let failure = failureMessage
         lock.unlock()
         if let failure {

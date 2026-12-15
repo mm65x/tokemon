@@ -427,8 +427,8 @@ fn render_matrix_section(frame: &mut Frame, area: Rect, profile: &ActivityProfil
                 theme::text_dim()
             },
         ));
-        for hour in 0..24 {
-            let level = intensity_level(profile.matrix[day_idx][hour], max_cell);
+        for &cell in &profile.matrix[day_idx] {
+            let level = intensity_level(cell, max_cell);
             let (glyph, color) = level_glyph_and_color(level, cell_width);
             spans.push(Span::styled(
                 glyph,

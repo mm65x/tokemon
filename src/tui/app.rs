@@ -3144,8 +3144,9 @@ impl App {
                 merged_weekly
                     .into_iter()
                     .find(|s| s.date == period.date)
-                    .map(|matched| aggregate_summaries_to_models(&[matched], self.group_by))
-                    .unwrap_or_default()
+                    .map_or_else(Vec::new, |matched| {
+                        aggregate_summaries_to_models(&[matched], self.group_by)
+                    })
             } else {
                 let summaries = rollup::aggregate_daily_refs_in(&period_filtered, tz);
                 let models = aggregate_summaries_to_models(&summaries, self.group_by);

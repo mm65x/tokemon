@@ -14,9 +14,13 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
 
     if app.filter_active {
         // Show filter input
+        let filter_input_style = Style::default()
+            .fg(theme::fg_bright())
+            .bg(theme::surface())
+            .add_modifier(Modifier::BOLD);
         let line = Line::from(vec![
             Span::styled("/", theme::status_key()),
-            Span::styled(&app.filter_text, theme::text_bold()),
+            Span::styled(&app.filter_text, filter_input_style),
             Span::styled("█", theme::status_key()), // cursor
         ]);
         frame.render_widget(line, area);
@@ -52,56 +56,38 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
     }
 
     let mut spans: Vec<Span> = Vec::new();
+    let max_width = usize::from(area.width);
+    let mut used_width = 0usize;
 
     // Show active filter if any
     if !app.applied_filter.is_empty() {
-        spans.push(Span::styled("filter:", theme::status_key()));
-        spans.push(Span::styled(
-            format!("{} ", app.applied_filter),
-            Style::default().fg(theme::yellow()).bg(theme::surface()),
-        ));
-        spans.push(Span::styled(" │ ", theme::status_bar()));
+        let prefix_spans = [
+            Span::styled("filter:", theme::status_key()),
+            Span::styled(
+                format!("{} ", app.applied_filter),
+                Style::default().fg(theme::yellow()).bg(theme::surface()),
+            ),
+            Span::styled(" │ ", theme::status_bar()),
+        ];
+        for s in prefix_spans {
+            used_width = used_width.saturating_add(s.width());
+            spans.push(s);
+        }
     }
 
     let sort_label = format!("sort:{}", app.sort_order.label());
     let group_label = format!("group:{}", app.group_by.label());
     let theme_label = format!("theme:{}", app.config.theme.label());
-    let bindings: Vec<(&str, &str)> = if app.fullscreen == FullscreenView::None {
-        let mut items = vec![("t/w/m/a", "scope"), ("T/W/M/A", "cards")];
-        if !app.show_sessions {
-            items.push(("Enter", "drill"));
-        }
-        if !app.drill_stack.is_empty() {
-            items.push(("Esc", "back"));
-        }
-        items.extend([
-            ("g", group_label.as_str()),
-            ("h", "history"),
-            ("e", "sessions"),
-            ("c", "calendar"),
-            ("v", "spikes"),
-            ("s", sort_label.as_str()),
-            ("/", "filter"),
-            ("j/k", "select"),
-            ("P", theme_label.as_str()),
-            ("x", "export"),
-            ("S", "settings"),
-            ("?", "help"),
-            ("q", "quit"),
-        ]);
-        items
-    } else {
-        vec![
-            ("c", "calendar"),
-            ("v", "spikes"),
-            ("P", theme_label.as_str()),
-            ("Esc", "dashboard"),
-            ("?", "help"),
-            ("q", "quit"),
-        ]
-    };
+    let optional_bindings = collect_optional_bindings(app, &sort_label, &group_label, &theme_label);
 
-    for (i, (key, desc)) in bindings.iter().enumerate() {
+    let pinned: &[(&str, &str)] = &[("?", "help"), ("q", "quit")];
+    let fitted = budget_bindings(
+        &optional_bindings,
+        pinned,
+        max_width.saturating_sub(used_width),
+    );
+
+    for (i, (key, desc)) in fitted.iter().enumerate() {
         if i > 0 {
             spans.push(Span::styled("  ", theme::status_bar()));
         }
@@ -111,4 +97,172 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
 
     let line = Line::from(spans);
     frame.render_widget(line, area);
+}
+
+fn collect_optional_bindings<'a>(
+    app: &App,
+    sort_label: &'a str,
+    group_label: &'a str,
+    theme_label: &'a str,
+) -> Vec<(&'a str, &'a str)> {
+    if app.fullscreen != FullscreenView::None {
+        return vec![
+            ("Esc", "dashboard"),
+            ("c", "calendar"),
+            ("v", "spikes"),
+            ("P", theme_label),
+        ];
+    }
+    let mut items = Vec::new();
+    if !app.drill_stack.is_empty() {
+        items.push(("Esc", "back"));
+    }
+    items.push(("t/w/m/a", "scope"));
+    if !app.show_sessions {
+        items.push(("Enter", "drill"));
+    }
+    items.extend([
+        ("h", "history"),
+        ("e", "sessions"),
+        ("s", sort_label),
+        ("/", "filter"),
+        ("g", group_label),
+        ("P", theme_label),
+        ("S", "settings"),
+        ("x", "export"),
+        ("c", "calendar"),
+        ("v", "spikes"),
+        ("T/W/M/A", "cards"),
+        ("j/k", "select"),
+    ]);
+    items
+}
+
+fn binding_width(key: &str, desc: &str) -> usize {
+    Span::raw(key)
+        .width()
+        .saturating_add(1)
+        .saturating_add(Span::raw(desc).width())
+}
+
+fn budget_bindings<'a>(
+    optional: &[(&'a str, &'a str)],
+    pinned: &[(&'a str, &'a str)],
+    available_width: usize,
+) -> Vec<(&'a str, &'a str)> {
+    const GAP: usize = 2;
+
+    // Decide which pinned items fit (always preferring `q quit` and `? help`).
+    let mut chosen_pinned: Vec<(&'a str, &'a str)> = Vec::new();
+    let mut pinned_width = 0usize;
+    for &(key, desc) in pinned.iter().rev() {
+        let w = binding_width(key, desc);
+        let needed = if chosen_pinned.is_empty() {
+            w
+        } else {
+            pinned_width.saturating_add(GAP).saturating_add(w)
+        };
+        if needed <= available_width {
+            chosen_pinned.push((key, desc));
+            pinned_width = needed;
+        }
+    }
+    chosen_pinned.reverse();
+
+    let mut result: Vec<(&'a str, &'a str)> = Vec::new();
+    let mut used = 0usize;
+    for &(key, desc) in optional {
+        let w = binding_width(key, desc);
+        let next_used = if result.is_empty() {
+            w
+        } else {
+            used.saturating_add(GAP).saturating_add(w)
+        };
+        let total = if chosen_pinned.is_empty() {
+            next_used
+        } else {
+            next_used.saturating_add(GAP).saturating_add(pinned_width)
+        };
+        if total <= available_width {
+            result.push((key, desc));
+            used = next_used;
+        }
+    }
+
+    result.extend(chosen_pinned);
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
+
+    use super::*;
+    use crate::config::Config;
+    use crate::tui::app::Scope;
+
+    fn render_bar(app: &App, width: u16) -> (String, ratatui::buffer::Buffer) {
+        let backend = TestBackend::new(width, 1);
+        let mut terminal = Terminal::new(backend).expect("terminal");
+        terminal
+            .draw(|frame| {
+                let area = frame.area();
+                render(frame, area, app);
+            })
+            .expect("draw");
+        let buf = terminal.backend().buffer().clone();
+        let text: String = (0..width).map(|x| buf[(x, 0)].symbol()).collect();
+        (text, buf)
+    }
+
+    #[test]
+    fn status_bar_pins_help_and_quit_on_80_col_terminal_without_clipping() {
+        let _guard = theme::TEST_THEME_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let app = App::new_sample(&Config::default(), Scope::Today);
+
+        let (line_80, _) = render_bar(&app, 80);
+        assert!(
+            line_80.contains("? help"),
+            "80-col status bar must pin `? help`: `{line_80}`"
+        );
+        assert!(
+            line_80.contains("q quit"),
+            "80-col status bar must pin `q quit`: `{line_80}`"
+        );
+        assert!(
+            line_80.trim_end().ends_with("q quit"),
+            "80-col status bar must end cleanly with `q quit`: `{line_80}`"
+        );
+
+        let (line_160, _) = render_bar(&app, 160);
+        assert!(line_160.contains("S settings"), "`{line_160}`");
+        assert!(line_160.contains("x export"), "`{line_160}`");
+        assert!(line_160.contains("? help"), "`{line_160}`");
+        assert!(line_160.contains("q quit"), "`{line_160}`");
+    }
+
+    #[test]
+    fn filter_input_uses_uniform_surface_background() {
+        let _guard = theme::TEST_THEME_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        theme::set_theme(crate::config::TuiTheme::Light);
+        let mut app = App::new_sample(&Config::default(), Scope::Today);
+        app.filter_active = true;
+        app.filter_text = "sonnet".to_string();
+
+        let (_, buf) = render_bar(&app, 40);
+        let surface = theme::surface();
+        for x in 0..40 {
+            assert_eq!(
+                buf[(x, 0)].bg,
+                surface,
+                "cell {x} should match surface background without two-tone seam"
+            );
+        }
+        theme::set_theme(crate::config::TuiTheme::Dark);
+    }
 }

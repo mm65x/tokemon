@@ -52,7 +52,7 @@ fn main() -> anyhow::Result<()> {
             Ok(())
         }
         Commands::Init => cmd_init(),
-        Commands::Source { command } => cmd_source(command),
+        Commands::Source { command } => cmd_source(command, &config),
         Commands::Config => tui::run_config(&config, cli.offline || config.offline),
         Commands::Budget => cmd_budget(&cli, &config),
         Commands::Sessions { top } => cmd_sessions(&cli, &config, *top),
@@ -85,7 +85,8 @@ fn main() -> anyhow::Result<()> {
             interval,
             sample,
         } => {
-            let (effective_config, tick, offline) = resolve_top_config(&cli, &config, *interval);
+            let (effective_config, tick, offline) =
+                resolve_top_config(&cli, &config, *interval, *sample);
             tui::run(&effective_config, view, tick, offline, *sample)
         }
     }
@@ -125,10 +126,10 @@ fn cmd_init() -> anyhow::Result<()> {
     Ok(())
 }
 
-fn cmd_source(command: &SourceCommands) -> anyhow::Result<()> {
+fn cmd_source(command: &SourceCommands, config: &Config) -> anyhow::Result<()> {
     match command {
         SourceCommands::Configure => {
-            tui::run_source_config()?;
+            tui::run_source_config(config)?;
             Ok(())
         }
         SourceCommands::Validate { definition } => {
@@ -175,10 +176,19 @@ fn frequency_since(freq: Frequency, tz: TimezoneMode) -> NaiveDate {
 
 /// Resolve effective TUI config, tick interval, and offline mode from CLI + config.
 #[must_use]
-fn resolve_top_config(cli: &Cli, config: &Config, interval: u64) -> (Config, u64, bool) {
+fn resolve_top_config(
+    cli: &Cli,
+    config: &Config,
+    interval: u64,
+    sample: bool,
+) -> (Config, u64, bool) {
     let mut effective_config = config.clone();
     if !cli.providers.is_empty() {
         effective_config.providers.clone_from(&cli.providers);
+    } else if sample {
+        // In `--sample` demo mode, ignore saved `config.providers` so the bundled
+        // dataset isn't silently filtered to empty by a user's real provider filter.
+        effective_config.providers.clear();
     }
     if cli.no_cost {
         effective_config.no_cost = true;
@@ -593,7 +603,7 @@ mod tests {
         ])
         .expect("parse top cli");
 
-        let (effective, tick, offline) = resolve_top_config(&cli, &config, 10);
+        let (effective, tick, offline) = resolve_top_config(&cli, &config, 10, false);
         assert_eq!(effective.providers, ["codex", "antigravity"]);
         assert!(effective.no_cost);
         assert!(effective.refresh);
@@ -610,10 +620,25 @@ mod tests {
         config.offline = true;
 
         let cli = Cli::try_parse_from(["tokemon", "top"]).expect("parse top cli");
-        let (effective, tick, offline) = resolve_top_config(&cli, &config, 0);
+        let (effective, tick, offline) = resolve_top_config(&cli, &config, 0, false);
         assert_eq!(effective.providers, ["gemini"]);
         assert!(!effective.no_cost);
         assert_eq!(tick, 7);
         assert!(offline);
+    }
+
+    #[test]
+    fn resolve_top_config_sample_ignores_saved_providers_unless_cli_specified() {
+        let mut config = Config::default();
+        config.providers = vec!["cursor".to_string()];
+
+        let cli_no_p = Cli::try_parse_from(["tokemon", "top", "--sample"]).expect("parse sample");
+        let (effective, _, _) = resolve_top_config(&cli_no_p, &config, 0, true);
+        assert!(effective.providers.is_empty());
+
+        let cli_with_p = Cli::try_parse_from(["tokemon", "-p", "claude-code", "top", "--sample"])
+            .expect("parse sample with -p");
+        let (effective_p, _, _) = resolve_top_config(&cli_with_p, &config, 0, true);
+        assert_eq!(effective_p.providers, ["claude-code"]);
     }
 }

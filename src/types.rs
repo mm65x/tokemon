@@ -236,7 +236,11 @@ pub struct SessionSummary {
     pub session_id: String,
     pub date: NaiveDate,
     pub client: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub raw_client: String,
     pub dominant_model: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub raw_dominant_model: String,
     pub input_tokens: u64,
     pub output_tokens: u64,
     pub cache_read_tokens: u64,
@@ -244,6 +248,18 @@ pub struct SessionSummary {
     pub thinking_tokens: u64,
     pub total_tokens: u64,
     pub cost: f64,
+}
+
+impl SessionSummary {
+    /// Raw dominant model name for API provider inference (falls back to `dominant_model`).
+    #[must_use]
+    pub fn effective_raw_dominant_model(&self) -> &str {
+        if self.raw_dominant_model.is_empty() {
+            &self.dominant_model
+        } else {
+            &self.raw_dominant_model
+        }
+    }
 }
 
 /// Report structure for session output

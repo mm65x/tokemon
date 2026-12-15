@@ -1,4 +1,5 @@
 use ratatui::layout::{Constraint, Flex, Layout};
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 use ratatui::Frame;
@@ -51,32 +52,38 @@ pub fn render(frame: &mut Frame) {
     // Clear the area behind the popup
     frame.render_widget(Clear, popup_area);
 
+    let title_style = Style::default()
+        .fg(theme::cyan())
+        .bg(theme::surface())
+        .add_modifier(Modifier::BOLD);
     let block = Block::default()
         .title(Span::styled(
             concat!(" Help · tokemon v", env!("CARGO_PKG_VERSION"), " "),
-            theme::header(),
+            title_style,
         ))
         .borders(Borders::ALL)
-        .border_style(theme::border().fg(theme::accent()))
+        .border_style(Style::default().fg(theme::accent()).bg(theme::surface()))
         .style(theme::card());
 
     let inner = block.inner(popup_area);
 
+    let dim_on_surface = Style::default().fg(theme::dim());
+    let fg_on_surface = Style::default().fg(theme::fg());
     let lines: Vec<Line> = bindings
         .iter()
         .map(|(key, desc)| {
             if key.is_empty() {
-                Line::from(Span::styled(*desc, theme::text_dim()))
+                Line::from(Span::styled(*desc, dim_on_surface))
             } else {
                 Line::from(vec![
                     Span::styled(format!("  {key:<13}"), theme::status_key()),
-                    Span::styled(format!(" {desc}"), theme::text()),
+                    Span::styled(format!(" {desc}"), fg_on_surface),
                 ])
             }
         })
         .collect();
 
-    let paragraph = Paragraph::new(lines);
+    let paragraph = Paragraph::new(lines).style(theme::card());
 
     frame.render_widget(block, popup_area);
     frame.render_widget(paragraph, inner);

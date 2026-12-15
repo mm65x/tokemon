@@ -2,8 +2,10 @@
 
 use std::borrow::Cow;
 
-use chrono::{DateTime, Duration, TimeZone, Utc};
+use chrono::{DateTime, Duration, Local, TimeZone, Utc};
 
+use crate::config::TimezoneMode;
+use crate::timestamp;
 use crate::types::Record;
 
 struct ProviderModelSpec {
@@ -130,19 +132,28 @@ const SESSION_LABELS: [&str; 8] = [
     "smoke-suite",
 ];
 
-/// Generate 35 days of realistic, deterministic sample usage records ending at `anchor`.
+/// Generate 35 days of realistic, deterministic sample usage records ending at `anchor` (UTC).
+#[cfg_attr(not(test), allow(dead_code))]
 #[must_use]
 pub fn generate_sample_records(anchor: DateTime<Utc>) -> Vec<Record> {
+    generate_sample_records_in(anchor, TimezoneMode::Utc)
+}
+
+/// Generate 35 days of realistic, deterministic sample usage records ending at `anchor` in `tz`.
+#[must_use]
+pub fn generate_sample_records_in(anchor: DateTime<Utc>, tz: TimezoneMode) -> Vec<Record> {
     let mut records = Vec::new();
-    let anchor_date = anchor.date_naive();
+    let anchor_date = timestamp::date_for(anchor, tz);
 
     // Generate recent activity today (relative to `anchor` so burn rate and spike chart are active).
     // Give each provider/model slot its own session so every model has matching sessions on drill-down.
-    let today_start = Utc.from_utc_datetime(&anchor_date.and_hms_opt(0, 0, 1).expect("valid hms"));
+    let today_start = timestamp::start_of_day_in(anchor, tz);
     let today_offsets_mins: [i64; 8] = [52, 43, 34, 27, 19, 13, 7, 2];
     for (slot, mins_ago) in today_offsets_mins.iter().enumerate() {
-        let floor_ts = today_start + Duration::seconds(slot as i64);
-        let ts = (anchor - Duration::minutes(*mins_ago)).max(floor_ts);
+        let floor_ts = (today_start + Duration::seconds(slot as i64)).min(anchor);
+        let ts = (anchor - Duration::minutes(*mins_ago))
+            .max(floor_ts)
+            .min(anchor);
         let spec = &SPECS[slot % SPECS.len()];
         let seed = mix(0, slot as u64);
         records.push(build_record(
@@ -172,7 +183,14 @@ pub fn generate_sample_records(anchor: DateTime<Utc>) -> Vec<Record> {
             let Some(naive_dt) = date.and_hms_opt(hour, minute, 0) else {
                 continue;
             };
-            let ts = Utc.from_utc_datetime(&naive_dt);
+            let ts = match tz {
+                TimezoneMode::Utc => Utc.from_utc_datetime(&naive_dt),
+                TimezoneMode::Local => Local
+                    .from_local_datetime(&naive_dt)
+                    .earliest()
+                    .map_or_else(|| Utc.from_utc_datetime(&naive_dt), |dt| dt.to_utc()),
+            }
+            .min(anchor);
             let spec_idx = (day_offset as usize + slot * 3) % SPECS.len();
             let spec = &SPECS[spec_idx];
             let seed = mix(day_offset as u64, slot as u64);
@@ -280,5 +298,24 @@ mod tests {
         assert!(first.iter().all(|r| r.timestamp <= anchor));
         assert!(first.iter().all(|r| r.total_tokens() > 0));
         assert!(first.iter().all(|r| r.cost_usd.is_some_and(|c| c > 0.0)));
+    }
+
+    #[test]
+    fn sample_records_clamp_timestamps_at_utc_midnight() {
+        for sec in [0_u32, 1_u32] {
+            let anchor = Utc.with_ymd_and_hms(2026, 12, 15, 0, 0, sec).unwrap();
+            let records = generate_sample_records_in(anchor, TimezoneMode::Utc);
+            assert!(
+                records.iter().all(|r| r.timestamp <= anchor),
+                "found future timestamp at 00:00:{sec:02} UTC"
+            );
+            let today_count = records
+                .iter()
+                .filter(|r| {
+                    timestamp::date_for(r.timestamp, TimezoneMode::Utc) == anchor.date_naive()
+                })
+                .count();
+            assert_eq!(today_count, 8);
+        }
     }
 }

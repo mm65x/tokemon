@@ -45,7 +45,10 @@ impl Cache {
         Self::open_read_only_path(&Self::db_path(), busy_timeout)
     }
 
-    fn open_writable_path(db_path: &Path, busy_timeout: Duration) -> crate::error::Result<Self> {
+    pub(crate) fn open_writable_path(
+        db_path: &Path,
+        busy_timeout: Duration,
+    ) -> crate::error::Result<Self> {
         let already_initialized = INITIALIZED_PATHS
             .get_or_init(|| Mutex::new(HashSet::new()))
             .lock()
@@ -105,7 +108,10 @@ impl Cache {
         Ok(ver)
     }
 
-    fn open_read_only_path(db_path: &Path, busy_timeout: Duration) -> crate::error::Result<Self> {
+    pub(crate) fn open_read_only_path(
+        db_path: &Path,
+        busy_timeout: Duration,
+    ) -> crate::error::Result<Self> {
         let conn = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         conn.busy_timeout(busy_timeout)?;
         Ok(Self { conn })

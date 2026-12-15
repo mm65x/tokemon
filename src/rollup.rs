@@ -208,14 +208,16 @@ where
             let dominant_model = acc
                 .model_tokens
                 .into_iter()
-                .max_by_key(|(_, tokens)| *tokens)
+                .max_by(|(m_a, t_a), (m_b, t_b)| t_a.cmp(t_b).then_with(|| m_b.cmp(m_a)))
                 .map_or("unknown", |(m, _)| m);
 
             SessionSummary {
                 session_id: sid.to_string(),
                 date: timestamp::date_for(acc.earliest, tz),
                 client: display::display_client(acc.client).into_owned(),
+                raw_client: acc.client.to_string(),
                 dominant_model: display::display_model(dominant_model),
+                raw_dominant_model: dominant_model.to_string(),
                 input_tokens: acc.input_tokens,
                 output_tokens: acc.output_tokens,
                 cache_read_tokens: acc.cache_read_tokens,

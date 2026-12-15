@@ -429,7 +429,47 @@ mod tests {
 
             app.show_settings = true;
             terminal.draw(|frame| super::render(frame, &app)).unwrap();
+            app.show_settings = false;
         }
+
+        // Verify Help and Settings surface-backed popups never leak canvas `bg()` seams on Light theme.
+        cfg.theme = crate::config::TuiTheme::Light;
+        let mut app = App::new_sample(&cfg, Scope::Month);
+        let light_bg = crate::tui::theme::bg();
+        let light_surface = crate::tui::theme::surface();
+        let light_accent_dim = crate::tui::theme::accent_dim();
+
+        app.show_help = true;
+        let mut terminal = Terminal::new(TestBackend::new(100, 32)).unwrap();
+        terminal.draw(|frame| super::render(frame, &app)).unwrap();
+        let buf = terminal.backend().buffer();
+        // Center of the help popup (centered 56x25 inside 100x32 -> x: 22..78, y: 3..28)
+        for y in 4..27 {
+            for x in 23..77 {
+                assert_eq!(
+                    buf[(x, y)].bg,
+                    light_surface,
+                    "help popup interior ({x},{y}) leaked non-surface bg"
+                );
+            }
+        }
+        app.show_help = false;
+
+        app.show_settings = true;
+        let mut terminal = Terminal::new(TestBackend::new(100, 34)).unwrap();
+        terminal.draw(|frame| super::render(frame, &app)).unwrap();
+        let buf = terminal.backend().buffer();
+        // Center of the settings popup (centered 80x32 inside 100x34 -> x: 10..90, y: 1..33)
+        for y in 2..32 {
+            for x in 11..89 {
+                let cell_bg = buf[(x, y)].bg;
+                assert!(
+                    cell_bg == light_surface || cell_bg == light_accent_dim,
+                    "settings popup interior ({x},{y}) leaked unexpected bg {cell_bg:?} (canvas bg is {light_bg:?})"
+                );
+            }
+        }
+
         crate::tui::theme::set_theme(crate::config::TuiTheme::Dark);
     }
 }

@@ -26,6 +26,8 @@ struct Palette {
     red: Color,
     cyan: Color,
     highlight_green: Color,
+    selection_fg: Color,
+    selection_edit_fg: Color,
 }
 
 const DARK_PALETTE: Palette = Palette {
@@ -37,12 +39,14 @@ const DARK_PALETTE: Palette = Palette {
     fg: Color::Rgb(200, 205, 215),
     fg_bright: Color::Rgb(235, 238, 245),
     accent: Color::Rgb(99, 140, 255),
-    accent_dim: Color::Rgb(65, 95, 180),
+    accent_dim: Color::Rgb(68, 99, 186),
     green: Color::Rgb(80, 200, 120),
     yellow: Color::Rgb(230, 190, 60),
     red: Color::Rgb(235, 85, 85),
     cyan: Color::Rgb(85, 205, 220),
     highlight_green: Color::Rgb(80, 220, 110),
+    selection_fg: Color::Rgb(235, 238, 245),
+    selection_edit_fg: Color::Rgb(255, 235, 130),
 };
 
 const LIGHT_PALETTE: Palette = Palette {
@@ -54,12 +58,14 @@ const LIGHT_PALETTE: Palette = Palette {
     fg: Color::Rgb(35, 41, 54),
     fg_bright: Color::Rgb(15, 19, 28),
     accent: Color::Rgb(37, 99, 235),
-    accent_dim: Color::Rgb(140, 172, 240),
+    accent_dim: Color::Rgb(56, 94, 184),
     green: Color::Rgb(22, 136, 68),
     yellow: Color::Rgb(176, 118, 0),
     red: Color::Rgb(200, 40, 45),
     cyan: Color::Rgb(12, 125, 152),
     highlight_green: Color::Rgb(18, 158, 76),
+    selection_fg: Color::Rgb(248, 249, 252),
+    selection_edit_fg: Color::Rgb(255, 240, 140),
 };
 
 /// Okabe-Ito-inspired colorblind-safe palette on a high-contrast dark canvas.
@@ -78,6 +84,8 @@ const COLORBLIND_PALETTE: Palette = Palette {
     red: Color::Rgb(213, 94, 0),
     cyan: Color::Rgb(86, 180, 233),
     highlight_green: Color::Rgb(86, 180, 233),
+    selection_fg: Color::Rgb(242, 245, 250),
+    selection_edit_fg: Color::Rgb(255, 248, 150),
 };
 
 const fn theme_to_u8(theme: TuiTheme) -> u8 {
@@ -206,6 +214,18 @@ pub fn cyan() -> Color {
 #[allow(dead_code)]
 pub fn highlight_green() -> Color {
     active_palette().highlight_green
+}
+
+/// High-contrast foreground colour for text on an `accent_dim()` selection band.
+#[must_use]
+pub fn selection_fg() -> Color {
+    active_palette().selection_fg
+}
+
+/// High-contrast foreground colour for active edit buffers on an `accent_dim()` selection band.
+#[must_use]
+pub fn selection_edit_fg() -> Color {
+    active_palette().selection_edit_fg
 }
 
 // ── Composite styles ──────────────────────────────────────────────────────
@@ -440,7 +460,8 @@ pub fn provider_color(provider: &str) -> Color {
 }
 
 /// Linearly interpolate between two RGB colours.
-fn lerp_color(from: Color, to: Color, t: f64) -> Color {
+#[must_use]
+pub(crate) fn lerp_color(from: Color, to: Color, t: f64) -> Color {
     let t = t.clamp(0.0, 1.0);
     match (from, to) {
         (Color::Rgb(r1, g1, b1), Color::Rgb(r2, g2, b2)) => {
@@ -510,6 +531,54 @@ mod tests {
         assert_ne!(provider_color("Anthropic"), provider_color("OpenAI"));
         assert_ne!(provider_color("OpenAI"), provider_color("Alibaba"));
 
+        set_theme(TuiTheme::Dark);
+    }
+
+    fn relative_luminance(color: Color) -> f64 {
+        let Color::Rgb(r, g, b) = color else {
+            panic!("expected RGB color, got {color:?}");
+        };
+        let to_linear = |channel: u8| {
+            let s = f64::from(channel) / 255.0;
+            if s <= 0.03928 {
+                s / 12.92
+            } else {
+                ((s + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * to_linear(r) + 0.7152 * to_linear(g) + 0.0722 * to_linear(b)
+    }
+
+    fn contrast_ratio(a: Color, b: Color) -> f64 {
+        let la = relative_luminance(a);
+        let lb = relative_luminance(b);
+        let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
+        (hi + 0.05) / (lo + 0.05)
+    }
+
+    #[test]
+    fn all_themes_meet_wcag_contrast_for_selection_and_sparklines() {
+        let _guard = TEST_THEME_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for theme in [TuiTheme::Dark, TuiTheme::Light, TuiTheme::Colorblind] {
+            set_theme(theme);
+            let sel_ratio = contrast_ratio(selection_fg(), accent_dim());
+            assert!(
+                sel_ratio >= 4.5,
+                "{theme:?}: selection_fg on accent_dim contrast {sel_ratio:.2} < 4.5"
+            );
+            let edit_ratio = contrast_ratio(selection_edit_fg(), accent_dim());
+            assert!(
+                edit_ratio >= 4.5,
+                "{theme:?}: selection_edit_fg on accent_dim contrast {edit_ratio:.2} < 4.5"
+            );
+            let spark_ratio = contrast_ratio(accent_dim(), surface());
+            assert!(
+                spark_ratio >= 3.0,
+                "{theme:?}: accent_dim on surface contrast {spark_ratio:.2} < 3.0"
+            );
+        }
         set_theme(TuiTheme::Dark);
     }
 }

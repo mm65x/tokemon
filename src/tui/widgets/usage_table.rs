@@ -57,35 +57,19 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
         return;
     }
 
-    let mut row_specs = build_row_specs(app);
-    row_specs.push(TableRowSpec {
-        col0: "TOTAL".to_string(),
-        col1: String::new(),
-        col2: String::new(),
-        requests: app.detail_total_requests,
-        input: app.detail_total_input,
-        output: app.detail_total_output,
-        cache_read: app.detail_total_cache_read,
-        cache_write: app.detail_total_cache_write,
-        thinking: app.detail_total_thinking,
-        total: app.detail_total_tokens,
-        cost: app.detail_total_cost,
-        cost_scale: CostScale::Item,
-        base_style: theme::total_row(),
-        use_color: false,
-        highlight_intensity: 0.0,
-        is_total: true,
-    });
-
-    let row_count = row_specs.len();
-    let data_row_count = row_count.saturating_sub(1);
+    let data_row_count = app.selectable_row_count();
+    let row_count = data_row_count.saturating_add(1);
     let offset = (app.scroll_offset as usize).min(row_count.saturating_sub(1));
     let body_height = inner.height.saturating_sub(1) as usize;
     let visible_end = offset.saturating_add(body_height).min(row_count);
 
-    // Inspect actual max formatted cell widths across currently visible rows.
-    let natural_widths = ColumnWidths::from_rows(&row_specs[offset..visible_end]);
-    let cols = choose_columns_for(inner.width as usize, natural_widths).mask(&app.config.columns);
+    // Use precomputed natural widths across ALL rows (including TOTAL) so column
+    // layouts stay stable while scrolling and rendering stays O(visible_rows).
+    let cols = choose_columns_for(
+        inner.width as usize,
+        app.cached_column_widths,
+        &app.config.columns,
+    );
 
     let header_cells: Vec<Cell> = cols
         .headers()
@@ -94,7 +78,30 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
         .collect();
     let header = Row::new(header_cells).height(1);
 
-    let rows: Vec<Row> = row_specs
+    let data_end = visible_end.min(data_row_count);
+    let mut visible_specs = build_visible_row_specs(app, offset, data_end);
+    if visible_end == row_count && offset < row_count {
+        visible_specs.push(TableRowSpec {
+            col0: "TOTAL".to_string(),
+            col1: String::new(),
+            col2: String::new(),
+            requests: app.detail_total_requests,
+            input: app.detail_total_input,
+            output: app.detail_total_output,
+            cache_read: app.detail_total_cache_read,
+            cache_write: app.detail_total_cache_write,
+            thinking: app.detail_total_thinking,
+            total: app.detail_total_tokens,
+            cost: app.detail_total_cost,
+            cost_scale: CostScale::Item,
+            base_style: theme::total_row(),
+            use_color: false,
+            highlight_intensity: 0.0,
+            is_total: true,
+        });
+    }
+
+    let rows: Vec<Row> = visible_specs
         .iter()
         .map(|spec| Row::new(spec.to_cells(cols)).height(1))
         .collect();
@@ -103,9 +110,14 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
         .header(header)
         .row_highlight_style(theme::text().add_modifier(Modifier::REVERSED));
 
+    let visible_selected = app
+        .selected_row
+        .filter(|&idx| idx < data_row_count)
+        .and_then(|idx| idx.checked_sub(offset))
+        .filter(|&rel| rel < visible_specs.len());
     let mut table_state = TableState::default()
-        .with_offset(offset)
-        .with_selected(app.selected_row.filter(|&idx| idx < data_row_count));
+        .with_offset(0)
+        .with_selected(visible_selected);
     frame.render_stateful_widget(table, inner, &mut table_state);
 }
 
@@ -149,25 +161,13 @@ pub(crate) fn data_row_at(area: Rect, app: &App, column: u16, row: u16) -> Optio
     (idx < app.selectable_row_count()).then_some(idx)
 }
 
-/// Return the model row under a terminal coordinate, accounting for the
-/// table header and current scroll offset. Non-model rows are not interactive.
+/// Return the 0-based interactive data-row index under a terminal coordinate,
+/// accounting for the table header and current scroll offset. Works across
+/// Models, Sessions, and History (both period header and model sub-rows),
+/// excluding the trailing `TOTAL` row.
 #[must_use]
-pub(crate) fn row_at(area: Rect, app: &App, column: u16, row: u16) -> Option<RowKey> {
-    let inner = Block::default().borders(Borders::ALL).inner(area);
-    if inner.height < 3
-        || inner.width < 20
-        || app.show_sessions
-        || is_table_empty(app)
-        || column < inner.x
-        || column >= inner.x.saturating_add(inner.width)
-        || row < inner.y.saturating_add(1)
-        || row >= inner.y.saturating_add(inner.height)
-    {
-        return None;
-    }
-
-    let body_index = body_row_index(inner, app.scroll_offset, row)?;
-    row_keys(app).get(body_index).and_then(Clone::clone)
+pub(crate) fn row_at(area: Rect, app: &App, column: u16, row: u16) -> Option<usize> {
+    data_row_at(area, app, column, row)
 }
 
 fn body_row_index(inner: Rect, scroll_offset: u16, row: u16) -> Option<usize> {
@@ -176,70 +176,78 @@ fn body_row_index(inner: Rect, scroll_offset: u16, row: u16) -> Option<usize> {
     })
 }
 
-fn row_keys(app: &App) -> Vec<Option<RowKey>> {
-    let mut rows: Vec<Option<RowKey>> = if app.show_sessions && !app.detail_sessions.is_empty() {
-        vec![None; app.detail_sessions.len()]
-    } else if app.show_history && !app.history_summaries.is_empty() {
-        app.history_summaries
-            .iter()
-            .flat_map(|summary| {
-                std::iter::once(None)
-                    .chain(summary.models.iter().map(|model| Some(RowKey::from(model))))
-            })
-            .collect()
-    } else {
-        app.detail_models
-            .iter()
-            .map(|model| Some(RowKey::from(model)))
-            .collect()
-    };
-    rows.push(None); // TOTAL row
-    rows
-}
-
-fn build_row_specs(app: &App) -> Vec<TableRowSpec> {
+fn build_visible_row_specs(app: &App, start: usize, end: usize) -> Vec<TableRowSpec> {
+    if start >= end {
+        return Vec::new();
+    }
     if app.show_sessions && !app.detail_sessions.is_empty() {
-        build_session_row_specs(app)
+        build_visible_session_row_specs(app, start, end)
     } else if app.show_history && !app.history_summaries.is_empty() {
-        build_history_row_specs(app)
+        build_visible_history_row_specs(app, start, end)
     } else {
-        build_model_row_specs(app)
+        build_visible_model_row_specs(app, start, end)
     }
 }
 
-fn build_session_row_specs(app: &App) -> Vec<TableRowSpec> {
-    app.detail_sessions
-        .iter()
-        .map(|sess| TableRowSpec {
-            col0: format!(
-                "{} · {} ({})",
-                sess.date.format("%m-%d"),
-                sess.session_id,
-                display::display_model(&sess.dominant_model)
-            ),
-            col1: display::infer_api_provider(&sess.dominant_model).to_string(),
-            col2: display::display_client(&sess.client).into_owned(),
-            requests: 0,
-            input: sess.input_tokens,
-            output: sess.output_tokens,
-            cache_read: sess.cache_read_tokens,
-            cache_write: sess.cache_creation_tokens,
-            thinking: sess.thinking_tokens,
-            total: sess.total_tokens,
-            cost: sess.cost,
-            cost_scale: CostScale::Item,
-            base_style: theme::text(),
-            use_color: false,
-            highlight_intensity: 0.0,
-            is_total: false,
+fn build_visible_session_row_specs(app: &App, start: usize, end: usize) -> Vec<TableRowSpec> {
+    let end = end.min(app.detail_sessions.len());
+    (start..end)
+        .map(|idx| {
+            let sess = &app.detail_sessions[idx];
+            let hovered = matches!(app.hovered, Some(HoverTarget::TableRow(row)) if row == idx);
+            let base_style = if hovered {
+                theme::text().bg(theme::surface_hover())
+            } else {
+                theme::text()
+            };
+            let raw_model = sess.effective_raw_dominant_model();
+            let client_label = if sess.raw_client.is_empty() {
+                sess.client.clone()
+            } else {
+                display::display_client(&sess.raw_client).into_owned()
+            };
+            TableRowSpec {
+                col0: format!(
+                    "{} · {} ({})",
+                    sess.date.format("%m-%d"),
+                    sess.session_id,
+                    display::display_model(raw_model)
+                ),
+                col1: display::infer_api_provider(raw_model).to_string(),
+                col2: client_label,
+                requests: 0,
+                input: sess.input_tokens,
+                output: sess.output_tokens,
+                cache_read: sess.cache_read_tokens,
+                cache_write: sess.cache_creation_tokens,
+                thinking: sess.thinking_tokens,
+                total: sess.total_tokens,
+                cost: sess.cost,
+                cost_scale: CostScale::Item,
+                base_style,
+                use_color: false,
+                highlight_intensity: 0.0,
+                is_total: false,
+            }
         })
         .collect()
 }
 
-fn build_history_row_specs(app: &App) -> Vec<TableRowSpec> {
-    let mut specs = Vec::new();
+fn build_visible_history_row_specs(app: &App, start: usize, end: usize) -> Vec<TableRowSpec> {
+    let mut specs = Vec::with_capacity(end.saturating_sub(start));
     let today = crate::timestamp::today_in(app.config.timezone);
+    let mut cursor = 0usize;
     for summary in &app.history_summaries {
+        let block_len = 1usize.saturating_add(summary.models.len());
+        let block_end = cursor.saturating_add(block_len);
+        if block_end <= start {
+            cursor = block_end;
+            continue;
+        }
+        if cursor >= end {
+            break;
+        }
+
         let is_current = match app.scope {
             crate::tui::app::Scope::Today | crate::tui::app::Scope::Week => summary.date == today,
             crate::tui::app::Scope::Month | crate::tui::app::Scope::AllTime => {
@@ -257,81 +265,113 @@ fn build_history_row_specs(app: &App) -> Vec<TableRowSpec> {
             },
         };
 
-        let total = summary.total_input
-            + summary.total_output
-            + summary.total_cache()
-            + summary.total_thinking;
-        specs.push(TableRowSpec {
-            col0: summary.label.clone(),
-            col1: String::new(),
-            col2: String::new(),
-            requests: summary.total_requests,
-            input: summary.total_input,
-            output: summary.total_output,
-            cache_read: summary.total_cache_read(),
-            cache_write: summary.total_cache_creation(),
-            thinking: summary.total_thinking,
-            total,
-            cost: summary.total_cost,
-            cost_scale: period_scale,
-            base_style: theme::text_bold(),
-            use_color: is_current,
-            highlight_intensity: 0.0,
-            is_total: false,
-        });
+        if cursor >= start && cursor < end {
+            specs.push(build_history_period_spec(
+                app,
+                summary,
+                cursor,
+                period_scale,
+                is_current,
+            ));
+        }
+        cursor = cursor.saturating_add(1);
 
         for mu in &summary.models {
-            let model_total = mu.total_tokens();
-            let intensity = if is_current {
-                app.highlight_intensity(&RowKey::from(mu))
-            } else {
-                0.0
-            };
-            let (name_col, api_col, client_col) = model_columns(app.group_by, mu, "  ");
-            let hovered = matches!(
-                app.hovered.as_ref(),
-                Some(HoverTarget::TableRow(hovered_key)) if hovered_key == &RowKey::from(mu)
-            );
-            let sub_style = if hovered {
-                theme::text().bg(theme::surface_hover())
-            } else {
-                theme::text()
-            };
-            specs.push(TableRowSpec {
-                col0: name_col,
-                col1: api_col,
-                col2: client_col,
-                requests: mu.request_count,
-                input: mu.input_tokens,
-                output: mu.output_tokens,
-                cache_read: mu.cache_read_tokens,
-                cache_write: mu.cache_creation_tokens,
-                thinking: mu.thinking_tokens,
-                total: model_total,
-                cost: mu.cost_usd,
-                cost_scale: CostScale::Item,
-                base_style: sub_style,
-                use_color: is_current,
-                highlight_intensity: intensity,
-                is_total: false,
-            });
+            if cursor >= end {
+                break;
+            }
+            if cursor >= start {
+                specs.push(build_history_model_spec(app, mu, cursor, is_current));
+            }
+            cursor = cursor.saturating_add(1);
         }
     }
     specs
 }
 
-fn build_model_row_specs(app: &App) -> Vec<TableRowSpec> {
-    app.detail_models
-        .iter()
-        .map(|mu| {
+fn build_history_period_spec(
+    app: &App,
+    summary: &crate::types::PeriodSummary,
+    row_idx: usize,
+    period_scale: CostScale,
+    is_current: bool,
+) -> TableRowSpec {
+    let total =
+        summary.total_input + summary.total_output + summary.total_cache() + summary.total_thinking;
+    let hovered = matches!(app.hovered, Some(HoverTarget::TableRow(row)) if row == row_idx);
+    let period_style = if hovered {
+        theme::text_bold().bg(theme::surface_hover())
+    } else {
+        theme::text_bold()
+    };
+    TableRowSpec {
+        col0: summary.label.clone(),
+        col1: String::new(),
+        col2: String::new(),
+        requests: summary.total_requests,
+        input: summary.total_input,
+        output: summary.total_output,
+        cache_read: summary.total_cache_read(),
+        cache_write: summary.total_cache_creation(),
+        thinking: summary.total_thinking,
+        total,
+        cost: summary.total_cost,
+        cost_scale: period_scale,
+        base_style: period_style,
+        use_color: is_current,
+        highlight_intensity: 0.0,
+        is_total: false,
+    }
+}
+
+fn build_history_model_spec(
+    app: &App,
+    mu: &crate::types::ModelUsage,
+    row_idx: usize,
+    is_current: bool,
+) -> TableRowSpec {
+    let intensity = if is_current {
+        app.highlight_intensity(&RowKey::from(mu))
+    } else {
+        0.0
+    };
+    let (name_col, api_col, client_col) = model_columns(app.group_by, mu, "  ");
+    let hovered = matches!(app.hovered, Some(HoverTarget::TableRow(row)) if row == row_idx);
+    let sub_style = if hovered {
+        theme::text().bg(theme::surface_hover())
+    } else {
+        theme::text()
+    };
+    TableRowSpec {
+        col0: name_col,
+        col1: api_col,
+        col2: client_col,
+        requests: mu.request_count,
+        input: mu.input_tokens,
+        output: mu.output_tokens,
+        cache_read: mu.cache_read_tokens,
+        cache_write: mu.cache_creation_tokens,
+        thinking: mu.thinking_tokens,
+        total: mu.total_tokens(),
+        cost: mu.cost_usd,
+        cost_scale: CostScale::Item,
+        base_style: sub_style,
+        use_color: is_current,
+        highlight_intensity: intensity,
+        is_total: false,
+    }
+}
+
+fn build_visible_model_row_specs(app: &App, start: usize, end: usize) -> Vec<TableRowSpec> {
+    let end = end.min(app.detail_models.len());
+    (start..end)
+        .map(|idx| {
+            let mu = &app.detail_models[idx];
             let total = mu.total_tokens();
             let (name_col, api_col, client_col) = model_columns(app.group_by, mu, "");
             let row_key = RowKey::from(mu);
             let intensity = app.highlight_intensity(&row_key);
-            let hovered = matches!(
-                app.hovered.as_ref(),
-                Some(HoverTarget::TableRow(hovered_key)) if hovered_key == &row_key
-            );
+            let hovered = matches!(app.hovered, Some(HoverTarget::TableRow(row)) if row == idx);
             let row_style = if hovered {
                 theme::text().bg(theme::surface_hover())
             } else {
@@ -440,9 +480,13 @@ impl TableRowSpec {
     }
 }
 
+fn display_width(s: &str) -> usize {
+    Span::raw(s).width()
+}
+
 /// Natural column widths derived from headers and formatted cell contents.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct ColumnWidths {
+pub(crate) struct ColumnWidths {
     model_min: usize,
     api: usize,
     client: usize,
@@ -459,6 +503,29 @@ struct ColumnWidths {
     thinking: usize,
     total: usize,
     cost: usize,
+}
+
+impl Default for ColumnWidths {
+    fn default() -> Self {
+        Self {
+            model_min: 12,
+            api: display_width("API"),
+            client: display_width("Client"),
+            requests: display_width("Reqs"),
+            input_raw: display_width("Input"),
+            input_no_read: display_width("Input"),
+            input_no_write: display_width("Input"),
+            input_folded: display_width("Input"),
+            output_raw: display_width("Output"),
+            output_folded: display_width("Output"),
+            cache_read: display_width("C.Read"),
+            cache_write: display_width("C.Write"),
+            cache_hit: display_width("Cache%"),
+            thinking: display_width("Think"),
+            total: display_width("Total"),
+            cost: display_width("Cost"),
+        }
+    }
 }
 
 impl ColumnWidths {
@@ -486,65 +553,184 @@ impl ColumnWidths {
         }
     }
 
+    /// Precompute natural column widths over ALL rows in the active table view,
+    /// including the trailing `TOTAL` row, so column widths never jump while
+    /// scrolling and rendering stays O(visible_rows).
     #[must_use]
-    fn from_rows(rows: &[TableRowSpec]) -> Self {
-        let mut w = Self {
-            model_min: 12,
-            api: "API".len(),
-            client: "Client".len(),
-            requests: "Reqs".len(),
-            input_raw: "Input".len(),
-            input_no_read: "Input".len(),
-            input_no_write: "Input".len(),
-            input_folded: "Input".len(),
-            output_raw: "Output".len(),
-            output_folded: "Output".len(),
-            cache_read: "C.Read".len(),
-            cache_write: "C.Write".len(),
-            cache_hit: "Cache%".len(),
-            thinking: "Think".len(),
-            total: "Total".len(),
-            cost: "Cost".len(),
-        };
-
-        for row in rows {
-            w.api = w.api.max(row.col1.chars().count());
-            w.client = w.client.max(row.col2.chars().count());
-            if row.is_total || row.requests > 0 {
-                w.requests = w.requests.max(format_tokens_short(row.requests).len());
+    pub(crate) fn from_app(app: &App) -> Self {
+        let mut w = Self::default();
+        if app.show_sessions && !app.detail_sessions.is_empty() {
+            for sess in &app.detail_sessions {
+                let api = display::infer_api_provider(sess.effective_raw_dominant_model());
+                let client = if sess.raw_client.is_empty() {
+                    std::borrow::Cow::Borrowed(sess.client.as_str())
+                } else {
+                    display::display_client(&sess.raw_client)
+                };
+                w.update_row(
+                    api,
+                    client.as_ref(),
+                    0,
+                    sess.input_tokens,
+                    sess.output_tokens,
+                    sess.cache_read_tokens,
+                    sess.cache_creation_tokens,
+                    sess.thinking_tokens,
+                    sess.total_tokens,
+                    sess.cost,
+                    false,
+                );
             }
-            w.input_raw = w.input_raw.max(format_tokens_short(row.input).len());
-            w.input_no_read = w
-                .input_no_read
-                .max(format_tokens_short(row.input.saturating_add(row.cache_read)).len());
-            w.input_no_write = w
-                .input_no_write
-                .max(format_tokens_short(row.input.saturating_add(row.cache_write)).len());
-            w.input_folded = w.input_folded.max(
-                format_tokens_short(
-                    row.input
-                        .saturating_add(row.cache_read)
-                        .saturating_add(row.cache_write),
-                )
-                .len(),
-            );
-            w.output_raw = w.output_raw.max(format_tokens_short(row.output).len());
-            w.output_folded = w
-                .output_folded
-                .max(format_tokens_short(row.output.saturating_add(row.thinking)).len());
-            w.cache_read = w.cache_read.max(format_tokens_short(row.cache_read).len());
-            w.cache_write = w
-                .cache_write
-                .max(format_tokens_short(row.cache_write).len());
-            w.cache_hit = w
-                .cache_hit
-                .max(format_cache_hit(row.input, row.cache_read, row.cache_write).len());
-            w.thinking = w.thinking.max(format_tokens_short(row.thinking).len());
-            w.total = w.total.max(format_tokens_short(row.total).len());
-            w.cost = w.cost.max(format_cost(row.cost).len());
+        } else if app.show_history && !app.history_summaries.is_empty() {
+            for summary in &app.history_summaries {
+                let total = summary.total_input
+                    + summary.total_output
+                    + summary.total_cache()
+                    + summary.total_thinking;
+                w.update_row(
+                    "",
+                    "",
+                    summary.total_requests,
+                    summary.total_input,
+                    summary.total_output,
+                    summary.total_cache_read(),
+                    summary.total_cache_creation(),
+                    summary.total_thinking,
+                    total,
+                    summary.total_cost,
+                    false,
+                );
+                for mu in &summary.models {
+                    let (_, api_col, client_col) = model_columns(app.group_by, mu, "");
+                    w.update_row(
+                        &api_col,
+                        &client_col,
+                        mu.request_count,
+                        mu.input_tokens,
+                        mu.output_tokens,
+                        mu.cache_read_tokens,
+                        mu.cache_creation_tokens,
+                        mu.thinking_tokens,
+                        mu.total_tokens(),
+                        mu.cost_usd,
+                        false,
+                    );
+                }
+            }
+        } else {
+            for mu in &app.detail_models {
+                let (_, api_col, client_col) = model_columns(app.group_by, mu, "");
+                w.update_row(
+                    &api_col,
+                    &client_col,
+                    mu.request_count,
+                    mu.input_tokens,
+                    mu.output_tokens,
+                    mu.cache_read_tokens,
+                    mu.cache_creation_tokens,
+                    mu.thinking_tokens,
+                    mu.total_tokens(),
+                    mu.cost_usd,
+                    false,
+                );
+            }
         }
 
+        // Always include the trailing TOTAL row so its width never clips or jumps.
+        w.update_row(
+            "",
+            "",
+            app.detail_total_requests,
+            app.detail_total_input,
+            app.detail_total_output,
+            app.detail_total_cache_read,
+            app.detail_total_cache_write,
+            app.detail_total_thinking,
+            app.detail_total_tokens,
+            app.detail_total_cost,
+            true,
+        );
         w
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    fn from_rows(rows: &[TableRowSpec]) -> Self {
+        let mut w = Self::default();
+        for row in rows {
+            w.update_row(
+                &row.col1,
+                &row.col2,
+                row.requests,
+                row.input,
+                row.output,
+                row.cache_read,
+                row.cache_write,
+                row.thinking,
+                row.total,
+                row.cost,
+                row.is_total,
+            );
+        }
+        w
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn update_row(
+        &mut self,
+        col1: &str,
+        col2: &str,
+        requests: u64,
+        input: u64,
+        output: u64,
+        cache_read: u64,
+        cache_write: u64,
+        thinking: u64,
+        total: u64,
+        cost: f64,
+        is_total: bool,
+    ) {
+        self.api = self.api.max(display_width(col1));
+        self.client = self.client.max(display_width(col2));
+        if is_total || requests > 0 {
+            self.requests = self
+                .requests
+                .max(display_width(&format_tokens_short(requests)));
+        }
+        self.input_raw = self
+            .input_raw
+            .max(display_width(&format_tokens_short(input)));
+        self.input_no_read = self.input_no_read.max(display_width(&format_tokens_short(
+            input.saturating_add(cache_read),
+        )));
+        self.input_no_write = self.input_no_write.max(display_width(&format_tokens_short(
+            input.saturating_add(cache_write),
+        )));
+        self.input_folded = self.input_folded.max(display_width(&format_tokens_short(
+            input.saturating_add(cache_read).saturating_add(cache_write),
+        )));
+        self.output_raw = self
+            .output_raw
+            .max(display_width(&format_tokens_short(output)));
+        self.output_folded = self.output_folded.max(display_width(&format_tokens_short(
+            output.saturating_add(thinking),
+        )));
+        self.cache_read = self
+            .cache_read
+            .max(display_width(&format_tokens_short(cache_read)));
+        self.cache_write = self
+            .cache_write
+            .max(display_width(&format_tokens_short(cache_write)));
+        self.cache_hit = self.cache_hit.max(display_width(&format_cache_hit(
+            input,
+            cache_read,
+            cache_write,
+        )));
+        self.thinking = self
+            .thinking
+            .max(display_width(&format_tokens_short(thinking)));
+        self.total = self.total.max(display_width(&format_tokens_short(total)));
+        self.cost = self.cost.max(display_width(&format_cost(cost)));
     }
 
     #[must_use]
@@ -598,8 +784,16 @@ enum AdmissionStep {
 
 impl ColumnSet {
     #[must_use]
-    fn base(mut widths: ColumnWidths, available_width: usize) -> Self {
-        let base_other = widths.total.saturating_add(widths.cost).saturating_add(2);
+    fn base(mut widths: ColumnWidths, available_width: usize, cfg: &ColumnConfig) -> Self {
+        let show_total = cfg.total_tokens;
+        let show_cost = cfg.cost;
+        let mut base_other = 0usize;
+        if show_total {
+            base_other = base_other.saturating_add(widths.total).saturating_add(1);
+        }
+        if show_cost {
+            base_other = base_other.saturating_add(widths.cost).saturating_add(1);
+        }
         if widths.model_min.saturating_add(base_other) > available_width {
             widths.model_min = available_width
                 .saturating_sub(base_other)
@@ -615,30 +809,61 @@ impl ColumnSet {
             show_cache_hit: false,
             show_thinking: false,
             show_requests: false,
-            show_total: true,
-            show_cost: true,
+            show_total,
+            show_cost,
             widths,
         }
     }
 
     #[must_use]
-    const fn with_step(mut self, step: AdmissionStep) -> Self {
+    const fn with_step_masked(mut self, step: AdmissionStep, cfg: &ColumnConfig) -> Option<Self> {
         match step {
-            AdmissionStep::Requests => self.show_requests = true,
+            AdmissionStep::Requests => {
+                if !cfg.requests {
+                    return None;
+                }
+                self.show_requests = true;
+            }
             AdmissionStep::InputOutput => {
-                self.show_input = true;
-                self.show_output = true;
+                if !cfg.input && !cfg.output {
+                    return None;
+                }
+                self.show_input = cfg.input;
+                self.show_output = cfg.output;
             }
-            AdmissionStep::Api => self.show_api = true,
-            AdmissionStep::Client => self.show_client = true,
-            AdmissionStep::CacheHit => self.show_cache_hit = true,
+            AdmissionStep::Api => {
+                if !cfg.api_provider {
+                    return None;
+                }
+                self.show_api = true;
+            }
+            AdmissionStep::Client => {
+                if !cfg.client {
+                    return None;
+                }
+                self.show_client = true;
+            }
+            AdmissionStep::CacheHit => {
+                if !cfg.cache_hit {
+                    return None;
+                }
+                self.show_cache_hit = true;
+            }
             AdmissionStep::CacheReadWrite => {
-                self.show_cache_read = true;
-                self.show_cache_write = true;
+                if !cfg.cache_read && !cfg.cache_write {
+                    return None;
+                }
+                self.show_cache_read = cfg.cache_read;
+                self.show_cache_write = cfg.cache_write;
             }
-            AdmissionStep::Thinking => self.show_thinking = true,
+            AdmissionStep::Thinking => {
+                if !cfg.thinking {
+                    return None;
+                }
+                self.show_thinking = true;
+            }
         }
-        self
+        Some(self)
     }
 
     #[must_use]
@@ -652,25 +877,6 @@ impl ColumnSet {
             })
             .sum();
         col_sum.saturating_add(widths.len().saturating_sub(1))
-    }
-
-    /// Mask responsive column choices against user config toggles.
-    /// A column is only shown if both the responsive set AND config allow it.
-    fn mask(self, cfg: &ColumnConfig) -> Self {
-        Self {
-            show_api: self.show_api && cfg.api_provider,
-            show_client: self.show_client && cfg.client,
-            show_requests: self.show_requests && cfg.requests,
-            show_input: self.show_input && cfg.input,
-            show_output: self.show_output && cfg.output,
-            show_cache_read: self.show_cache_read && cfg.cache_read,
-            show_cache_write: self.show_cache_write && cfg.cache_write,
-            show_cache_hit: self.show_cache_hit && cfg.cache_hit,
-            show_thinking: self.show_thinking && cfg.thinking,
-            show_total: self.show_total && cfg.total_tokens,
-            show_cost: self.show_cost && cfg.cost,
-            widths: self.widths,
-        }
     }
 
     /// Input and Output values as displayed.
@@ -1004,10 +1210,12 @@ impl ColumnSet {
     }
 }
 
-/// Choose which columns to display using dynamic natural column widths and atomic pair admission.
+/// Choose which columns to display using dynamic natural column widths,
+/// config-masked admission (so disabled columns never consume width budget),
+/// and atomic pair admission.
 #[must_use]
-fn choose_columns_for(width: usize, natural_widths: ColumnWidths) -> ColumnSet {
-    let mut cols = ColumnSet::base(natural_widths, width);
+fn choose_columns_for(width: usize, natural_widths: ColumnWidths, cfg: &ColumnConfig) -> ColumnSet {
+    let mut cols = ColumnSet::base(natural_widths, width, cfg);
     for step in [
         AdmissionStep::Requests,
         AdmissionStep::InputOutput,
@@ -1017,7 +1225,9 @@ fn choose_columns_for(width: usize, natural_widths: ColumnWidths) -> ColumnSet {
         AdmissionStep::CacheReadWrite,
         AdmissionStep::Thinking,
     ] {
-        let candidate = cols.with_step(step);
+        let Some(candidate) = cols.with_step_masked(step, cfg) else {
+            continue;
+        };
         if candidate.min_total_width() <= width {
             cols = candidate;
         } else {
@@ -1030,8 +1240,15 @@ fn choose_columns_for(width: usize, natural_widths: ColumnWidths) -> ColumnSet {
 /// Choose which columns to display based on terminal width using legacy defaults.
 #[cfg(test)]
 #[must_use]
+fn choose_columns_with_config(width: usize, cfg: &ColumnConfig) -> ColumnSet {
+    choose_columns_for(width, ColumnWidths::legacy_default(), cfg)
+}
+
+/// Choose which columns to display based on terminal width using legacy defaults and all columns enabled.
+#[cfg(test)]
+#[must_use]
 fn choose_columns(width: usize) -> ColumnSet {
-    choose_columns_for(width, ColumnWidths::legacy_default())
+    choose_columns_with_config(width, &ColumnConfig::default())
 }
 
 /// Apply the highlight effect to a cell style based on intensity.
@@ -1066,13 +1283,36 @@ mod tests {
         config.total_tokens = false;
         config.cost = false;
 
-        let columns = choose_columns(100).mask(&config);
+        // Disabling Reqs, Total, and Cost frees width budget so C.Read, C.Write, and Think fit at 100 cols.
+        let columns = choose_columns_with_config(100, &config);
 
         assert_eq!(
             columns.headers(),
-            ["Model", "API", "Client", "Input", "Output", "Cache%"]
+            ["Model", "API", "Client", "Input", "Output", "C.Read", "C.Write", "Cache%", "Think"]
         );
         assert_eq!(columns.headers().len(), columns.widths().len());
+        assert!(columns.min_total_width() <= 100);
+    }
+
+    #[test]
+    fn disabling_api_client_reqs_frees_budget_for_cache_and_thinking() {
+        let full = ColumnConfig::default();
+        let cols_full = choose_columns_with_config(85, &full);
+        assert!(
+            !cols_full.show_cache_read && !cols_full.show_cache_write && !cols_full.show_thinking
+        );
+
+        let masked = ColumnConfig {
+            api_provider: false,
+            client: false,
+            requests: false,
+            ..ColumnConfig::default()
+        };
+        let cols_masked = choose_columns_with_config(85, &masked);
+        assert!(cols_masked.show_cache_read);
+        assert!(cols_masked.show_cache_write);
+        assert!(cols_masked.show_thinking);
+        assert!(cols_masked.min_total_width() <= 85);
     }
 
     #[test]
@@ -1080,7 +1320,7 @@ mod tests {
         let mut config = ColumnConfig::default();
         config.cost = false;
 
-        let columns = choose_columns(30).mask(&config);
+        let columns = choose_columns_with_config(22, &config);
 
         assert_eq!(columns.headers(), ["Model", "Total"]);
         assert_eq!(columns.headers().len(), columns.widths().len());
@@ -1090,7 +1330,7 @@ mod tests {
     fn row_and_total_cells_match_visible_headers() {
         let mut config = ColumnConfig::default();
         config.total_tokens = false;
-        let columns = choose_columns(100).mask(&config);
+        let columns = choose_columns_with_config(100, &config);
 
         let row = columns.build_row(
             "model",
@@ -1118,7 +1358,7 @@ mod tests {
     #[test]
     fn wide_layout_shows_cache_and_thinking_columns() {
         let config = ColumnConfig::default();
-        let columns = choose_columns(120).mask(&config);
+        let columns = choose_columns_with_config(120, &config);
 
         assert_eq!(
             columns.headers(),
@@ -1133,7 +1373,7 @@ mod tests {
     #[test]
     fn medium_layout_hides_cache_and_thinking_columns() {
         let config = ColumnConfig::default();
-        let columns = choose_columns(90).mask(&config);
+        let columns = choose_columns_with_config(90, &config);
 
         assert_eq!(
             columns.headers(),
@@ -1146,11 +1386,11 @@ mod tests {
         let config = ColumnConfig::default();
 
         // Narrow: no cache or thinking columns, so everything folds.
-        let narrow = choose_columns(90).mask(&config);
+        let narrow = choose_columns_with_config(90, &config);
         assert_eq!(narrow.folded_in_out(100, 20, 300, 40, 5), (440, 25));
 
         // Wide: cache and thinking have their own columns, so nothing folds.
-        let wide = choose_columns(120).mask(&config);
+        let wide = choose_columns_with_config(120, &config);
         assert_eq!(wide.folded_in_out(100, 20, 300, 40, 5), (100, 20));
 
         // Only the hidden class folds: cache writes hidden, reads still shown.
@@ -1158,7 +1398,7 @@ mod tests {
             cache_write: false,
             ..ColumnConfig::default()
         };
-        let partial = choose_columns(120).mask(&partial);
+        let partial = choose_columns_with_config(120, &partial);
         assert_eq!(partial.folded_in_out(100, 20, 300, 40, 5), (140, 20));
     }
 
@@ -1197,7 +1437,7 @@ mod tests {
                     requests: toggles & 16 != 0,
                     ..ColumnConfig::default()
                 };
-                let columns = choose_columns(width).mask(&config);
+                let columns = choose_columns_with_config(width, &config);
                 if !(columns.show_input && columns.show_output) {
                     continue;
                 }
@@ -1258,9 +1498,10 @@ mod tests {
         assert_eq!(natural.total, 9);
         assert_eq!(natural.cost, 11);
 
+        let all_cols = ColumnConfig::default();
         // Verify pairs are always admitted/dropped atomically and fit within 32..=140.
         for width in 32..=140 {
-            let cols = choose_columns_for(width, natural);
+            let cols = choose_columns_for(width, natural, &all_cols);
             assert_eq!(
                 cols.show_input, cols.show_output,
                 "width {width}: Input and Output must be admitted/dropped atomically"
@@ -1307,7 +1548,7 @@ mod tests {
 
         // Render wide values at both narrow (36) and wide (130) widths and verify full value renders.
         for width in [36_u16, 130_u16] {
-            let cols = choose_columns_for(usize::from(width), natural);
+            let cols = choose_columns_for(usize::from(width), natural, &all_cols);
             let header = Row::new(cols.headers().into_iter().map(Cell::from));
             let row = Row::new(wide_row.to_cells(cols));
             let area = Rect::new(0, 0, width, 2);
@@ -1335,10 +1576,99 @@ mod tests {
             total: "123456.7B".len(),
             ..ColumnWidths::legacy_default()
         };
-        let cols = choose_columns_for(120, wide_widths);
+        let cols = choose_columns_for(120, wide_widths, &ColumnConfig::default());
         let cost_constraint = cols.widths().pop().expect("cost constraint");
         assert_eq!(cost_constraint, Constraint::Length(10));
         assert!(cols.min_total_width() <= 120);
+    }
+
+    #[test]
+    fn column_widths_use_unicode_display_width() {
+        // Two CJK characters have char count 2, but terminal display width 4.
+        let row = TableRowSpec {
+            col0: "model".to_string(),
+            col1: "東京API".to_string(), // 2*2 + 3 = 7 display cols (5 chars)
+            col2: "日本語クライアント".to_string(), // 9*2 = 18 display cols (9 chars)
+            requests: 1,
+            input: 10,
+            output: 5,
+            cache_read: 0,
+            cache_write: 0,
+            thinking: 0,
+            total: 15,
+            cost: 0.01,
+            cost_scale: CostScale::Item,
+            base_style: Style::default(),
+            use_color: false,
+            highlight_intensity: 0.0,
+            is_total: false,
+        };
+        let widths = ColumnWidths::from_rows(&[row]);
+        assert_eq!(widths.api, 7);
+        assert_eq!(widths.client, 18);
+    }
+
+    #[test]
+    fn sessions_view_renders_inferred_api_provider_and_supports_row_hover() {
+        use crossterm::event::{KeyCode, KeyEvent};
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+
+        let _guard = theme::TEST_THEME_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut app = App::new_sample(
+            &crate::config::Config::default(),
+            crate::tui::app::Scope::Today,
+        );
+        app.handle_key_for_test(KeyEvent::from(KeyCode::Char('e')));
+        assert!(app.show_sessions);
+        assert!(!app.detail_sessions.is_empty());
+
+        let area = Rect::new(0, 0, 120, 16);
+        // Hover over first session row works.
+        assert_eq!(row_at(area, &app, 5, 2), Some(0));
+
+        // Render and verify API providers ("Anthropic" and "Vertex AI") appear in Sessions view!
+        let backend = TestBackend::new(120, 16);
+        let mut terminal = Terminal::new(backend).expect("terminal");
+        terminal
+            .draw(|frame| render(frame, area, &app))
+            .expect("draw sessions");
+        let buf = terminal.backend().buffer();
+        let all_text: String = (0..16)
+            .map(|y| (0..120).map(|x| buf[(x, y)].symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            all_text.contains("Anthropic"),
+            "Sessions view must display Anthropic API provider:\n{all_text}"
+        );
+        assert!(
+            all_text.contains("Vertex AI"),
+            "Sessions view must display Vertex AI API provider:\n{all_text}"
+        );
+    }
+
+    #[test]
+    fn history_period_rows_support_hover_targeting() {
+        use crossterm::event::{KeyCode, KeyEvent};
+
+        let _guard = theme::TEST_THEME_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut app = App::new_sample(
+            &crate::config::Config::default(),
+            crate::tui::app::Scope::Month,
+        );
+        app.handle_key_for_test(KeyEvent::from(KeyCode::Char('h')));
+        assert!(app.show_history);
+        assert!(!app.history_summaries.is_empty());
+
+        let area = Rect::new(0, 0, 100, 16);
+        // Row 0 is the first History period header row; row 1 is its first indented model sub-row.
+        assert_eq!(row_at(area, &app, 5, 2), Some(0));
+        assert_eq!(row_at(area, &app, 5, 3), Some(1));
     }
 
     #[test]
@@ -1347,7 +1677,7 @@ mod tests {
         use ratatui::widgets::Widget;
 
         // Width 100 shows Input, Output and Cache% but not C.Read, C.Write, or Think.
-        let columns = choose_columns(100).mask(&ColumnConfig::default());
+        let columns = choose_columns(100);
         assert!(columns.show_cache_hit && !columns.show_cache_read && !columns.show_thinking);
 
         let header = Row::new(columns.headers().into_iter().map(Cell::from));

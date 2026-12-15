@@ -77,7 +77,8 @@ pub fn run_config(config: &Config, offline: bool) -> anyhow::Result<()> {
 }
 
 /// Run the guided editor for user-defined local sources.
-pub fn run_source_config() -> anyhow::Result<()> {
+pub fn run_source_config(config: &Config) -> anyhow::Result<()> {
+    theme::set_theme(config.theme);
     source_editor::run()
 }
 

@@ -8,7 +8,7 @@ use crate::types::{Report, SessionReport};
 
 use super::cost_color::CostScale;
 use super::helpers::{
-    bold_row, display_width, format_cache_hit, format_cache_hit_styled, format_cost,
+    bold_row, dim, display_width, format_cache_hit, format_cache_hit_styled, format_cost,
     format_cost_styled_for, format_tokens, format_tokens_short, format_tokens_styled, style_header,
     terminal_width, use_color,
 };
@@ -35,6 +35,40 @@ pub fn print_table(report: &Report, breakdown: bool, col_cfg: &crate::config::Co
         print_breakdown_table(report, col_cfg);
     } else {
         print_compact_table(report, col_cfg);
+    }
+
+    if let Some(note) = format_unpriced_footer(report) {
+        println!("{note}");
+    }
+}
+
+#[must_use]
+pub(crate) fn format_unpriced_footer(report: &Report) -> Option<String> {
+    if report.unpriced_models.is_empty() {
+        return None;
+    }
+    let models_str = if report.unpriced_models.len() <= 5 {
+        report.unpriced_models.join(", ")
+    } else {
+        let head = report.unpriced_models[..5].join(", ");
+        format!("{head}, and {} more", report.unpriced_models.len() - 5)
+    };
+    Some(format!(
+        "Note: {} unpriced request(s) for model(s): {models_str}. Configure pricing_override.json for custom models.",
+        report.unpriced_requests
+    ))
+}
+
+fn format_cost_or_unpriced_styled(
+    cost: f64,
+    unpriced_requests: u64,
+    scale: CostScale,
+    color: bool,
+) -> String {
+    if unpriced_requests > 0 && cost == 0.0 {
+        dim("—", color)
+    } else {
+        format_cost_styled_for(cost, scale, color)
     }
 }
 
@@ -302,7 +336,12 @@ fn render_breakdown(report: &Report, color: bool, cols: BreakdownCols) -> String
                 row.push(format_tokens_styled(model_total, color));
             }
             if show_cost {
-                row.push(format_cost_styled_for(model.cost_usd, cost_scale, color));
+                row.push(format_cost_or_unpriced_styled(
+                    model.cost_usd,
+                    model.unpriced_requests,
+                    cost_scale,
+                    color,
+                ));
             }
             builder.push_record(row);
         }
@@ -539,8 +578,9 @@ impl BreakdownCols {
             row.push(format_tokens_styled(total, color));
         }
         if self.show_cost {
-            row.push(format_cost_styled_for(
+            row.push(format_cost_or_unpriced_styled(
                 summary.total_cost,
+                summary.unpriced_requests,
                 cost_scale,
                 color,
             ));
@@ -579,7 +619,11 @@ impl BreakdownCols {
             row.push(format_tokens(totals.total));
         }
         if self.show_cost {
-            row.push(format_cost(report.total_cost));
+            if report.unpriced_requests > 0 && report.total_cost == 0.0 {
+                row.push("—".to_string());
+            } else {
+                row.push(format_cost(report.total_cost));
+            }
         }
     }
 }
@@ -622,6 +666,191 @@ fn grand_totals(report: &Report) -> GrandTotals {
     }
 }
 
+pub fn print_markdown(report: &Report, breakdown: bool, col_cfg: &crate::config::ColumnConfig) {
+    println!("{}", render_markdown(report, breakdown, col_cfg));
+}
+
+fn md_cell(s: &str) -> String {
+    s.replace('|', "\\|")
+}
+
+fn md_row(cells: &[String]) -> String {
+    let escaped: Vec<String> = cells.iter().map(|c| md_cell(c)).collect();
+    format!("| {} |", escaped.join(" | "))
+}
+
+fn md_header_and_separator(cols: BreakdownCols, breakdown: bool) -> (String, String) {
+    let text_cols = 1 + usize::from(breakdown)
+        * (1 + usize::from(cols.show_api) + usize::from(cols.show_client));
+    let mut header: Vec<String> = vec!["Date".into()];
+    if breakdown {
+        header.push("Model".into());
+        if cols.show_api {
+            header.push("API Provider".into());
+        }
+        if cols.show_client {
+            header.push("Client".into());
+        }
+    }
+    if cols.show_in {
+        header.push("Input".into());
+    }
+    if cols.show_out {
+        header.push("Output".into());
+    }
+    if cols.show_cw {
+        header.push("Cache Write".into());
+    }
+    if cols.show_cr {
+        header.push("Cache Read".into());
+    }
+    if cols.show_cache_hit {
+        header.push("Cache %".into());
+    }
+    if cols.show_total {
+        header.push("Total Tokens".into());
+    }
+    if cols.show_cost {
+        header.push("Cost".into());
+    }
+
+    let sep: Vec<String> = (0..header.len())
+        .map(|idx| {
+            if idx < text_cols {
+                ":---".to_string()
+            } else {
+                "---:".to_string()
+            }
+        })
+        .collect();
+    (md_row(&header), format!("| {} |", sep.join(" | ")))
+}
+
+fn md_model_row(
+    model: &crate::types::ModelUsage,
+    cols: BreakdownCols,
+    cost_scale: CostScale,
+) -> String {
+    let mut mrow: Vec<String> = vec![String::new(), display::display_model(&model.model)];
+    if cols.show_api {
+        mrow.push(display::infer_api_provider(model.effective_raw_model()).to_string());
+    }
+    if cols.show_client {
+        mrow.push(display::display_client(&model.provider).into_owned());
+    }
+    let (shown_in, shown_out) = cols.folded_in_out(
+        model.input_tokens,
+        model.output_tokens,
+        model.cache_read_tokens,
+        model.cache_creation_tokens,
+        model.thinking_tokens,
+    );
+    if cols.show_in {
+        mrow.push(format_tokens(shown_in));
+    }
+    if cols.show_out {
+        mrow.push(format_tokens(shown_out));
+    }
+    if cols.show_cw {
+        mrow.push(format_tokens(model.cache_creation_tokens));
+    }
+    if cols.show_cr {
+        mrow.push(format_tokens(model.cache_read_tokens));
+    }
+    if cols.show_cache_hit {
+        mrow.push(format_cache_hit(
+            model.input_tokens,
+            model.cache_read_tokens,
+            model.cache_creation_tokens,
+        ));
+    }
+    if cols.show_total {
+        mrow.push(format_tokens(model.total_tokens()));
+    }
+    if cols.show_cost {
+        mrow.push(format_cost_or_unpriced_styled(
+            model.cost_usd,
+            model.unpriced_requests,
+            cost_scale,
+            false,
+        ));
+    }
+    md_row(&mrow)
+}
+
+#[must_use]
+pub fn render_markdown(
+    report: &Report,
+    breakdown: bool,
+    col_cfg: &crate::config::ColumnConfig,
+) -> String {
+    if report.summaries.is_empty() {
+        return "No usage data found.".to_string();
+    }
+
+    let cols = BreakdownCols {
+        show_in: true,
+        show_out: true,
+        show_cw: true,
+        show_cr: true,
+        show_cache_hit: true,
+        show_client: breakdown,
+        show_api: breakdown,
+        show_total: true,
+        show_cost: true,
+    }
+    .mask(col_cfg);
+
+    let (header_line, sep_line) = md_header_and_separator(cols, breakdown);
+    let mut lines = vec![header_line, sep_line];
+
+    let cost_scale = CostScale::from_period(&report.period);
+    for summary in &report.summaries {
+        let mut row: Vec<String> = vec![if breakdown {
+            format!("**{}**", summary.label)
+        } else {
+            summary.label.clone()
+        }];
+        if breakdown {
+            row.push(String::new());
+            if cols.show_api {
+                row.push(String::new());
+            }
+            if cols.show_client {
+                row.push(String::new());
+            }
+        }
+        cols.push_summary_metric_cols(&mut row, summary, cost_scale, false);
+        lines.push(md_row(&row));
+
+        if breakdown {
+            for model in &summary.models {
+                lines.push(md_model_row(model, cols, cost_scale));
+            }
+        }
+    }
+
+    let mut total_row: Vec<String> = vec!["**TOTAL**".into()];
+    if breakdown {
+        total_row.push(String::new());
+        if cols.show_api {
+            total_row.push(String::new());
+        }
+        if cols.show_client {
+            total_row.push(String::new());
+        }
+    }
+    cols.push_grand_total_cols(&mut total_row, report);
+    lines.push(md_row(&total_row));
+
+    if let Some(note) = format_unpriced_footer(report) {
+        lines.push(String::new());
+        lines.push(note);
+    }
+
+    lines.join("\n")
+}
+
 pub fn print_statusline(
     total_cost: f64,
     total_tokens: u64,
@@ -646,16 +875,25 @@ pub fn print_statusline(
 }
 
 pub fn print_budget(status: &crate::pacemaker::BudgetStatus) {
+    let rendered = render_budget(status);
+    if rendered.is_empty() {
+        println!("No budgets configured. Set [budget] in ~/.config/tokemon/config.toml");
+    } else {
+        println!("{rendered}");
+    }
+}
+
+#[must_use]
+pub(crate) fn render_budget(status: &crate::pacemaker::BudgetStatus) -> String {
     let lines = [
         ("Daily", status.daily),
         ("Weekly", status.weekly),
         ("Monthly", status.monthly),
     ];
 
-    let mut any = false;
+    let mut out = Vec::new();
     for (label, budget) in &lines {
         if let Some(bp) = budget {
-            any = true;
             let (spent, limit) = (bp.spent, bp.limit);
             let pct = if limit > 0.0 {
                 spent / limit * 100.0
@@ -663,7 +901,7 @@ pub fn print_budget(status: &crate::pacemaker::BudgetStatus) {
                 0.0
             };
             let bar = progress_bar(pct, 10);
-            let status = if pct > 100.0 {
+            let status_flag = if pct > 100.0 {
                 "OVER"
             } else if pct > 90.0 {
                 "!!"
@@ -672,21 +910,25 @@ pub fn print_budget(status: &crate::pacemaker::BudgetStatus) {
             } else {
                 "ok"
             };
-            println!(
-                "{:<8} ${:>8.2} / ${:<8.2} [{}] {:>5.1}%  {}",
-                format!("{}:", label),
+            let proj = match bp.projected_spend {
+                Some(p) => format!("proj ${p:.2}"),
+                None => "proj —".to_string(),
+            };
+            out.push(format!(
+                "{:<8} ${:>8.2} / ${:<8.2} [{}] {:>5.1}%  {:<4}  [{}]  {}",
+                format!("{label}:"),
                 spent,
                 limit,
                 bar,
                 pct,
-                status
-            );
+                status_flag,
+                bp.pace_status.label(),
+                proj
+            ));
         }
     }
 
-    if !any {
-        println!("No budgets configured. Set [budget] in ~/.config/tokemon/config.toml");
-    }
+    out.join("\n")
 }
 
 fn progress_bar(pct: f64, width: usize) -> String {
@@ -822,9 +1064,13 @@ mod tests {
                 total_thinking: 0,
                 total_cost: 1.25,
                 total_requests: 1,
+                unpriced_requests: 0,
             }],
             total_cost: 1.25,
             total_tokens: 150,
+            unpriced_requests: 0,
+            unpriced_models: Vec::new(),
+            priced_coverage_pct: None,
         };
 
         let cfg = ColumnConfig {
@@ -886,9 +1132,13 @@ mod tests {
                 total_thinking: 5,
                 total_cost: 1.99,
                 total_requests: 1,
+                unpriced_requests: 0,
             }],
             total_cost: 1.99,
             total_tokens: 465,
+            unpriced_requests: 0,
+            unpriced_models: Vec::new(),
+            priced_coverage_pct: None,
         };
 
         let parse_rows = |rendered: &str| -> Vec<Vec<String>> {
@@ -987,5 +1237,109 @@ mod tests {
             breakdown_wide[3],
             ["TOTAL", "", "100", "25", "40", "300", "68.2%", "465", "$1.99"]
         );
+    }
+
+    #[test]
+    fn unpriced_zero_cost_renders_em_dash_and_footer_note() {
+        use super::{format_unpriced_footer, render_breakdown, render_compact, BreakdownCols};
+        use crate::types::{ModelUsage, PeriodSummary, Report};
+        use chrono::{NaiveDate, Utc};
+
+        let report = Report {
+            period: "daily".to_string(),
+            generated_at: Utc::now(),
+            providers_found: vec!["custom".to_string()],
+            summaries: vec![PeriodSummary {
+                date: NaiveDate::from_ymd_opt(2026, 2, 1).expect("valid date"),
+                label: "2026-02-01".to_string(),
+                models: vec![ModelUsage {
+                    model: "unknown-local-model".to_string(),
+                    provider: "custom".to_string(),
+                    input_tokens: 100,
+                    output_tokens: 50,
+                    cost_usd: 0.0,
+                    request_count: 2,
+                    unpriced_requests: 2,
+                    ..Default::default()
+                }],
+                total_input: 100,
+                total_output: 50,
+                total_thinking: 0,
+                total_cost: 0.0,
+                total_requests: 2,
+                unpriced_requests: 2,
+            }],
+            total_cost: 0.0,
+            total_tokens: 150,
+            unpriced_requests: 2,
+            unpriced_models: vec!["unknown-local-model".to_string()],
+            priced_coverage_pct: Some(0.0),
+        };
+
+        let cols = BreakdownCols {
+            show_in: true,
+            show_out: true,
+            show_cw: false,
+            show_cr: false,
+            show_cache_hit: false,
+            show_client: false,
+            show_api: false,
+            show_total: true,
+            show_cost: true,
+        };
+
+        let compact = render_compact(&report, false, cols);
+        assert!(compact.contains('—'));
+        assert!(!compact.contains("$0.00"));
+
+        let breakdown = render_breakdown(&report, false, cols);
+        assert!(breakdown.contains('—'));
+        assert!(!breakdown.contains("$0.00"));
+
+        let footer = format_unpriced_footer(&report).expect("footer note");
+        assert!(footer.contains("2 unpriced request(s)"));
+        assert!(footer.contains("unknown-local-model"));
+
+        let md_compact =
+            super::render_markdown(&report, false, &crate::config::ColumnConfig::default());
+        assert!(md_compact.contains("| Date | Input |"));
+        assert!(md_compact.contains("| :--- | ---: |"));
+        assert!(md_compact.contains("| **TOTAL** |"));
+        assert!(md_compact.contains("| — |"));
+        assert!(md_compact.contains("Note: 2 unpriced request(s)"));
+
+        let md_breakdown =
+            super::render_markdown(&report, true, &crate::config::ColumnConfig::default());
+        assert!(md_breakdown.contains("| Date | Model | API Provider | Client |"));
+        assert!(md_breakdown.contains("unknown-local-model"));
+    }
+
+    #[test]
+    fn render_budget_displays_pace_badge_and_projected_spend() {
+        use crate::pacemaker::{BudgetPeriod, BudgetStatus, PaceStatus};
+
+        let status = BudgetStatus {
+            daily: Some(BudgetPeriod {
+                spent: 5.0,
+                limit: 100.0,
+                projected_spend: None,
+                pace_status: PaceStatus::EarlyWindow,
+            }),
+            weekly: Some(BudgetPeriod {
+                spent: 50.0,
+                limit: 100.0,
+                projected_spend: Some(120.0),
+                pace_status: PaceStatus::Ahead,
+            }),
+            monthly: None,
+        };
+
+        let rendered = super::render_budget(&status);
+        assert!(rendered.contains("Daily:"));
+        assert!(rendered.contains("[early]"));
+        assert!(rendered.contains("proj —"));
+        assert!(rendered.contains("Weekly:"));
+        assert!(rendered.contains("[ahead]"));
+        assert!(rendered.contains("proj $120.00"));
     }
 }

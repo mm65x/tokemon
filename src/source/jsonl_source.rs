@@ -166,6 +166,7 @@ impl<C: JsonlSourceConfig> super::Source for JsonlSource<C> {
                 } else {
                     0
                 },
+                cache_creation_1h_tokens: 0,
                 thinking_tokens: 0,
                 cost_usd: None,
                 message_id: if C::HAS_REQUEST_IDS {

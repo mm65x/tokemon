@@ -153,6 +153,7 @@ impl super::Source for CopilotSource {
                 output_tokens,
                 cache_read_tokens,
                 cache_creation_tokens,
+                cache_creation_1h_tokens: 0,
                 thinking_tokens,
                 cost_usd: None,
                 message_id,

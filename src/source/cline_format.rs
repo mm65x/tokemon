@@ -177,6 +177,7 @@ impl ClineFormat {
                 output_tokens: req_data.tokens_out.unwrap_or(0),
                 cache_read_tokens: req_data.cache_reads.unwrap_or(0),
                 cache_creation_tokens: req_data.cache_writes.unwrap_or(0),
+                cache_creation_1h_tokens: 0,
                 thinking_tokens: 0,
                 cost_usd: req_data.cost,
                 message_id: None,

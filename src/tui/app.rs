@@ -1608,11 +1608,7 @@ fn sort_sessions(sessions: &mut [SessionSummary], order: SortOrder) {
 }
 
 fn recompute_summary_totals(summary: &mut PeriodSummary) {
-    summary.total_input = summary.models.iter().map(|m| m.input_tokens).sum();
-    summary.total_output = summary.models.iter().map(|m| m.output_tokens).sum();
-    summary.total_thinking = summary.models.iter().map(|m| m.thinking_tokens).sum();
-    summary.total_cost = summary.models.iter().map(|m| m.cost_usd).sum();
-    summary.total_requests = summary.models.iter().map(|m| m.request_count).sum();
+    rollup::recompute_summary_totals(summary);
 }
 
 /// Merge two sets of period summaries (e.g. historical All Time base + current
@@ -1746,6 +1742,7 @@ mod tests {
             total_thinking: 0,
             total_cost: 0.0,
             total_requests: 0,
+            unpriced_requests: 0,
         }
     }
 
@@ -1863,6 +1860,7 @@ mod tests {
             total_thinking: 0,
             total_cost: 0.5,
             total_requests: 1,
+            unpriced_requests: 0,
         };
         let boundary_base = PeriodSummary {
             date: NaiveDate::from_ymd_opt(2026, 2, 2).expect("valid date"),
@@ -1879,6 +1877,7 @@ mod tests {
             total_thinking: 0,
             total_cost: 1.0,
             total_requests: 2,
+            unpriced_requests: 0,
         };
         let boundary_recent = PeriodSummary {
             date: NaiveDate::from_ymd_opt(2026, 2, 2).expect("valid date"),
@@ -1895,6 +1894,7 @@ mod tests {
             total_thinking: 0,
             total_cost: 1.5,
             total_requests: 3,
+            unpriced_requests: 0,
         };
 
         let merged = merge_period_summaries(&[old_week, boundary_base], &[boundary_recent]);
@@ -1933,6 +1933,7 @@ mod tests {
             output_tokens: 30,
             cache_read_tokens: 0,
             cache_creation_tokens: 0,
+            cache_creation_1h_tokens: 0,
             thinking_tokens: 0,
             cost_usd: Some(0.5),
             message_id: None,

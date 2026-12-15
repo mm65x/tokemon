@@ -747,6 +747,12 @@ impl McpServer {
 
         let total_cost: f64 = summaries.iter().map(|s| s.total_cost).sum();
         let total_tokens: u64 = filtered.iter().map(Record::total_tokens).sum();
+        let (unpriced_requests, mut unpriced_models, mut priced_coverage_pct) =
+            rollup::summarize_unpriced(&summaries);
+        if self.cli.no_cost || self.config.no_cost {
+            unpriced_models.clear();
+            priced_coverage_pct = None;
+        }
 
         let report = crate::types::Report {
             period: period.to_string(),
@@ -755,6 +761,9 @@ impl McpServer {
             summaries,
             total_cost,
             total_tokens,
+            unpriced_requests,
+            unpriced_models,
+            priced_coverage_pct,
         };
         serde_json::to_string_pretty(&report).map_err(|e| e.to_string())
     }
@@ -1515,7 +1524,9 @@ fn build_usage_today_json(
         input_tokens += rec.input_tokens;
         output_tokens += rec.output_tokens;
         cache_read_tokens += rec.cache_read_tokens;
-        cache_write_tokens += rec.cache_creation_tokens;
+        cache_write_tokens += rec
+            .cache_creation_tokens
+            .saturating_add(rec.cache_creation_1h_tokens);
         thinking_tokens += rec.thinking_tokens;
         total_tokens += rec.total_tokens();
         total_cost += rec.cost_usd.unwrap_or(0.0);
@@ -1571,6 +1582,8 @@ fn build_budget_status_json(
             "remaining": remaining,
             "percent": pct,
             "over_budget": bp.spent > bp.limit,
+            "projected_spend": bp.projected_spend.map(round_usd),
+            "pace_status": bp.pace_status,
         })
     };
     let tz_label = match tz {
@@ -1803,6 +1816,7 @@ mod tests {
             output_tokens: 500,
             cache_read_tokens: 2000,
             cache_creation_tokens: 500,
+            cache_creation_1h_tokens: 0,
             thinking_tokens: 100,
             cost_usd: Some(cost),
             message_id: None,

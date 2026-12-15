@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -14,8 +14,43 @@ const PRICING_URL: &str =
     "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json";
 const CACHE_TTL_SECS: u64 = 3600; // 1 hour
 const COMPACT_PRICING_FILENAME: &str = "pricing_compact.json";
-const COMPACT_FORMAT_VERSION: u32 = 1;
+const COMPACT_FORMAT_VERSION: u32 = 2;
 const PRICING_OVERRIDE_FILENAME: &str = "pricing_override.json";
+const LONG_CONTEXT_THRESHOLD_TOKENS: u64 = 200_000;
+
+/// Generic model/router tokens that must never fuzzy/prefix-match catalog entries.
+const FUZZY_BLOCKLIST: &[&str] = &[
+    "auto",
+    "mini",
+    "chat",
+    "base",
+    "claude",
+    "anthropic",
+    "gemini",
+    "model",
+    "router",
+    "default",
+];
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CostStatus {
+    Reported,
+    CatalogPriced,
+    OverridePriced,
+    SelfHostedFree,
+    Unpriced,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PricingProvenance {
+    pub source: String,
+    pub matched_key: Option<String>,
+    pub match_kind: String,
+    pub snapshot_age_days: Option<u64>,
+}
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct ModelPricing {
@@ -35,6 +70,42 @@ pub struct ModelPricing {
         alias = "cache_creation_input_token_cost"
     )]
     pub cache_creation_cost: Option<f64>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        alias = "cache_creation_input_token_cost_above_1hr"
+    )]
+    pub cache_creation_1h_cost: Option<f64>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        alias = "input_cost_per_token_above_200k_tokens"
+    )]
+    pub input_cost_per_token_above_200k: Option<f64>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        alias = "output_cost_per_token_above_200k_tokens"
+    )]
+    pub output_cost_per_token_above_200k: Option<f64>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        alias = "cache_read_input_token_cost_above_200k_tokens"
+    )]
+    pub cache_read_cost_above_200k: Option<f64>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        alias = "cache_creation_input_token_cost_above_200k_tokens"
+    )]
+    pub cache_creation_cost_above_200k: Option<f64>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        alias = "cache_creation_input_token_cost_above_1hr_above_200k_tokens"
+    )]
+    pub cache_creation_1h_cost_above_200k: Option<f64>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -55,6 +126,8 @@ struct PrefixEntry {
 
 pub struct PricingEngine {
     models: HashMap<String, ModelPricing>,
+    override_keys: HashSet<String>,
+    snapshot_age_days: Option<u64>,
     prefix_index: OnceLock<Vec<PrefixEntry>>,
 }
 
@@ -72,6 +145,106 @@ impl PricingEngine {
     #[must_use]
     pub fn has_prices(&self) -> bool {
         !self.models.is_empty()
+    }
+
+    /// Number of pricing entries loaded (base catalog + overrides).
+    #[must_use]
+    pub fn model_count(&self) -> usize {
+        self.models.len()
+    }
+
+    /// Number of model keys provided or modified by local overrides.
+    #[must_use]
+    pub fn override_count(&self) -> usize {
+        self.override_keys.len()
+    }
+
+    /// Age in whole days of the on-disk pricing catalog snapshot, if known.
+    #[must_use]
+    pub fn snapshot_age_days(&self) -> Option<u64> {
+        self.snapshot_age_days
+    }
+
+    /// Path to the cached remote pricing catalog.
+    #[must_use]
+    pub fn cache_file_path() -> PathBuf {
+        Self::cache_path()
+    }
+
+    /// Path to the user pricing override file.
+    #[must_use]
+    pub fn override_file_path() -> PathBuf {
+        Self::override_path()
+    }
+
+    /// Explain how `model` would be priced by this engine without mutating records.
+    #[allow(dead_code)]
+    #[must_use]
+    pub fn explain_pricing(&self, model: &str) -> (CostStatus, PricingProvenance) {
+        if model.trim().is_empty() {
+            return (
+                CostStatus::Unpriced,
+                PricingProvenance {
+                    source: "unpriced".to_string(),
+                    matched_key: None,
+                    match_kind: "missing_model".to_string(),
+                    snapshot_age_days: self.snapshot_age_days,
+                },
+            );
+        }
+
+        match self.find_pricing_resolved(model) {
+            Some((key, pricing, match_kind)) => {
+                let is_override = self.override_keys.contains(key);
+                let status = if pricing.is_explicit_zero() {
+                    CostStatus::SelfHostedFree
+                } else if is_override {
+                    CostStatus::OverridePriced
+                } else {
+                    CostStatus::CatalogPriced
+                };
+                let source = if is_override { "override" } else { "catalog" };
+                (
+                    status,
+                    PricingProvenance {
+                        source: source.to_string(),
+                        matched_key: Some(key.to_string()),
+                        match_kind: match_kind.to_string(),
+                        snapshot_age_days: self.snapshot_age_days,
+                    },
+                )
+            }
+            None => (
+                CostStatus::Unpriced,
+                PricingProvenance {
+                    source: "unpriced".to_string(),
+                    matched_key: None,
+                    match_kind: "none".to_string(),
+                    snapshot_age_days: self.snapshot_age_days,
+                },
+            ),
+        }
+    }
+
+    /// Explain the effective cost status & provenance of a `Record`.
+    #[allow(dead_code)]
+    #[must_use]
+    pub fn explain_record(&self, record: &Record) -> (CostStatus, PricingProvenance) {
+        if record.cost_usd.is_some_and(|c| c > 0.0) {
+            return (
+                CostStatus::Reported,
+                PricingProvenance {
+                    source: "reported".to_string(),
+                    matched_key: record.model.clone(),
+                    match_kind: "provider_reported".to_string(),
+                    snapshot_age_days: self.snapshot_age_days,
+                },
+            );
+        }
+        match record.model.as_deref() {
+            Some(model) => self.explain_pricing(model),
+            None => self.explain_pricing(""),
+        }
     }
 
     fn load_base(offline: bool) -> Result<Self> {
@@ -101,13 +274,16 @@ impl PricingEngine {
         match Self::fetch_remote() {
             Ok(data) => {
                 match Self::parse_pricing(&data) {
-                    Ok(engine) => {
+                    Ok(mut engine) => {
                         // Save to cache only if valid
                         if let Some(parent) = cache_path.parent() {
                             let _ = fs::create_dir_all(parent);
                         }
                         if fs::write(&cache_path, &data).is_ok() {
                             Self::write_compact_cache(&cache_path, &compact_path, &engine.models);
+                            engine.snapshot_age_days = Self::file_age_days(&cache_path);
+                        } else {
+                            engine.snapshot_age_days = Some(0);
                         }
                         Ok(engine)
                     }
@@ -150,32 +326,36 @@ impl PricingEngine {
     fn empty() -> Self {
         Self {
             models: HashMap::new(),
+            override_keys: HashSet::new(),
+            snapshot_age_days: None,
             prefix_index: OnceLock::new(),
         }
     }
 
     /// Apply costs to all entries in-place, caching pricing lookups per model.
+    ///
+    /// Records whose model is missing or unpriced remain `cost_usd = None`
+    /// rather than `$0.00`. Explicitly free (`$0.0`) catalog or override models
+    /// receive `Some(0.0)`.
     pub fn apply_costs(&self, entries: &mut [Record]) {
-        use std::collections::HashMap;
         let mut pricing_cache: HashMap<&str, Option<&ModelPricing>> = HashMap::new();
 
         for entry in entries.iter_mut() {
-            // Skip records that already have a positive cost — these were
-            // priced correctly on a previous run and re-pricing would cause
-            // cost fluctuations when records are loaded from cache.
+            // Skip records that already have a positive reported/cached cost —
+            // re-pricing would cause cost fluctuations when records are loaded
+            // from cache.
             //
-            // Records with `Some(0.0)` are treated as *unpriced*: some
-            // source parsers store `cost: 0` when they don't know the
-            // price for a model, so we give the pricing engine a chance
-            // to fill in the real cost.
+            // Records with `Some(0.0)` are treated as unverified/unpriced unless
+            // a catalog/override entry explicitly prices them at `$0.0`: some
+            // parsers store `cost: 0` when they don't know the model price.
             if entry.cost_usd.is_some_and(|c| c > 0.0) {
                 continue;
             }
 
             let model = match &entry.model {
-                Some(m) if !m.is_empty() => m.as_str(),
+                Some(m) if !m.trim().is_empty() => m.as_str(),
                 _ => {
-                    entry.cost_usd = Some(0.0);
+                    entry.cost_usd = None;
                     continue;
                 }
             };
@@ -184,41 +364,69 @@ impl PricingEngine {
                 .entry(model)
                 .or_insert_with(|| self.find_pricing(model));
 
-            let cost = match pricing {
-                Some(p) => {
-                    let mut c = 0.0;
-                    c += entry.input_tokens as f64 * p.input_cost_per_token.unwrap_or(0.0);
-                    c += entry.output_tokens as f64 * p.output_cost_per_token.unwrap_or(0.0);
-                    c += entry.cache_read_tokens as f64 * p.cache_read_cost.unwrap_or(0.0);
-                    c += entry.cache_creation_tokens as f64 * p.cache_creation_cost.unwrap_or(0.0);
-                    c += entry.thinking_tokens as f64 * p.output_cost_per_token.unwrap_or(0.0);
-                    c
-                }
-                None => 0.0,
-            };
-            entry.cost_usd = Some(cost);
+            entry.cost_usd = pricing.map(|p| calculate_entry_cost(entry, p));
         }
     }
 
     /// Resolve model pricing, preferring an explicit Vertex route.
     fn find_pricing(&self, model: &str) -> Option<&ModelPricing> {
+        self.find_pricing_resolved(model)
+            .map(|(_, pricing, _)| pricing)
+    }
+
+    fn find_pricing_resolved(&self, model: &str) -> Option<(&str, &ModelPricing, &'static str)> {
         let (route, plain_model) = split_pricing_route(model);
         let normalized = normalize_model_name(plain_model);
-        let mut candidates = Vec::with_capacity(10);
+        let is_blocklisted_query = is_fuzzy_blocklisted(&normalized);
+        let mut candidates: Vec<(String, &'static str)> = Vec::with_capacity(12);
+
+        if let Some((k, p)) = self.models.get_key_value(model) {
+            if p.has_any_rate() && (!is_blocklisted_query || self.override_keys.contains(k)) {
+                return Some((k.as_str(), p, "exact"));
+            }
+        }
 
         if let Some(provider) = route {
-            push_model_candidates(&mut candidates, Some(provider), plain_model, &normalized);
+            push_model_candidates(
+                &mut candidates,
+                Some(provider),
+                plain_model,
+                &normalized,
+                "routed_variant",
+            );
         }
-        push_model_candidates(&mut candidates, None, plain_model, &normalized);
+        push_model_candidates(
+            &mut candidates,
+            None,
+            plain_model,
+            &normalized,
+            "normalized",
+        );
 
-        for provider in ordered_provider_prefixes(route, &normalized) {
-            push_model_candidates(&mut candidates, Some(provider), plain_model, &normalized);
-        }
-
-        for candidate in candidates {
-            if let Some(pricing) = self.models.get(&candidate) {
-                return Some(pricing);
+        if !is_blocklisted_query {
+            for provider in ordered_provider_prefixes(route, &normalized) {
+                push_model_candidates(
+                    &mut candidates,
+                    Some(provider),
+                    plain_model,
+                    &normalized,
+                    "provider_prefixed",
+                );
             }
+        }
+
+        for (candidate, kind) in candidates {
+            if let Some((k, p)) = self.models.get_key_value(&candidate) {
+                if p.has_any_rate() && (!is_blocklisted_query || self.override_keys.contains(k)) {
+                    let effective_kind = if candidate == model { "exact" } else { kind };
+                    return Some((k.as_str(), p, effective_kind));
+                }
+            }
+        }
+
+        // Generic tokens in FUZZY_BLOCKLIST never fuzzy/prefix-match catalog entries.
+        if is_blocklisted_query {
+            return None;
         }
 
         // Fall back to a deterministic longest-prefix match using cached normalized
@@ -227,6 +435,7 @@ impl PricingEngine {
         let index = self.prefix_index.get_or_init(|| {
             self.models
                 .iter()
+                .filter(|(_, pricing)| pricing.has_any_rate())
                 .map(|(key, pricing)| {
                     let (key_route, plain_key) = split_pricing_route(key);
                     PrefixEntry {
@@ -242,6 +451,11 @@ impl PricingEngine {
         let mut matches: Vec<(&str, &ModelPricing, usize, usize)> = index
             .iter()
             .filter_map(|entry| {
+                if is_fuzzy_blocklisted(&entry.normalized_key)
+                    && !self.override_keys.contains(&entry.key)
+                {
+                    return None;
+                }
                 model_prefix_matches(&normalized, &entry.normalized_key).then_some((
                     entry.key.as_str(),
                     &entry.pricing,
@@ -255,7 +469,9 @@ impl PricingEngine {
                 .then_with(|| a.3.cmp(&b.3))
                 .then_with(|| a.0.cmp(b.0))
         });
-        matches.first().map(|(_, pricing, _, _)| *pricing)
+        matches
+            .first()
+            .map(|(key, pricing, _, _)| (*key, *pricing, "prefix"))
     }
 
     fn cache_path() -> PathBuf {
@@ -279,6 +495,12 @@ impl PricingEngine {
             modified(Self::cache_path()),
             modified(Self::override_path()),
         )
+    }
+
+    fn file_age_days(path: &Path) -> Option<u64> {
+        let modified = fs::metadata(path).ok()?.modified().ok()?;
+        let age = SystemTime::now().duration_since(modified).ok()?;
+        Some(age.as_secs() / 86_400)
     }
 
     fn apply_overrides_from_path(&mut self, path: &Path) -> Result<()> {
@@ -306,6 +528,7 @@ impl PricingEngine {
 
     fn merge_overrides(&mut self, overrides: HashMap<String, ModelPricing>) {
         for (model, override_pricing) in overrides {
+            self.override_keys.insert(model.clone());
             if let Some(base_pricing) = self.models.get_mut(&model) {
                 base_pricing.merge(&override_pricing);
             } else {
@@ -330,6 +553,7 @@ impl PricingEngine {
     }
 
     fn load_cached_or_parse(cache_path: &Path, compact_path: &Path) -> Result<Self> {
+        let age_days = Self::file_age_days(cache_path);
         if let Some((secs, nanos, len)) = Self::file_stamp(cache_path) {
             if let Ok(compact_data) = fs::read_to_string(compact_path) {
                 if let Ok(compact) = serde_json::from_str::<CompactPricingCache>(&compact_data) {
@@ -340,6 +564,8 @@ impl PricingEngine {
                     {
                         return Ok(Self {
                             models: compact.models,
+                            override_keys: HashSet::new(),
+                            snapshot_age_days: age_days,
                             prefix_index: OnceLock::new(),
                         });
                     }
@@ -348,7 +574,8 @@ impl PricingEngine {
         }
 
         let raw = fs::read_to_string(cache_path)?;
-        let engine = Self::parse_pricing(&raw)?;
+        let mut engine = Self::parse_pricing(&raw)?;
+        engine.snapshot_age_days = age_days;
         Self::write_compact_cache(cache_path, compact_path, &engine.models);
         Ok(engine)
     }
@@ -392,16 +619,104 @@ impl PricingEngine {
     }
 
     fn parse_pricing(data: &str) -> Result<Self> {
-        let models: HashMap<String, ModelPricing> = serde_json::from_str(data)
+        let mut models: HashMap<String, ModelPricing> = serde_json::from_str(data)
             .map_err(|e| TokemonError::Pricing(format!("failed to parse pricing JSON: {e}")))?;
+        models.retain(|key, pricing| key != "sample_spec" && pricing.has_any_rate());
         Ok(Self {
             models,
+            override_keys: HashSet::new(),
+            snapshot_age_days: None,
             prefix_index: OnceLock::new(),
         })
     }
 }
 
+fn calculate_entry_cost(entry: &Record, p: &ModelPricing) -> f64 {
+    let prompt_tokens = entry
+        .input_tokens
+        .saturating_add(entry.cache_read_tokens)
+        .saturating_add(entry.cache_creation_tokens)
+        .saturating_add(entry.cache_creation_1h_tokens);
+    let long_ctx = prompt_tokens > LONG_CONTEXT_THRESHOLD_TOKENS;
+
+    let input_rate = if long_ctx {
+        p.input_cost_per_token_above_200k.or(p.input_cost_per_token)
+    } else {
+        p.input_cost_per_token
+    }
+    .unwrap_or(0.0);
+
+    let output_rate = if long_ctx {
+        p.output_cost_per_token_above_200k
+            .or(p.output_cost_per_token)
+    } else {
+        p.output_cost_per_token
+    }
+    .unwrap_or(0.0);
+
+    let cache_read_rate = if long_ctx {
+        p.cache_read_cost_above_200k.or(p.cache_read_cost)
+    } else {
+        p.cache_read_cost
+    }
+    .unwrap_or(0.0);
+
+    let cache_creation_rate = if long_ctx {
+        p.cache_creation_cost_above_200k.or(p.cache_creation_cost)
+    } else {
+        p.cache_creation_cost
+    }
+    .unwrap_or(0.0);
+
+    let cache_creation_1h_rate = if long_ctx {
+        p.cache_creation_1h_cost_above_200k
+            .or(p.cache_creation_1h_cost)
+    } else {
+        p.cache_creation_1h_cost
+    }
+    .unwrap_or(2.0 * input_rate);
+
+    let mut c = 0.0;
+    c += entry.input_tokens as f64 * input_rate;
+    c += entry.output_tokens as f64 * output_rate;
+    c += entry.cache_read_tokens as f64 * cache_read_rate;
+    c += entry.cache_creation_tokens as f64 * cache_creation_rate;
+    c += entry.cache_creation_1h_tokens as f64 * cache_creation_1h_rate;
+    c += entry.thinking_tokens as f64 * output_rate;
+    c
+}
+
 impl ModelPricing {
+    #[must_use]
+    pub fn has_any_rate(&self) -> bool {
+        self.input_cost_per_token.is_some()
+            || self.output_cost_per_token.is_some()
+            || self.cache_read_cost.is_some()
+            || self.cache_creation_cost.is_some()
+            || self.cache_creation_1h_cost.is_some()
+            || self.input_cost_per_token_above_200k.is_some()
+            || self.output_cost_per_token_above_200k.is_some()
+            || self.cache_read_cost_above_200k.is_some()
+            || self.cache_creation_cost_above_200k.is_some()
+            || self.cache_creation_1h_cost_above_200k.is_some()
+    }
+
+    #[allow(dead_code)]
+    #[must_use]
+    pub fn is_explicit_zero(&self) -> bool {
+        self.has_any_rate()
+            && self.input_cost_per_token.unwrap_or(0.0) == 0.0
+            && self.output_cost_per_token.unwrap_or(0.0) == 0.0
+            && self.cache_read_cost.unwrap_or(0.0) == 0.0
+            && self.cache_creation_cost.unwrap_or(0.0) == 0.0
+            && self.cache_creation_1h_cost.unwrap_or(0.0) == 0.0
+            && self.input_cost_per_token_above_200k.unwrap_or(0.0) == 0.0
+            && self.output_cost_per_token_above_200k.unwrap_or(0.0) == 0.0
+            && self.cache_read_cost_above_200k.unwrap_or(0.0) == 0.0
+            && self.cache_creation_cost_above_200k.unwrap_or(0.0) == 0.0
+            && self.cache_creation_1h_cost_above_200k.unwrap_or(0.0) == 0.0
+    }
+
     fn merge(&mut self, overrides: &Self) {
         if overrides.input_cost_per_token.is_some() {
             self.input_cost_per_token = overrides.input_cost_per_token;
@@ -415,7 +730,29 @@ impl ModelPricing {
         if overrides.cache_creation_cost.is_some() {
             self.cache_creation_cost = overrides.cache_creation_cost;
         }
+        if overrides.cache_creation_1h_cost.is_some() {
+            self.cache_creation_1h_cost = overrides.cache_creation_1h_cost;
+        }
+        if overrides.input_cost_per_token_above_200k.is_some() {
+            self.input_cost_per_token_above_200k = overrides.input_cost_per_token_above_200k;
+        }
+        if overrides.output_cost_per_token_above_200k.is_some() {
+            self.output_cost_per_token_above_200k = overrides.output_cost_per_token_above_200k;
+        }
+        if overrides.cache_read_cost_above_200k.is_some() {
+            self.cache_read_cost_above_200k = overrides.cache_read_cost_above_200k;
+        }
+        if overrides.cache_creation_cost_above_200k.is_some() {
+            self.cache_creation_cost_above_200k = overrides.cache_creation_cost_above_200k;
+        }
+        if overrides.cache_creation_1h_cost_above_200k.is_some() {
+            self.cache_creation_1h_cost_above_200k = overrides.cache_creation_1h_cost_above_200k;
+        }
     }
+}
+
+fn is_fuzzy_blocklisted(normalized: &str) -> bool {
+    FUZZY_BLOCKLIST.contains(&normalized)
 }
 
 fn normalize_model_name(model: &str) -> String {
@@ -437,18 +774,19 @@ fn strip_deployment_suffix(model: &str) -> &str {
 }
 
 fn push_model_candidates(
-    candidates: &mut Vec<String>,
+    candidates: &mut Vec<(String, &'static str)>,
     provider: Option<&str>,
     model: &str,
     normalized: &str,
+    kind: &'static str,
 ) {
     for variant in [model, normalized] {
         let candidate = provider.map_or_else(
             || variant.to_string(),
             |provider| format!("{provider}/{variant}"),
         );
-        if !candidates.contains(&candidate) {
-            candidates.push(candidate);
+        if !candidates.iter().any(|(c, _)| c == &candidate) {
+            candidates.push((candidate, kind));
         }
     }
 }
@@ -581,10 +919,7 @@ mod tests {
         let populated = PricingEngine::parse_pricing(DUMMY_JSON).expect("valid pricing");
         assert!(populated.has_prices());
 
-        let empty = PricingEngine {
-            models: HashMap::new(),
-            prefix_index: OnceLock::new(),
-        };
+        let empty = PricingEngine::empty();
         assert!(!empty.has_prices());
     }
 
@@ -719,6 +1054,7 @@ mod tests {
             output_tokens: 1_000_000,
             cache_read_tokens: 0,
             cache_creation_tokens: 0,
+            cache_creation_1h_tokens: 0,
             thinking_tokens: 0,
             cost_usd: Some(0.0),
             message_id: None,
@@ -823,6 +1159,10 @@ mod tests {
         assert_eq!(pricing.input_cost_per_token, Some(0.004));
         assert_eq!(pricing.output_cost_per_token, Some(0.008));
         assert_eq!(pricing.cache_creation_cost, Some(0.005));
+        let (status, prov) = engine.explain_pricing("custom-model");
+        assert_eq!(status, CostStatus::OverridePriced);
+        assert_eq!(prov.source, "override");
+        assert_eq!(prov.matched_key.as_deref(), Some("custom-model"));
         remove_temporary_override(&path);
     }
 
@@ -857,86 +1197,232 @@ mod tests {
     }
 
     #[test]
-    fn test_zero_cost_gets_repriced() {
+    fn test_zero_cost_gets_repriced_and_unpriced_stays_none() {
         use chrono::Utc;
         use std::borrow::Cow;
 
         let engine = PricingEngine::parse_pricing(DUMMY_JSON).unwrap();
 
+        let make_rec = |model: Option<&str>, cost: Option<f64>| Record {
+            timestamp: Utc::now(),
+            provider: Cow::Borrowed("test"),
+            model: model.map(String::from),
+            input_tokens: 1000,
+            output_tokens: 500,
+            cache_read_tokens: 0,
+            cache_creation_tokens: 0,
+            cache_creation_1h_tokens: 0,
+            thinking_tokens: 0,
+            cost_usd: cost,
+            message_id: None,
+            request_id: None,
+            session_id: None,
+        };
+
         let mut records = vec![
-            // Record with cost_usd = Some(0.0) should be re-priced
-            Record {
-                timestamp: Utc::now(),
-                provider: Cow::Borrowed("test"),
-                model: Some("model-a".to_string()),
-                input_tokens: 1000,
-                output_tokens: 500,
-                cache_read_tokens: 0,
-                cache_creation_tokens: 0,
-                thinking_tokens: 0,
-                cost_usd: Some(0.0),
-                message_id: None,
-                request_id: None,
-                session_id: None,
-            },
-            // Record with a positive cost should be kept as-is
-            Record {
-                timestamp: Utc::now(),
-                provider: Cow::Borrowed("test"),
-                model: Some("model-a".to_string()),
-                input_tokens: 1000,
-                output_tokens: 500,
-                cache_read_tokens: 0,
-                cache_creation_tokens: 0,
-                thinking_tokens: 0,
-                cost_usd: Some(99.0),
-                message_id: None,
-                request_id: None,
-                session_id: None,
-            },
-            // Record with cost_usd = None should also be priced
-            Record {
-                timestamp: Utc::now(),
-                provider: Cow::Borrowed("test"),
-                model: Some("model-a".to_string()),
-                input_tokens: 1000,
-                output_tokens: 500,
-                cache_read_tokens: 0,
-                cache_creation_tokens: 0,
-                thinking_tokens: 0,
-                cost_usd: None,
-                message_id: None,
-                request_id: None,
-                session_id: None,
-            },
+            // Record with cost_usd = Some(0.0) and known model gets re-priced
+            make_rec(Some("model-a"), Some(0.0)),
+            // Record with a positive cost is kept as-is
+            make_rec(Some("model-a"), Some(99.0)),
+            // Record with cost_usd = None and known model gets priced
+            make_rec(Some("model-a"), None),
+            // Record with cost_usd = None and unknown model stays None (unpriced != $0)
+            make_rec(Some("unknown-future-model"), None),
+            // Record with cost_usd = Some(0.0) and unknown model becomes None (not verified free)
+            make_rec(Some("unknown-future-model"), Some(0.0)),
+            // Record with missing model stays None
+            make_rec(None, None),
         ];
 
         engine.apply_costs(&mut records);
 
-        // model-a: input=0.001, output=0.002
-        // expected = 1000 * 0.001 + 500 * 0.002 = 1.0 + 1.0 = 2.0
         let expected_cost = 2.0;
-
-        // Some(0.0) record got re-priced
+        assert_eq!(records[0].cost_usd, Some(expected_cost));
+        assert_eq!(records[1].cost_usd, Some(99.0));
+        assert_eq!(records[2].cost_usd, Some(expected_cost));
         assert_eq!(
-            records[0].cost_usd,
-            Some(expected_cost),
-            "record with cost_usd=Some(0.0) should be re-priced"
+            records[3].cost_usd, None,
+            "record with cost_usd=None stays None when unpriced"
         );
-
-        // Positive cost record kept original value
         assert_eq!(
-            records[1].cost_usd,
-            Some(99.0),
-            "record with positive cost should not be re-priced"
+            records[4].cost_usd, None,
+            "raw Some(0.0) unpriced model should become None"
         );
+        assert_eq!(records[5].cost_usd, None);
+    }
 
-        // None record got priced
+    #[test]
+    fn explicit_zero_override_and_free_catalog_stay_some_zero() {
+        use chrono::Utc;
+        use std::borrow::Cow;
+
+        let path = temporary_override_path("selfhosted");
+        fs::write(
+            &path,
+            r#"{
+                "ollama/llama3.3": {
+                    "input_cost_per_token": 0.0,
+                    "output_cost_per_token": 0.0
+                }
+            }"#,
+        )
+        .unwrap();
+        let mut engine = PricingEngine::parse_pricing(DUMMY_JSON).unwrap();
+        engine.apply_overrides_from_path(&path).unwrap();
+
+        let mut records = vec![Record {
+            timestamp: Utc::now(),
+            provider: Cow::Borrowed("custom"),
+            model: Some("ollama/llama3.3".to_string()),
+            input_tokens: 5000,
+            output_tokens: 1000,
+            cache_read_tokens: 0,
+            cache_creation_tokens: 0,
+            cache_creation_1h_tokens: 0,
+            thinking_tokens: 0,
+            cost_usd: None,
+            message_id: None,
+            request_id: None,
+            session_id: None,
+        }];
+
+        engine.apply_costs(&mut records);
+        assert_eq!(records[0].cost_usd, Some(0.0));
+        let (status, prov) = engine.explain_pricing("ollama/llama3.3");
+        assert_eq!(status, CostStatus::SelfHostedFree);
+        assert_eq!(prov.source, "override");
+
+        remove_temporary_override(&path);
+    }
+
+    #[test]
+    fn fuzzy_blocklist_prevents_generic_token_matches() {
+        let engine = PricingEngine::parse_pricing(
+            r#"{
+                "sample_spec": { "input_cost_per_token": 0.0, "output_cost_per_token": 0.0 },
+                "zoom_ai/auto": { "input_cost_per_token": 0.01 },
+                "gradium/default": { "input_cost_per_token": 0.02 },
+                "deepgram/base": { "input_cost_per_token": 0.03 },
+                "anthropic/claude": { "input_cost_per_token": 0.04 },
+                "google/gemini": { "input_cost_per_token": 0.05 },
+                "openai/chat": { "input_cost_per_token": 0.06 },
+                "openai/mini": { "input_cost_per_token": 0.07 },
+                "custom/router": { "input_cost_per_token": 0.08 },
+                "vendor/model": { "input_cost_per_token": 0.09 },
+                "anthropic/claude-3-5-sonnet-20241022": { "input_cost_per_token": 0.003 }
+            }"#,
+        )
+        .unwrap();
+
+        for generic in FUZZY_BLOCKLIST {
+            assert!(
+                engine.find_pricing(generic).is_none(),
+                "generic token '{generic}' must not match catalog entries"
+            );
+        }
+        assert!(engine.find_pricing("claude-unreleased-99").is_none());
+        assert!(engine.find_pricing("gemini-unreleased-99").is_none());
+        assert!(engine.find_pricing("auto-router-v2").is_none());
+        assert!(engine.find_pricing("sample_spec").is_none());
+
+        // Real model still matches cleanly
         assert_eq!(
-            records[2].cost_usd,
-            Some(expected_cost),
-            "record with cost_usd=None should be priced"
+            engine
+                .find_pricing("claude-3-5-sonnet-20241022")
+                .unwrap()
+                .input_cost_per_token,
+            Some(0.003)
         );
+    }
+
+    #[test]
+    fn cache_creation_1h_and_long_context_pricing() {
+        use chrono::Utc;
+        use std::borrow::Cow;
+
+        let engine = PricingEngine::parse_pricing(
+            r#"{
+                "claude-opus-4-6": {
+                    "input_cost_per_token": 0.000005,
+                    "output_cost_per_token": 0.000025,
+                    "cache_read_input_token_cost": 0.0000005,
+                    "cache_creation_input_token_cost": 0.00000625,
+                    "cache_creation_input_token_cost_above_1hr": 0.00001
+                },
+                "claude-fallback-1h": {
+                    "input_cost_per_token": 0.000003,
+                    "output_cost_per_token": 0.000015,
+                    "cache_creation_input_token_cost": 0.00000375
+                },
+                "gemini-long-ctx": {
+                    "input_cost_per_token": 0.000001,
+                    "output_cost_per_token": 0.00001,
+                    "input_cost_per_token_above_200k_tokens": 0.000002,
+                    "output_cost_per_token_above_200k_tokens": 0.000015
+                }
+            }"#,
+        )
+        .unwrap();
+
+        // Explicit 1h rate: 100k 5m ($0.625) + 100k 1h ($1.00) = $1.625
+        let r_explicit = Record {
+            timestamp: Utc::now(),
+            provider: Cow::Borrowed("claude-code"),
+            model: Some("claude-opus-4-6".to_string()),
+            input_tokens: 0,
+            output_tokens: 0,
+            cache_read_tokens: 0,
+            cache_creation_tokens: 100_000,
+            cache_creation_1h_tokens: 100_000,
+            thinking_tokens: 0,
+            cost_usd: None,
+            message_id: None,
+            request_id: None,
+            session_id: None,
+        };
+        // Fallback 1h rate (2.0 * input = 0.000006): 100k 5m ($0.375) + 100k 1h ($0.60) = $0.975
+        let r_fallback = Record {
+            model: Some("claude-fallback-1h".to_string()),
+            ..r_explicit.clone()
+        };
+        // Long context (> 200k prompt tokens) uses above_200k rates
+        let r_long = Record {
+            timestamp: Utc::now(),
+            provider: Cow::Borrowed("gemini"),
+            model: Some("gemini-long-ctx".to_string()),
+            input_tokens: 250_000,
+            output_tokens: 10_000,
+            cache_read_tokens: 0,
+            cache_creation_tokens: 0,
+            cache_creation_1h_tokens: 0,
+            thinking_tokens: 0,
+            cost_usd: None,
+            message_id: None,
+            request_id: None,
+            session_id: None,
+        };
+
+        let mut records = vec![r_explicit.clone(), r_fallback, r_long];
+        // Before apply_costs (cost_usd = None), explain_record classifies catalog-priced
+        let (st_before, prov_before) = engine.explain_record(&records[0]);
+        assert_eq!(st_before, CostStatus::CatalogPriced);
+        assert_eq!(prov_before.matched_key.as_deref(), Some("claude-opus-4-6"));
+
+        engine.apply_costs(&mut records);
+
+        assert!((records[0].cost_usd.unwrap() - 1.625).abs() < 1e-9);
+        assert!((records[1].cost_usd.unwrap() - 0.975).abs() < 1e-9);
+        // 250k * 2e-6 ($0.50) + 10k * 1.5e-5 ($0.15) = $0.65
+        assert!((records[2].cost_usd.unwrap() - 0.65).abs() < 1e-9);
+
+        // Verify explain_record treats positive cost_usd as Reported and unknown models as Unpriced
+        let (st_rep, _) = engine.explain_record(&records[0]);
+        assert_eq!(st_rep, CostStatus::Reported);
+        let (st_cat, prov_cat) = engine.explain_pricing("claude-opus-4-6");
+        assert_eq!(st_cat, CostStatus::CatalogPriced);
+        assert_eq!(prov_cat.matched_key.as_deref(), Some("claude-opus-4-6"));
+        let (st_unp, _) = engine.explain_pricing("nonexistent-xyz");
+        assert_eq!(st_unp, CostStatus::Unpriced);
     }
 
     #[test]
@@ -948,6 +1434,7 @@ mod tests {
         fs::write(&cache_path, DUMMY_JSON).unwrap();
         let first = PricingEngine::load_cached_or_parse(&cache_path, &compact_path).unwrap();
         assert!(compact_path.exists());
+        assert_eq!(first.snapshot_age_days(), Some(0));
         assert_eq!(
             first
                 .find_pricing("claude-3-5-sonnet")

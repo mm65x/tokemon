@@ -35,6 +35,7 @@ pub struct PipelineOptions {
 pub struct LoadedEntries {
     pub entries: Vec<types::Record>,
     pub pricing_available: bool,
+    pub dedup_dropped: usize,
 }
 
 impl PipelineOptions {
@@ -73,7 +74,7 @@ pub fn load_with_pricing(
     pricing: Option<&cost::PricingEngine>,
 ) -> crate::error::Result<LoadedEntries> {
     let registry = SourceSet::new();
-    let mut entries = parse_with_cache(&registry, opts)?;
+    let (mut entries, dedup_dropped) = parse_with_cache(&registry, opts)?;
     let mut pricing_available = false;
 
     if !opts.no_cost {
@@ -86,6 +87,7 @@ pub fn load_with_pricing(
     Ok(LoadedEntries {
         entries,
         pricing_available,
+        dedup_dropped,
     })
 }
 
@@ -95,7 +97,7 @@ pub fn load_and_price_with_status(
     force_offline: bool,
 ) -> crate::error::Result<LoadedEntries> {
     let registry = SourceSet::new();
-    let mut entries = parse_with_cache(&registry, opts)?;
+    let (mut entries, dedup_dropped) = parse_with_cache(&registry, opts)?;
     let mut pricing_available = false;
 
     if !opts.no_cost {
@@ -116,6 +118,7 @@ pub fn load_and_price_with_status(
     Ok(LoadedEntries {
         entries,
         pricing_available,
+        dedup_dropped,
     })
 }
 
@@ -127,7 +130,7 @@ pub fn load_and_price_with_status(
 fn parse_with_cache(
     registry: &SourceSet,
     opts: &PipelineOptions,
-) -> crate::error::Result<Vec<types::Record>> {
+) -> crate::error::Result<(Vec<types::Record>, usize)> {
     let mut cache = match Cache::open() {
         Ok(c) => Some(c),
         Err(e) => {
@@ -172,10 +175,10 @@ fn parse_with_cache(
 
     // If cache is fresh and no --refresh/--reparse flag, skip discovery entirely
     if !opts.refresh && !opts.reparse && !cache.should_rediscover(REDISCOVERY_INTERVAL_SECS) {
-        let mut entries = if has_filters {
-            cache.load_entries_filtered(query_since, query_until, &opts.providers)?
+        let (mut entries, dedup_dropped) = if has_filters {
+            cache.load_entries_filtered_with_stats(query_since, query_until, &opts.providers)?
         } else {
-            cache.load_all_entries()?
+            cache.load_all_entries_with_stats()?
         };
         if opts.timezone == TimezoneMode::Local && (opts.since.is_some() || opts.until.is_some()) {
             entries =
@@ -183,7 +186,7 @@ fn parse_with_cache(
         }
         // Dedup is handled inside load_all_entries / load_entries_filtered.
         entries.sort_by_key(|e| e.timestamp);
-        return Ok(entries);
+        return Ok((entries, dedup_dropped));
     }
 
     // When --reparse, ignore cached mtimes so every file gets re-parsed
@@ -282,10 +285,10 @@ fn parse_with_cache(
         }
     }
 
-    let mut entries = if has_filters {
-        cache.load_entries_filtered(query_since, query_until, &opts.providers)?
+    let (mut entries, mut dedup_dropped) = if has_filters {
+        cache.load_entries_filtered_with_stats(query_since, query_until, &opts.providers)?
     } else {
-        cache.load_all_entries()?
+        cache.load_all_entries_with_stats()?
     };
 
     if !parsed_fallback.is_empty() {
@@ -296,7 +299,9 @@ fn parse_with_cache(
             opts.timezone,
         );
         entries.extend(filtered_fallback);
-        entries = dedup::deduplicate(entries);
+        let (deduped, extra_dropped) = dedup::deduplicate_with_stats(entries);
+        entries = deduped;
+        dedup_dropped = dedup_dropped.saturating_add(extra_dropped);
     }
 
     if opts.timezone == TimezoneMode::Local && (opts.since.is_some() || opts.until.is_some()) {
@@ -305,7 +310,7 @@ fn parse_with_cache(
 
     // Dedup is handled inside load_all_entries / load_entries_filtered.
     entries.sort_by_key(|e| e.timestamp);
-    Ok(entries)
+    Ok((entries, dedup_dropped))
 }
 
 fn resolve_source_refs<'a>(
@@ -331,7 +336,7 @@ fn parse_all_directly(
     since: Option<NaiveDate>,
     until: Option<NaiveDate>,
     tz: TimezoneMode,
-) -> Vec<types::Record> {
+) -> (Vec<types::Record>, usize) {
     let mut entries = Vec::new();
     for provider in providers {
         match provider.parse_all() {
@@ -339,8 +344,8 @@ fn parse_all_directly(
             Err(e) => eprintln!("[tokemon] Warning: {}: {}", provider.name(), e),
         }
     }
-    let mut entries =
-        dedup::deduplicate(crate::rollup::filter_by_date_in(entries, since, until, tz));
+    let (mut entries, dropped) =
+        dedup::deduplicate_with_stats(crate::rollup::filter_by_date_in(entries, since, until, tz));
     entries.sort_by_key(|e| e.timestamp);
-    entries
+    (entries, dropped)
 }

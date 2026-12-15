@@ -126,6 +126,7 @@ impl<C: JsonSessionSourceConfig> super::Source for JsonSessionSource<C> {
                     output_tokens: tokens.output.unwrap_or(0),
                     cache_read_tokens: tokens.cached.unwrap_or(0),
                     cache_creation_tokens: 0,
+                    cache_creation_1h_tokens: 0,
                     thinking_tokens: tokens.thoughts.unwrap_or(0),
                     cost_usd: None,
                     message_id: None,

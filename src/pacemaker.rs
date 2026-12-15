@@ -1,9 +1,14 @@
-use chrono::{DateTime, Duration, NaiveDate, Utc};
+use chrono::{DateTime, Datelike, Duration, NaiveDate, Utc};
+use serde::{Deserialize, Serialize};
 
 use crate::config::{BudgetConfig, TimezoneMode};
 use crate::render::format_tokens_short;
 use crate::timestamp;
 use crate::types::Record;
+
+/// Minimum fraction of a budget period that must elapse before linear
+/// end-of-period spend projection leaves the `EarlyWindow` state.
+pub const EARLY_WINDOW_MIN_ELAPSED: f64 = 0.08;
 
 /// Rolling window (in minutes) used for live burn-rate calculations.
 pub const BURN_RATE_WINDOW_MINUTES: i64 = 60;
@@ -190,12 +195,37 @@ pub fn format_burn_rate(rate: &BurnRate) -> String {
     )
 }
 
-/// Spending versus limit for a single budget period.
-#[derive(Debug, Clone, Copy)]
+/// Pacing classification relative to linear end-of-period spend vs budget limit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PaceStatus {
+    EarlyWindow,
+    OnPace,
+    Ahead,
+    Behind,
+}
+
+impl PaceStatus {
+    /// Short badge label for CLI/UI display.
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::EarlyWindow => "early",
+            Self::OnPace => "on pace",
+            Self::Ahead => "ahead",
+            Self::Behind => "behind",
+        }
+    }
+}
+
+/// Spending versus limit and linear pacing projection for a single budget period.
+#[derive(Debug, Clone, Copy, PartialEq)]
 #[must_use]
 pub struct BudgetPeriod {
     pub spent: f64,
     pub limit: f64,
+    pub projected_spend: Option<f64>,
+    pub pace_status: PaceStatus,
 }
 
 /// Spending status across all configured budget periods.
@@ -215,19 +245,38 @@ pub fn evaluate(entries: &[Record], budget: &BudgetConfig) -> BudgetStatus {
 
 /// Evaluate spending against budget limits in `tz`.
 pub fn evaluate_in(entries: &[Record], budget: &BudgetConfig, tz: TimezoneMode) -> BudgetStatus {
+    evaluate_in_at(entries, budget, tz, Utc::now())
+}
+
+/// Evaluate spending and linear pace projections against budget limits in `tz` at `now`.
+pub fn evaluate_in_at(
+    entries: &[Record],
+    budget: &BudgetConfig,
+    tz: TimezoneMode,
+    now: DateTime<Utc>,
+) -> BudgetStatus {
+    let today = timestamp::date_for(now, tz);
+
     let daily = budget.daily.map(|limit| {
-        let spent = sum_cost_since(entries, timestamp::today_in(tz), tz);
-        BudgetPeriod { spent, limit }
+        let end_date = today.succ_opt().unwrap_or(today);
+        build_budget_period(entries, limit, today, end_date, tz, now)
     });
 
     let weekly = budget.weekly.map(|limit| {
-        let spent = sum_cost_since(entries, timestamp::start_of_week_in(tz), tz);
-        BudgetPeriod { spent, limit }
+        let start_date = today - Duration::days(i64::from(today.weekday().num_days_from_monday()));
+        let end_date = start_date + Duration::days(7);
+        build_budget_period(entries, limit, start_date, end_date, tz, now)
     });
 
     let monthly = budget.monthly.map(|limit| {
-        let spent = sum_cost_since(entries, timestamp::start_of_month_in(tz), tz);
-        BudgetPeriod { spent, limit }
+        let start_date = NaiveDate::from_ymd_opt(today.year(), today.month(), 1).unwrap_or(today);
+        let end_date = if today.month() == 12 {
+            NaiveDate::from_ymd_opt(today.year() + 1, 1, 1)
+        } else {
+            NaiveDate::from_ymd_opt(today.year(), today.month() + 1, 1)
+        }
+        .unwrap_or_else(|| start_date + Duration::days(30));
+        build_budget_period(entries, limit, start_date, end_date, tz, now)
     });
 
     BudgetStatus {
@@ -237,6 +286,81 @@ pub fn evaluate_in(entries: &[Record], budget: &BudgetConfig, tz: TimezoneMode) 
     }
 }
 
+fn day_start_utc(date: NaiveDate, tz: TimezoneMode) -> DateTime<Utc> {
+    let naive = date.and_hms_opt(0, 0, 0).unwrap_or_default();
+    match tz {
+        TimezoneMode::Utc => naive.and_utc(),
+        TimezoneMode::Local => {
+            use chrono::{Local, TimeZone};
+            Local
+                .from_local_datetime(&naive)
+                .earliest()
+                .map_or_else(|| naive.and_utc(), |dt| dt.to_utc())
+        }
+    }
+}
+
+fn build_budget_period(
+    entries: &[Record],
+    limit: f64,
+    start_date: NaiveDate,
+    end_date: NaiveDate,
+    tz: TimezoneMode,
+    now: DateTime<Utc>,
+) -> BudgetPeriod {
+    let spent = sum_cost_in_range(entries, start_date, end_date, tz);
+    let period_start = day_start_utc(start_date, tz);
+    let period_end = day_start_utc(end_date, tz);
+
+    let total_secs = (period_end - period_start).num_seconds().max(1);
+    let elapsed_secs = (now - period_start).num_seconds().clamp(0, total_secs);
+    let elapsed_frac = elapsed_secs as f64 / total_secs as f64;
+
+    let (projected_spend, pace_status) = if elapsed_frac < EARLY_WINDOW_MIN_ELAPSED {
+        (None, PaceStatus::EarlyWindow)
+    } else {
+        let projected = spent / elapsed_frac;
+        let status = if limit <= 0.0 {
+            if spent > 0.0 {
+                PaceStatus::Ahead
+            } else {
+                PaceStatus::OnPace
+            }
+        } else if projected > 1.10 * limit {
+            PaceStatus::Ahead
+        } else if projected < 0.90 * limit {
+            PaceStatus::Behind
+        } else {
+            PaceStatus::OnPace
+        };
+        (Some(projected), status)
+    };
+
+    BudgetPeriod {
+        spent,
+        limit,
+        projected_spend,
+        pace_status,
+    }
+}
+
+fn sum_cost_in_range(
+    entries: &[Record],
+    start_date: NaiveDate,
+    end_date: NaiveDate,
+    tz: TimezoneMode,
+) -> f64 {
+    entries
+        .iter()
+        .filter(|e| {
+            let d = timestamp::date_for(e.timestamp, tz);
+            d >= start_date && d < end_date
+        })
+        .filter_map(|e| e.cost_usd)
+        .sum()
+}
+
+#[cfg(test)]
 fn sum_cost_since(entries: &[Record], since: NaiveDate, tz: TimezoneMode) -> f64 {
     entries
         .iter()
@@ -260,6 +384,7 @@ mod tests {
             output_tokens: 0,
             cache_read_tokens: 0,
             cache_creation_tokens: 0,
+            cache_creation_1h_tokens: 0,
             thinking_tokens: 0,
             cost_usd: Some(cost),
             message_id: None,
@@ -436,5 +561,48 @@ mod tests {
         assert!((pace.window_cost - 15.0).abs() < 1e-9);
         assert!((pace.cost_per_hour - 30.0).abs() < 1e-9);
         assert!((pace.tokens_per_min - 2000.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn pace_projection_handles_early_window_on_pace_ahead_and_behind() {
+        let date = NaiveDate::from_ymd_opt(2026, 6, 15).expect("valid date");
+        let budget = BudgetConfig {
+            daily: Some(100.0),
+            weekly: Some(700.0),
+            monthly: Some(3000.0),
+        };
+
+        // 01:00 UTC => 1/24 = 4.17% < 8% => EarlyWindow with projected_spend = None
+        let early_now = date.and_hms_opt(1, 0, 0).unwrap().and_utc();
+        let mut rec = create_dummy_record(10.0, 0);
+        rec.timestamp = date.and_hms_opt(0, 30, 0).unwrap().and_utc();
+        let early = evaluate_in_at(&[rec.clone()], &budget, TimezoneMode::Utc, early_now);
+        let d_early = early.daily.unwrap();
+        assert_eq!(d_early.pace_status, PaceStatus::EarlyWindow);
+        assert_eq!(d_early.projected_spend, None);
+
+        // 12:00 UTC => 50% elapsed
+        let noon = date.and_hms_opt(12, 0, 0).unwrap().and_utc();
+        // $50 spent at 50% => $100 projected == limit => OnPace (within +/-10%)
+        let mut rec_on = rec.clone();
+        rec_on.cost_usd = Some(50.0);
+        let on_pace = evaluate_in_at(&[rec_on], &budget, TimezoneMode::Utc, noon);
+        let d_on = on_pace.daily.unwrap();
+        assert_eq!(d_on.pace_status, PaceStatus::OnPace);
+        assert!((d_on.projected_spend.unwrap() - 100.0).abs() < 1e-6);
+
+        // $60 spent at 50% => $120 projected > 110 => Ahead
+        let mut rec_ahead = rec.clone();
+        rec_ahead.cost_usd = Some(60.0);
+        let ahead = evaluate_in_at(&[rec_ahead], &budget, TimezoneMode::Utc, noon);
+        assert_eq!(ahead.daily.unwrap().pace_status, PaceStatus::Ahead);
+        assert!((ahead.daily.unwrap().projected_spend.unwrap() - 120.0).abs() < 1e-6);
+
+        // $40 spent at 50% => $80 projected < 90 => Behind
+        let mut rec_behind = rec;
+        rec_behind.cost_usd = Some(40.0);
+        let behind = evaluate_in_at(&[rec_behind], &budget, TimezoneMode::Utc, noon);
+        assert_eq!(behind.daily.unwrap().pace_status, PaceStatus::Behind);
+        assert!((behind.daily.unwrap().projected_spend.unwrap() - 80.0).abs() < 1e-6);
     }
 }

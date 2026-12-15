@@ -24,7 +24,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
     } else if app.show_compare {
         match app.compare_period_label() {
             Some(cmp) => format!(" {scope_label} · {cmp} "),
-            None => format!(" {scope_label} · Compare "),
+            None => format!(" {scope_label} "),
         }
     } else {
         format!(" {scope_label} ")
@@ -49,7 +49,9 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
         app.detail_models.is_empty() && app.history_summaries.is_empty()
     };
     if is_empty {
-        let msg = if app.applied_filter.is_empty() {
+        let msg = if app.all_providers_disabled() {
+            "All providers disabled — press p to enable".to_string()
+        } else if app.applied_filter.is_empty() {
             if app.show_sessions {
                 "No sessions found for this period".to_string()
             } else {
@@ -70,8 +72,12 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
         return;
     }
 
-    // Determine which columns fit, then mask with user config toggles
-    let show_delta_col = app.show_compare && !app.show_sessions && !app.show_history;
+    // Determine which columns fit, then mask with user config toggles.
+    // Omit Δ% when there is no prior period (e.g. All Time).
+    let show_delta_col = app.show_compare
+        && !app.show_sessions
+        && !app.show_history
+        && app.detail_prev_total_cost.is_some();
     let cols =
         choose_columns_with_compare(inner.width as usize, show_delta_col).mask(&app.config.columns);
 
@@ -441,23 +447,7 @@ fn format_token_delta_cell(current: u64, prev: Option<u64>) -> DeltaCell {
 
 #[must_use]
 fn format_pct_cell(pct: f64) -> DeltaCell {
-    let rounded = pct.round();
-    let text = if rounded == 0.0 {
-        "0%".to_string()
-    } else if rounded >= 1000.0 {
-        "+999%+".to_string()
-    } else {
-        format!("{rounded:+.0}%")
-    };
-    let color = if pct < -0.5 {
-        theme::GREEN
-    } else if pct >= 25.0 {
-        theme::RED
-    } else if pct > 0.5 {
-        theme::YELLOW
-    } else {
-        theme::DIM
-    };
+    let (text, color) = theme::format_pct_delta(pct);
     DeltaCell { text, color }
 }
 

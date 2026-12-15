@@ -17,25 +17,62 @@ pub struct CustomDateRange {
     pub since: NaiveDate,
     pub until: NaiveDate,
     pub label: String,
+    pub all_time: bool,
+    pub preset: Option<DatePreset>,
 }
 
 impl CustomDateRange {
     /// Returns `true` if this range represents the unbounded All Time preset.
     #[must_use]
-    pub fn is_all_time(&self) -> bool {
-        let sentinel = NaiveDate::from_ymd_opt(
-            ALL_TIME_SENTINEL.0,
-            ALL_TIME_SENTINEL.1,
-            ALL_TIME_SENTINEL.2,
-        )
-        .expect("valid sentinel date");
-        self.since <= sentinel
+    pub const fn is_all_time(&self) -> bool {
+        self.all_time
     }
 
     /// Inclusive number of calendar days covered by this range.
     #[must_use]
     pub fn span_days(&self) -> i64 {
         (self.until - self.since).num_days().max(0) + 1
+    }
+
+    /// Re-resolve relative date presets when the calendar day rolls over.
+    ///
+    /// Returns `true` when the resolved bounds changed.
+    pub fn refresh_for_today(&mut self, today: NaiveDate) -> bool {
+        let Some(preset) = self.preset else {
+            return false;
+        };
+        let updated = preset.resolve(today);
+        if updated == *self {
+            false
+        } else {
+            *self = updated;
+            true
+        }
+    }
+
+    /// Compact representation suitable for narrow 80-column status bars
+    /// (e.g. `2026-12-01..12-15`, `Last 7 days`, or `All Time`).
+    #[must_use]
+    pub fn compact_badge(&self) -> String {
+        if self.all_time {
+            "All Time".to_string()
+        } else if self.preset.is_some() {
+            self.label.clone()
+        } else if self.since == self.until {
+            self.since.format("%Y-%m-%d").to_string()
+        } else if self.since.year() == self.until.year() {
+            format!(
+                "{}..{}",
+                self.since.format("%Y-%m-%d"),
+                self.until.format("%m-%d")
+            )
+        } else {
+            format!(
+                "{}..{}",
+                self.since.format("%Y-%m-%d"),
+                self.until.format("%Y-%m-%d")
+            )
+        }
     }
 }
 
@@ -111,6 +148,8 @@ impl DatePreset {
             since,
             until,
             label: self.label().to_string(),
+            all_time: self == Self::AllTime,
+            preset: Some(self),
         }
     }
 }
@@ -157,6 +196,8 @@ pub fn validate_custom_dates(since_str: &str, until_str: &str) -> Result<CustomD
         since,
         until,
         label: format!("Custom · {since}..{until}"),
+        all_time: false,
+        preset: None,
     })
 }
 
@@ -280,7 +321,7 @@ pub fn render(frame: &mut Frame, app: &App) {
         let is_active = app
             .custom_range
             .as_ref()
-            .is_some_and(|r| r.label == preset.label());
+            .is_some_and(|r| r.preset == Some(*preset));
 
         let marker = if is_active { "● " } else { "  " };
         let left = format!("  {marker}{}", preset.label());
@@ -412,13 +453,18 @@ pub fn render(frame: &mut Frame, app: &App) {
     frame.render_widget(Paragraph::new(visible_lines), chunks[0]);
 
     let footer = if state.editing {
+        let enter_hint = if state.selected == DateRangeState::SINCE_INDEX {
+            " next  "
+        } else {
+            " apply  "
+        };
         Line::from(vec![
             Span::styled(" Type", theme::status_key()),
             Span::styled(" YYYY-MM-DD  ", theme::status_bar()),
-            Span::styled("Tab", theme::status_key()),
-            Span::styled(" switch  ", theme::status_bar()),
+            Span::styled("Tab/↑↓", theme::status_key()),
+            Span::styled(" field  ", theme::status_bar()),
             Span::styled("Enter", theme::status_key()),
-            Span::styled(" apply  ", theme::status_bar()),
+            Span::styled(enter_hint, theme::status_bar()),
             Span::styled("Esc", theme::status_key()),
             Span::styled(" done", theme::status_bar()),
         ])
@@ -536,6 +582,16 @@ mod tests {
 
         let all = DatePreset::AllTime.resolve(today);
         assert!(all.is_all_time());
+        assert_eq!(all.preset, Some(DatePreset::AllTime));
+
+        // Explicit historical range starting on 2000-01-01 must NOT be treated as All Time
+        let bounded = validate_custom_dates("2000-01-01", "2025-12-31").expect("valid");
+        assert!(!bounded.is_all_time());
+        assert_eq!(bounded.preset, None);
+        assert_eq!(bounded.compact_badge(), "2000-01-01..2025-12-31");
+
+        let same_year = validate_custom_dates("2026-12-01", "2026-12-15").expect("valid");
+        assert_eq!(same_year.compact_badge(), "2026-12-01..12-15");
     }
 
     #[test]

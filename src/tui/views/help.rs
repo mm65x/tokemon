@@ -9,9 +9,33 @@ use crate::tui::theme;
 pub fn render(frame: &mut Frame) {
     let area = frame.area();
 
-    // Size the popup: 54 cols wide, 25 rows tall (or smaller if terminal is tiny)
-    let popup_width = area.width.min(54);
-    let popup_height = area.height.min(25);
+    let bindings = [
+        ("t / w / m / a", "Switch scope (Today/Week/Month/All)"),
+        ("T / W / M / A", "Toggle matching summary card only"),
+        ("← / →", "Cycle scope left/right"),
+        ("d", "Open custom date range picker"),
+        ("D", "Toggle period-over-period compare"),
+        ("p", "Filter providers (multi-select)"),
+        ("g", "Cycle group-by (model/client/both)"),
+        ("h", "Toggle historical periods"),
+        ("e", "Toggle sessions view"),
+        ("c / v", "Contribution heatmap / spike chart"),
+        ("s", "Cycle sort (cost/tokens/name/reqs)"),
+        ("/", "Filter by model/provider"),
+        ("j/k / ↑/↓", "Scroll table down/up"),
+        ("Mouse", "Click scope cards / scroll table"),
+        ("S", "Open settings editor"),
+        ("?", "Toggle this help"),
+        ("Esc / q", "Back, clear filter, or quit"),
+        ("", ""),
+        ("", "  Data refreshes every tick interval."),
+        ("", "  Bar durations configurable via S."),
+    ];
+
+    // Size the popup so all lines fit inside a standard 80x24 terminal (inner.height <= 22).
+    let popup_width = area.width.min(56);
+    let desired_height = u16::try_from(bindings.len() + 2).unwrap_or(22);
+    let popup_height = area.height.min(desired_height);
 
     let [popup_area] = Layout::horizontal([Constraint::Length(popup_width)])
         .flex(Flex::Center)
@@ -35,32 +59,6 @@ pub fn render(frame: &mut Frame) {
 
     let inner = block.inner(popup_area);
 
-    let bindings = vec![
-        ("t / w / m / a", "Switch scope (Today/Week/Month/All)"),
-        ("T / W / M / A", "Toggle matching summary card only"),
-        ("← / →", "Cycle scope left/right"),
-        ("d", "Open custom date range picker"),
-        ("D", "Toggle period-over-period compare"),
-        ("p", "Filter providers (multi-select)"),
-        ("g", "Cycle group-by (model/client/both)"),
-        ("h", "Toggle historical periods"),
-        ("e", "Toggle sessions view"),
-        ("c", "Open contribution heatmap"),
-        ("v", "Open token spike chart"),
-        ("s", "Cycle sort (cost/tokens/name/reqs)"),
-        ("/", "Filter by model/provider"),
-        ("j / ↓", "Scroll table down"),
-        ("k / ↑", "Scroll table up"),
-        ("Mouse", "Click scope cards / scroll table"),
-        ("S", "Open settings editor"),
-        ("?", "Toggle this help"),
-        ("Esc", "Back, clear filter, or quit"),
-        ("q", "Quit"),
-        ("", ""),
-        ("", "Data refreshes every tick interval."),
-        ("", "Bar durations configurable via S."),
-    ];
-
     let lines: Vec<Line> = bindings
         .iter()
         .map(|(key, desc)| {
@@ -68,7 +66,7 @@ pub fn render(frame: &mut Frame) {
                 Line::from(Span::styled(*desc, theme::text_dim()))
             } else {
                 Line::from(vec![
-                    Span::styled(format!("  {key:<10}"), theme::status_key()),
+                    Span::styled(format!("  {key:<13}"), theme::status_key()),
                     Span::styled(format!(" {desc}"), theme::text()),
                 ])
             }

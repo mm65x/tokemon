@@ -11,7 +11,7 @@ use crate::display::display_client;
 use crate::render::{format_cost, format_tokens_short};
 use crate::tui::app::App;
 use crate::tui::theme;
-use crate::types::Record;
+use crate::types::{ModelUsage, Record};
 
 /// Aggregated summary of a single provider for the interactive filter modal.
 #[derive(Debug, Clone, PartialEq)]
@@ -34,6 +34,18 @@ pub struct ProviderFilterState {
 /// Sorted by cost descending, then total tokens descending, then provider ID ascending.
 #[must_use]
 pub fn build_provider_options(records: &[Record]) -> Vec<ProviderOption> {
+    build_provider_options_with_history(records, &[], &[])
+}
+
+/// Build the sorted list of distinct providers from recent `records` plus historical
+/// provider summaries (`historical_providers`, or `historical_models` fallback when
+/// pre-computed provider stats are absent).
+#[must_use]
+pub fn build_provider_options_with_history(
+    records: &[Record],
+    historical_providers: &[ProviderOption],
+    historical_models: &[ModelUsage],
+) -> Vec<ProviderOption> {
     let mut map: HashMap<String, (u64, u64, f64)> = HashMap::new();
     for record in records {
         let entry = map
@@ -42,6 +54,28 @@ pub fn build_provider_options(records: &[Record]) -> Vec<ProviderOption> {
         entry.0 = entry.0.saturating_add(1);
         entry.1 = entry.1.saturating_add(record.total_tokens());
         entry.2 += record.cost_usd.unwrap_or(0.0);
+    }
+
+    if historical_providers.is_empty() {
+        for mu in historical_models {
+            if mu.provider.is_empty() {
+                continue;
+            }
+            let entry = map.entry(mu.provider.clone()).or_insert((0, 0, 0.0));
+            entry.0 = entry.0.saturating_add(mu.request_count);
+            entry.1 = entry.1.saturating_add(mu.total_tokens());
+            entry.2 += mu.cost_usd;
+        }
+    } else {
+        for hist in historical_providers {
+            if hist.id.is_empty() {
+                continue;
+            }
+            let entry = map.entry(hist.id.clone()).or_insert((0, 0, 0.0));
+            entry.0 = entry.0.saturating_add(hist.requests);
+            entry.1 = entry.1.saturating_add(hist.tokens);
+            entry.2 += hist.cost_usd;
+        }
     }
 
     let mut options: Vec<ProviderOption> = map
@@ -89,23 +123,47 @@ pub fn render(frame: &mut Frame, app: &App) {
 
     frame.render_widget(Clear, popup_area);
 
-    let title = if app.enabled_providers.is_some() {
+    let title = if app.has_provider_filter() {
         format!(" Providers Filter ({enabled_count}/{total}) ")
     } else {
         format!(" Providers Filter (all {total}) ")
     };
 
-    let border_color = if app.enabled_providers.is_some() {
+    let border_color = if app.has_provider_filter() {
         theme::YELLOW
     } else {
         theme::ACCENT
     };
 
-    let block = Block::default()
+    let inner_height_est = usize::from(popup_height.saturating_sub(2));
+    let visible_rows_est = inner_height_est.saturating_sub(2);
+    let selected = app
+        .provider_filter_state
+        .selected
+        .min(options.len().saturating_sub(1));
+    let scroll_offset = if visible_rows_est > 0 && selected >= visible_rows_est {
+        selected + 1 - visible_rows_est
+    } else {
+        0
+    };
+
+    let mut block = Block::default()
         .title(Span::styled(title, theme::header()))
         .borders(Borders::ALL)
         .border_style(theme::border().fg(border_color))
         .style(theme::card());
+
+    if visible_rows_est > 0 && total > visible_rows_est {
+        let first = scroll_offset + 1;
+        let last = (scroll_offset + visible_rows_est).min(total);
+        block = block.title(
+            Line::from(Span::styled(
+                format!(" {first}–{last}/{total} "),
+                theme::text_dim(),
+            ))
+            .right_aligned(),
+        );
+    }
 
     let inner = block.inner(popup_area);
     frame.render_widget(block, popup_area);
@@ -154,16 +212,6 @@ pub fn render(frame: &mut Frame, app: &App) {
         )));
         frame.render_widget(empty, chunks[1]);
     } else {
-        let selected = app
-            .provider_filter_state
-            .selected
-            .min(options.len().saturating_sub(1));
-        let scroll_offset = if selected >= visible_rows {
-            selected + 1 - visible_rows
-        } else {
-            0
-        };
-
         let mut lines: Vec<Line> = Vec::with_capacity(visible_rows);
         for (idx, opt) in options
             .iter()
@@ -323,7 +371,7 @@ mod tests {
             make_record("codex", 800, 1.00),
         ];
         let mut app = App::from_records_for_test(Config::default(), Scope::Today, records);
-        app.enabled_providers = Some(BTreeSet::from(["claude-code".to_string()]));
+        app.disabled_providers = BTreeSet::from(["codex".to_string()]);
         app.show_provider_filter = true;
 
         let backend = TestBackend::new(100, 32);
@@ -338,6 +386,43 @@ mod tests {
         assert!(rendered.contains("[ ]"), "{rendered}");
         assert!(rendered.contains("Claude Code"), "{rendered}");
         assert!(rendered.contains("Codex CLI"), "{rendered}");
-        assert!(rendered.contains("providers: 1/2"), "{rendered}");
+        assert!(rendered.contains("prov:1/2"), "{rendered}");
+    }
+
+    #[test]
+    fn provider_filter_renders_scroll_indicator_when_providers_overflow() {
+        let records: Vec<Record> = (1..=20)
+            .map(|i| Record {
+                timestamp: Utc::now(),
+                provider: Cow::Owned(format!("prov-{i:02}")),
+                model: Some("model-x".to_string()),
+                input_tokens: 1_000,
+                output_tokens: 0,
+                cache_read_tokens: 0,
+                cache_creation_tokens: 0,
+                thinking_tokens: 0,
+                cost_usd: Some(f64::from(21 - i)),
+                message_id: None,
+                request_id: None,
+                session_id: Some(format!("s-{i}")),
+            })
+            .collect();
+        let mut app = App::from_records_for_test(Config::default(), Scope::Today, records);
+        app.show_provider_filter = true;
+
+        let backend = TestBackend::new(100, 32);
+        let mut terminal = Terminal::new(backend).expect("test terminal");
+        terminal
+            .draw(|frame| dashboard::render(frame, &app))
+            .expect("render overflowing provider modal");
+        let rendered = buffer_text(&terminal);
+        assert!(rendered.contains("1–18/20"), "{rendered}");
+
+        app.provider_filter_state.selected = 19;
+        terminal
+            .draw(|frame| dashboard::render(frame, &app))
+            .expect("render scrolled provider modal");
+        let scrolled = buffer_text(&terminal);
+        assert!(scrolled.contains("3–20/20"), "{scrolled}");
     }
 }

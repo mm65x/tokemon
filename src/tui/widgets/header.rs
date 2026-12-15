@@ -13,15 +13,23 @@ use crate::tui::theme;
 /// ```
 pub fn render(frame: &mut Frame, area: Rect, app: &App) {
     let [left, right] =
-        Layout::horizontal([Constraint::Min(20), Constraint::Length(16)]).areas(area);
+        Layout::horizontal([Constraint::Min(20), Constraint::Length(12)]).areas(area);
 
-    // Left: branding, version, and live/today active burn rate
+    let version_str = concat!(" v", env!("CARGO_PKG_VERSION"));
+    let sep = "  ·  ";
+    let sep_len = sep.chars().count();
+    let base_prefix_len = "◆ tokemon".chars().count() + version_str.chars().count();
+
+    let badge = app.provider_filter_badge();
+    let badge_reserved = badge.as_ref().map_or(0, |b| sep_len + b.chars().count());
+
+    // Left: branding, version, live/today active burn rate (truncated before provider badge)
     let mut brand_spans = vec![
         Span::styled("◆ ", theme::header()),
         Span::styled("tokemon", theme::text_bold()),
-        Span::styled(concat!(" v", env!("CARGO_PKG_VERSION")), theme::text_dim()),
-        Span::styled("  ·  ", theme::text_dim()),
+        Span::styled(version_str, theme::text_dim()),
     ];
+
     let rate_text = if app.burn_rate.is_active() {
         crate::pacemaker::format_burn_rate(&app.burn_rate)
     } else if app.today_active_pace.is_active() {
@@ -32,11 +40,19 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
     } else {
         "idle".to_string()
     };
-    brand_spans.push(Span::styled(rate_text, theme::text_dim()));
-    if let Some(badge) = app.provider_filter_badge() {
-        brand_spans.push(Span::styled("  ·  ", theme::text_dim()));
+
+    let left_width = usize::from(left.width);
+    let rate_budget = left_width.saturating_sub(base_prefix_len + sep_len + badge_reserved);
+    if rate_budget >= 4 {
+        let fitted_rate = truncate_chars(&rate_text, rate_budget);
+        brand_spans.push(Span::styled(sep, theme::text_dim()));
+        brand_spans.push(Span::styled(fitted_rate, theme::text_dim()));
+    }
+
+    if let Some(badge_text) = badge {
+        brand_spans.push(Span::styled(sep, theme::text_dim()));
         brand_spans.push(Span::styled(
-            badge,
+            badge_text,
             ratatui::style::Style::default()
                 .fg(theme::YELLOW)
                 .bg(theme::BG),
@@ -50,4 +66,16 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
     let date_str = today.format("%d %b %Y").to_string();
     let date_line = Line::from(Span::styled(date_str, theme::text_dim())).right_aligned();
     frame.render_widget(date_line, right);
+}
+
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        return s.to_string();
+    }
+    if max_chars <= 1 {
+        return "…".to_string();
+    }
+    let mut out: String = s.chars().take(max_chars - 1).collect();
+    out.push('…');
+    out
 }

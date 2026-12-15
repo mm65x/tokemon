@@ -201,6 +201,36 @@ pub fn highlight_cell(intensity: f64, normal_fg: Color) -> Style {
     style
 }
 
+/// Format a percentage delta string and its semantic color based on the rounded display integer.
+///
+/// Basing color on the rounded display integer ensures `+1%` / `-1%` (at `±0.5%`)
+/// are never colored `DIM` and `+25%` (e.g. at `24.6%`) is consistently colored `RED`.
+#[must_use]
+pub fn format_pct_delta(pct: f64) -> (String, Color) {
+    if !pct.is_finite() {
+        return ("—".to_string(), DIM);
+    }
+    #[allow(clippy::cast_possible_truncation)]
+    let rounded = pct.clamp(-100.0, 1000.0).round() as i64;
+    let text = if rounded == 0 {
+        "0%".to_string()
+    } else if rounded >= 1000 {
+        "+999%+".to_string()
+    } else {
+        format!("{rounded:+}%")
+    };
+    let color = if rounded < 0 {
+        GREEN
+    } else if rounded >= 25 {
+        RED
+    } else if rounded > 0 {
+        YELLOW
+    } else {
+        DIM
+    };
+    (text, color)
+}
+
 /// Stable colour for a model's API provider in usage visualizations.
 #[must_use]
 pub fn provider_color(provider: &str) -> Color {
@@ -256,5 +286,17 @@ mod tests {
             cost_color_for(35.0, CostScale::Daily { budget: None }),
             cost_color_for(35.0, CostScale::Monthly { budget: None })
         );
+    }
+
+    #[test]
+    fn format_pct_delta_bases_color_on_rounded_display_integer() {
+        assert_eq!(format_pct_delta(0.5), ("+1%".to_string(), YELLOW));
+        assert_eq!(format_pct_delta(-0.5), ("-1%".to_string(), GREEN));
+        assert_eq!(format_pct_delta(0.4), ("0%".to_string(), DIM));
+        assert_eq!(format_pct_delta(-0.4), ("0%".to_string(), DIM));
+        assert_eq!(format_pct_delta(24.4), ("+24%".to_string(), YELLOW));
+        assert_eq!(format_pct_delta(24.6), ("+25%".to_string(), RED));
+        assert_eq!(format_pct_delta(1500.0), ("+999%+".to_string(), RED));
+        assert_eq!(format_pct_delta(f64::NAN), ("—".to_string(), DIM));
     }
 }

@@ -122,7 +122,34 @@ fn render_card(
         return;
     }
 
-    let constraints = if show_compare {
+    let constraints = if no_cost {
+        if show_compare {
+            if inner.height >= 4 {
+                vec![
+                    Constraint::Length(1),
+                    Constraint::Length(1),
+                    Constraint::Length(1),
+                    Constraint::Min(1),
+                ]
+            } else if inner.height >= 3 {
+                vec![
+                    Constraint::Length(1),
+                    Constraint::Length(1),
+                    Constraint::Length(1),
+                ]
+            } else {
+                vec![Constraint::Length(1), Constraint::Length(1)]
+            }
+        } else if inner.height >= 3 {
+            vec![
+                Constraint::Length(1),
+                Constraint::Length(1),
+                Constraint::Min(1),
+            ]
+        } else {
+            vec![Constraint::Length(1), Constraint::Length(1)]
+        }
+    } else if show_compare {
         if inner.height >= 5 {
             vec![
                 Constraint::Length(1),
@@ -186,6 +213,37 @@ fn render_card(
     ]);
     frame.render_widget(label, card_areas[0]);
 
+    if no_cost {
+        // Under `--no-cost`, display current tokens on row 1 (never `$0.00`)
+        // and token delta on row 2 when Compare mode is active.
+        let primary_tokens = Line::from(Span::styled(
+            card.tokens_str(),
+            theme::card_value().bg(surface),
+        ));
+        frame.render_widget(primary_tokens, card_areas[1]);
+
+        if show_compare {
+            if card_areas.len() >= 3 {
+                let (delta_text, delta_color) =
+                    format_card_delta(card, true, usize::from(card_areas[2].width));
+                let delta_line = Line::from(Span::styled(
+                    delta_text,
+                    Style::default()
+                        .fg(delta_color)
+                        .bg(surface)
+                        .add_modifier(Modifier::BOLD),
+                ));
+                frame.render_widget(delta_line, card_areas[2]);
+            }
+            if card_areas.len() >= 4 && !card.sparkline.is_empty() && show_sparklines {
+                render_sparkline(frame, card_areas[3], &card.sparkline, active, surface);
+            }
+        } else if card_areas.len() >= 3 && !card.sparkline.is_empty() && show_sparklines {
+            render_sparkline(frame, card_areas[2], &card.sparkline, active, surface);
+        }
+        return;
+    }
+
     let cost_line = Line::from(Span::styled(
         card.cost_str(),
         theme::card_value()
@@ -203,7 +261,7 @@ fn render_card(
             frame.render_widget(tokens_line, card_areas[2]);
 
             let (delta_text, delta_color) =
-                format_card_delta(card, no_cost, usize::from(card_areas[3].width));
+                format_card_delta(card, false, usize::from(card_areas[3].width));
             let delta_line = Line::from(Span::styled(
                 delta_text,
                 Style::default()
@@ -218,7 +276,7 @@ fn render_card(
             }
         } else if card_areas.len() >= 3 {
             let (delta_text, delta_color) =
-                format_card_delta(card, no_cost, usize::from(card_areas[2].width));
+                format_card_delta(card, false, usize::from(card_areas[2].width));
             let delta_line = Line::from(Span::styled(
                 delta_text,
                 Style::default()
@@ -292,7 +350,7 @@ pub(crate) fn format_card_delta(
             };
             return (text, theme::YELLOW);
         };
-        let pct_str = format_pct(pct);
+        let (pct_str, color) = theme::format_pct_delta(pct);
         let diff_sign = if card.tokens >= cmp.prev_tokens {
             "+"
         } else {
@@ -305,7 +363,7 @@ pub(crate) fn format_card_delta(
         } else {
             pct_str
         };
-        return (text, delta_color_for_pct(pct));
+        return (text, color);
     }
 
     if card.cost <= 1e-9 && cmp.prev_cost <= 1e-9 {
@@ -321,7 +379,7 @@ pub(crate) fn format_card_delta(
         return (text, theme::YELLOW);
     };
 
-    let pct_str = format_pct(pct);
+    let (pct_str, color) = theme::format_pct_delta(pct);
     let usd_sign = if cmp.cost_delta_usd >= 0.0 { "+" } else { "-" };
     let full = format!(
         "{pct_str} ({usd_sign}{})",
@@ -332,32 +390,7 @@ pub(crate) fn format_card_delta(
     } else {
         pct_str
     };
-    (text, delta_color_for_pct(pct))
-}
-
-#[must_use]
-fn format_pct(pct: f64) -> String {
-    let rounded = pct.round();
-    if rounded == 0.0 {
-        "0%".to_string()
-    } else if rounded >= 1000.0 {
-        "+999%+".to_string()
-    } else {
-        format!("{rounded:+.0}%")
-    }
-}
-
-#[must_use]
-fn delta_color_for_pct(pct: f64) -> Color {
-    if pct < -0.5 {
-        theme::GREEN
-    } else if pct >= 25.0 {
-        theme::RED
-    } else if pct > 0.5 {
-        theme::YELLOW
-    } else {
-        theme::DIM
-    }
+    (text, color)
 }
 
 #[cfg(test)]

@@ -353,7 +353,7 @@ fn claude_config_dirs(claude_config_dir: Option<&str>, home: &Path) -> Vec<PathB
         }
     }
     push_dir(home.join(".claude"));
-    push_dir(home.join(".config/claude"));
+    push_dir(home.join(".config").join("claude"));
     dirs
 }
 
@@ -390,7 +390,7 @@ pub fn check_claude_cleanup(claude_config_dir: Option<&str>, home: &Path) -> Doc
         .find(|p| p.is_file())
         .cloned()
         .or_else(|| candidates.first().cloned())
-        .unwrap_or_else(|| home.join(".claude/settings.json"));
+        .unwrap_or_else(|| home.join(".claude").join("settings.json"));
     let settings_path = target.display().to_string();
 
     if !target.is_file() {
@@ -908,7 +908,13 @@ mod tests {
         let warning = missing.warning.expect("missing warning");
         assert!(warning.contains(&custom_a.join("settings.json").display().to_string()));
         assert!(warning.contains(&custom_b.join("settings.json").display().to_string()));
-        assert!(warning.contains(&home.join(".claude/settings.json").display().to_string()));
+        assert!(warning.contains(
+            &home
+                .join(".claude")
+                .join("settings.json")
+                .display()
+                .to_string()
+        ));
     }
 
     #[test]

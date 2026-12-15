@@ -23,7 +23,7 @@ impl IconImage {
     #[must_use]
     pub fn to_argb32_be(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(self.rgba.len());
-        for px in self.rgba.chunks_exact(4) {
+        for px in self.rgba.as_chunks::<4>().0 {
             out.push(px[3]); // A
             out.push(px[0]); // R
             out.push(px[1]); // G

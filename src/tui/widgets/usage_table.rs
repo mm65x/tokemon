@@ -1,5 +1,5 @@
 use ratatui::layout::{Constraint, Rect};
-use ratatui::style::{Modifier, Style};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::Span;
 use ratatui::widgets::{Block, Borders, Cell, Row, Table, TableState};
 use ratatui::Frame;
@@ -7,19 +7,27 @@ use ratatui::Frame;
 use crate::config::ColumnConfig;
 use crate::display;
 use crate::render::{format_cache_hit, format_cost, format_tokens_short};
-use crate::tui::app::{App, HoverTarget};
+use crate::tui::app::{
+    compute_cost_delta_pct, compute_tokens_delta_pct, model_compare_key, App, HoverTarget,
+};
 use crate::tui::diff::RowKey;
 use crate::tui::theme;
 
 /// Render the main usage detail table.
 #[allow(clippy::too_many_lines)]
 pub fn render(frame: &mut Frame, area: Rect, app: &App) {
+    let scope_label = app.detail_scope_label();
     let title = if app.show_sessions {
-        format!(" {} · Sessions ", app.scope.label())
+        format!(" {scope_label} · Sessions ")
     } else if app.show_history {
-        format!(" {} · History ", app.scope.label())
+        format!(" {scope_label} · History ")
+    } else if app.show_compare {
+        match app.compare_period_label() {
+            Some(cmp) => format!(" {scope_label} · {cmp} "),
+            None => format!(" {scope_label} · Compare "),
+        }
     } else {
-        format!(" {} ", app.scope.label())
+        format!(" {scope_label} ")
     };
     let block = Block::default()
         .borders(Borders::ALL)
@@ -63,7 +71,9 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
     }
 
     // Determine which columns fit, then mask with user config toggles
-    let cols = choose_columns(inner.width as usize).mask(&app.config.columns);
+    let show_delta_col = app.show_compare && !app.show_sessions && !app.show_history;
+    let cols =
+        choose_columns_with_compare(inner.width as usize, show_delta_col).mask(&app.config.columns);
 
     // Build header
     let header_cells: Vec<Cell> = cols
@@ -102,37 +112,31 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
                 theme::text(),
                 false,
                 0.0,
+                None,
             );
             rows.push(Row::new(cells).height(1));
         }
     } else if app.show_history && !app.history_summaries.is_empty() {
         // History mode: show per-period summaries with sub-rows
         let today = crate::timestamp::today_in(app.config.timezone);
+        let is_weekly = app.history_uses_weekly();
         for summary in &app.history_summaries {
-            let is_current = match app.scope {
-                crate::tui::app::Scope::Today | crate::tui::app::Scope::Week => {
-                    // Daily aggregation: it's current only if it is exactly today
-                    summary.date == today
-                }
-                crate::tui::app::Scope::Month | crate::tui::app::Scope::AllTime => {
-                    // Weekly aggregation: it's current if today falls within this week's 7-day span
-                    let week_end = summary.date + chrono::Duration::days(6);
-                    today >= summary.date && today <= week_end
-                }
+            let is_current = if is_weekly {
+                let week_end = summary.date + chrono::Duration::days(6);
+                today >= summary.date && today <= week_end
+            } else {
+                summary.date == today
             };
 
             let header_style = theme::text_bold();
             let sub_style = theme::text();
-            let period_scale = match app.scope {
-                crate::tui::app::Scope::Today | crate::tui::app::Scope::Week => {
-                    crate::render::CostScale::Daily {
-                        budget: app.config.budget.daily,
-                    }
+            let period_scale = if is_weekly {
+                crate::render::CostScale::Weekly {
+                    budget: app.config.budget.weekly,
                 }
-                crate::tui::app::Scope::Month | crate::tui::app::Scope::AllTime => {
-                    crate::render::CostScale::Weekly {
-                        budget: app.config.budget.weekly,
-                    }
+            } else {
+                crate::render::CostScale::Daily {
+                    budget: app.config.budget.daily,
                 }
             };
 
@@ -157,6 +161,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
                 header_style,
                 is_current,
                 0.0, // no per-cell highlight on period header
+                None,
             );
             rows.push(Row::new(period_cells).height(1));
 
@@ -216,6 +221,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
                         sub_style,
                         is_current,
                         intensity,
+                        None,
                     );
                     rows.push(Row::new(sub_cells).height(1));
                 }
@@ -223,6 +229,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
         }
     } else {
         // Normal mode: flat list for the scope
+        let has_prev = app.detail_prev_total_cost.is_some();
         for mu in &app.detail_models {
             let total = mu.total_tokens();
 
@@ -260,6 +267,20 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
             } else {
                 theme::text()
             };
+            let delta_cell = cols.show_delta.then(|| {
+                if has_prev {
+                    let key = model_compare_key(mu, app.group_by);
+                    if app.no_cost {
+                        let prev = app.prev_model_tokens.get(&key).copied().unwrap_or(0);
+                        format_token_delta_cell(total, Some(prev))
+                    } else {
+                        let prev = app.prev_model_costs.get(&key).copied().unwrap_or(0.0);
+                        format_cost_delta_cell(mu.cost_usd, Some(prev))
+                    }
+                } else {
+                    DeltaCell::none()
+                }
+            });
             let cells = cols.build_row(
                 &name_col,
                 &api_col,
@@ -272,16 +293,24 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
                 mu.thinking_tokens,
                 total,
                 mu.cost_usd,
-                app.cost_scale_for(app.scope),
+                app.detail_cost_scale(),
                 row_style,
                 true,
                 intensity,
+                delta_cell.as_ref(),
             );
             rows.push(Row::new(cells).height(1));
         }
     }
 
     // Total row
+    let total_delta = cols.show_delta.then(|| {
+        if app.no_cost {
+            format_token_delta_cell(app.detail_total_tokens, app.detail_prev_total_tokens)
+        } else {
+            format_cost_delta_cell(app.detail_total_cost, app.detail_prev_total_cost)
+        }
+    });
     let total_cells = cols.build_total_row(
         app.detail_total_requests,
         app.detail_total_input,
@@ -291,6 +320,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
         app.detail_total_thinking,
         app.detail_total_tokens,
         app.detail_total_cost,
+        total_delta.as_ref(),
     );
     rows.push(Row::new(total_cells).height(1));
 
@@ -359,6 +389,78 @@ fn row_keys(app: &App) -> Vec<Option<RowKey>> {
 
 // ── Column management ─────────────────────────────────────────────────────
 
+/// Compact comparison badge rendered in the `Δ%` column.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DeltaCell {
+    text: String,
+    color: Color,
+}
+
+impl DeltaCell {
+    fn none() -> Self {
+        Self {
+            text: "—".to_string(),
+            color: theme::DIM,
+        }
+    }
+}
+
+#[must_use]
+fn format_cost_delta_cell(current: f64, prev: Option<f64>) -> DeltaCell {
+    let Some(prev) = prev else {
+        return DeltaCell::none();
+    };
+    if current <= 1e-9 && prev <= 1e-9 {
+        return DeltaCell::none();
+    }
+    let Some(pct) = compute_cost_delta_pct(current, prev) else {
+        return DeltaCell {
+            text: "new".to_string(),
+            color: theme::YELLOW,
+        };
+    };
+    format_pct_cell(pct)
+}
+
+#[must_use]
+fn format_token_delta_cell(current: u64, prev: Option<u64>) -> DeltaCell {
+    let Some(prev) = prev else {
+        return DeltaCell::none();
+    };
+    if current == 0 && prev == 0 {
+        return DeltaCell::none();
+    }
+    let Some(pct) = compute_tokens_delta_pct(current, prev) else {
+        return DeltaCell {
+            text: "new".to_string(),
+            color: theme::YELLOW,
+        };
+    };
+    format_pct_cell(pct)
+}
+
+#[must_use]
+fn format_pct_cell(pct: f64) -> DeltaCell {
+    let rounded = pct.round();
+    let text = if rounded == 0.0 {
+        "0%".to_string()
+    } else if rounded >= 1000.0 {
+        "+999%+".to_string()
+    } else {
+        format!("{rounded:+.0}%")
+    };
+    let color = if pct < -0.5 {
+        theme::GREEN
+    } else if pct >= 25.0 {
+        theme::RED
+    } else if pct > 0.5 {
+        theme::YELLOW
+    } else {
+        theme::DIM
+    };
+    DeltaCell { text, color }
+}
+
 /// Which columns to display, based on available width.
 #[derive(Debug, Clone, Copy)]
 #[allow(clippy::struct_excessive_bools)]
@@ -374,6 +476,7 @@ struct ColumnSet {
     show_requests: bool,
     show_total: bool,
     show_cost: bool,
+    show_delta: bool,
 }
 
 impl ColumnSet {
@@ -392,6 +495,7 @@ impl ColumnSet {
             show_thinking: self.show_thinking && cfg.thinking,
             show_total: self.show_total && cfg.total_tokens,
             show_cost: self.show_cost && cfg.cost,
+            show_delta: self.show_delta,
         }
     }
 
@@ -463,6 +567,9 @@ impl ColumnSet {
         if self.show_cost {
             h.push("Cost".to_string());
         }
+        if self.show_delta {
+            h.push("Δ%".to_string());
+        }
         h
     }
 
@@ -501,10 +608,13 @@ impl ColumnSet {
         if self.show_cost {
             w.push(Constraint::Length(10));
         }
+        if self.show_delta {
+            w.push(Constraint::Length(7));
+        }
         w
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     fn build_row(
         self,
         col0: &str,
@@ -522,6 +632,7 @@ impl ColumnSet {
         base_style: Style,
         use_color: bool,
         highlight_intensity: f64,
+        delta: Option<&DeltaCell>,
     ) -> Vec<Cell<'static>> {
         let mut cells: Vec<Cell> = Vec::new();
 
@@ -634,6 +745,16 @@ impl ColumnSet {
             cells.push(Cell::from(Span::styled(cost_s, cost_style)));
         }
 
+        if self.show_delta {
+            let (text, fg) = delta.map_or(("—", theme::DIM), |d| (d.text.as_str(), d.color));
+            let delta_style = if use_color {
+                base_style.fg(fg)
+            } else {
+                base_style
+            };
+            cells.push(Cell::from(Span::styled(text.to_string(), delta_style)));
+        }
+
         cells
     }
 
@@ -648,6 +769,7 @@ impl ColumnSet {
         total_thinking: u64,
         total_tokens: u64,
         total_cost: f64,
+        total_delta: Option<&DeltaCell>,
     ) -> Vec<Cell<'static>> {
         let style = theme::total_row();
         let mut cells: Vec<Cell> = vec![Cell::from(Span::styled("TOTAL", style))];
@@ -715,11 +837,28 @@ impl ColumnSet {
         if self.show_cost {
             cells.push(Cell::from(Span::styled(format_cost(total_cost), style)));
         }
+        if self.show_delta {
+            let (text, fg) =
+                total_delta.map_or(("—", theme::DIM), |d| (d.text.as_str(), d.color));
+            cells.push(Cell::from(Span::styled(text.to_string(), style.fg(fg))));
+        }
         cells
     }
 }
 
+/// Choose columns for `width`, reserving space for the compact `Δ%` column when Compare mode is on.
+fn choose_columns_with_compare(width: usize, show_compare: bool) -> ColumnSet {
+    if show_compare && width >= 40 {
+        let mut cols = choose_columns(width.saturating_sub(8));
+        cols.show_delta = true;
+        cols
+    } else {
+        choose_columns(width)
+    }
+}
+
 /// Choose which columns to display based on terminal width.
+#[allow(clippy::too_many_lines)]
 fn choose_columns(width: usize) -> ColumnSet {
     if width >= 120 {
         // All columns including cache, cache hit %, and thinking
@@ -735,6 +874,7 @@ fn choose_columns(width: usize) -> ColumnSet {
             show_thinking: true,
             show_total: true,
             show_cost: true,
+            show_delta: false,
         }
     } else if width >= 94 {
         ColumnSet {
@@ -749,6 +889,7 @@ fn choose_columns(width: usize) -> ColumnSet {
             show_thinking: false,
             show_total: true,
             show_cost: true,
+            show_delta: false,
         }
     } else if width >= 86 {
         ColumnSet {
@@ -763,6 +904,7 @@ fn choose_columns(width: usize) -> ColumnSet {
             show_thinking: false,
             show_total: true,
             show_cost: true,
+            show_delta: false,
         }
     } else if width >= 70 {
         ColumnSet {
@@ -777,6 +919,7 @@ fn choose_columns(width: usize) -> ColumnSet {
             show_thinking: false,
             show_total: true,
             show_cost: true,
+            show_delta: false,
         }
     } else if width >= 57 {
         ColumnSet {
@@ -791,6 +934,7 @@ fn choose_columns(width: usize) -> ColumnSet {
             show_thinking: false,
             show_total: true,
             show_cost: true,
+            show_delta: false,
         }
     } else if width >= 42 {
         ColumnSet {
@@ -805,6 +949,7 @@ fn choose_columns(width: usize) -> ColumnSet {
             show_thinking: false,
             show_total: true,
             show_cost: true,
+            show_delta: false,
         }
     } else {
         ColumnSet {
@@ -819,6 +964,7 @@ fn choose_columns(width: usize) -> ColumnSet {
             show_thinking: false,
             show_total: true,
             show_cost: true,
+            show_delta: false,
         }
     }
 }
@@ -897,8 +1043,9 @@ mod tests {
             Style::default(),
             false,
             0.0,
+            None,
         );
-        let total = columns.build_total_row(1, 2, 3, 0, 0, 0, 5, 0.1);
+        let total = columns.build_total_row(1, 2, 3, 0, 0, 0, 5, 0.1, None);
 
         assert_eq!(row.len(), columns.headers().len());
         assert_eq!(total.len(), columns.headers().len());
@@ -1040,8 +1187,9 @@ mod tests {
             Style::default(),
             false,
             0.0,
+            None,
         ));
-        let total_row = Row::new(columns.build_total_row(1, 100, 20, 300, 40, 5, 465, 0.1));
+        let total_row = Row::new(columns.build_total_row(1, 100, 20, 300, 40, 5, 465, 0.1, None));
 
         let area = Rect::new(0, 0, 100, 3);
         let mut buf = Buffer::empty(area);
@@ -1064,5 +1212,42 @@ mod tests {
             assert!(rendered.contains("68.2%"), "{rendered}");
             assert!(rendered.contains("465"), "{rendered}");
         }
+    }
+
+    #[test]
+    fn choose_columns_with_compare_preserves_width_invariants() {
+        for width in 32..=140 {
+            let cols = choose_columns_with_compare(width, true);
+            let widths = cols.widths();
+            assert_eq!(cols.headers().len(), widths.len());
+            let col_sum: u16 = widths
+                .iter()
+                .map(|c| match *c {
+                    Constraint::Length(n) | Constraint::Min(n) => n,
+                    _ => 0,
+                })
+                .sum();
+            let spacing = widths.len().saturating_sub(1);
+            let min_width = usize::from(col_sum) + spacing;
+            assert!(
+                min_width <= width,
+                "compare width {width}: required {min_width} exceeds available {width}"
+            );
+            if width >= 40 {
+                assert!(cols.show_delta, "expected Δ% column at width {width}");
+                assert_eq!(cols.headers().last().map(String::as_str), Some("Δ%"));
+            }
+        }
+    }
+
+    #[test]
+    fn format_delta_cell_handles_increase_decrease_new_and_none() {
+        assert_eq!(format_cost_delta_cell(13.2, Some(10.0)).text, "+32%");
+        assert_eq!(format_cost_delta_cell(8.5, Some(10.0)).text, "-15%");
+        assert_eq!(format_cost_delta_cell(8.5, Some(10.0)).color, theme::GREEN);
+        assert_eq!(format_cost_delta_cell(5.0, Some(0.0)).text, "new");
+        assert_eq!(format_cost_delta_cell(0.0, Some(0.0)).text, "—");
+        assert_eq!(format_cost_delta_cell(5.0, None).text, "—");
+        assert_eq!(format_cost_delta_cell(200.0, Some(1.0)).text, "+999%+");
     }
 }

@@ -39,7 +39,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
 
     let mut spans: Vec<Span> = Vec::new();
 
-    // Show active filter if any
+    // Show active text filter if any
     if !app.applied_filter.is_empty() {
         spans.push(Span::styled("filter:", theme::status_key()));
         spans.push(Span::styled(
@@ -49,12 +49,44 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
         spans.push(Span::styled(" │ ", theme::status_bar()));
     }
 
+    // Show active provider subset filter if any
+    if let Some(badge) = app.provider_filter_badge() {
+        spans.push(Span::styled(
+            badge,
+            Style::default()
+                .fg(theme::YELLOW)
+                .bg(theme::SURFACE)
+                .add_modifier(Modifier::BOLD),
+        ));
+        spans.push(Span::styled(" │ ", theme::status_bar()));
+    }
+
+    // Show active custom date range if any
+    if let Some(ref range) = app.custom_range {
+        spans.push(Span::styled(
+            format!("range:{}", range.label),
+            Style::default()
+                .fg(theme::CYAN)
+                .bg(theme::SURFACE)
+                .add_modifier(Modifier::BOLD),
+        ));
+        spans.push(Span::styled(" │ ", theme::status_bar()));
+    }
+
     let sort_label = format!("sort:{}", app.sort_order.label());
     let group_label = format!("group:{}", app.group_by.label());
+    let compare_label = if app.show_compare {
+        "compare:on"
+    } else {
+        "compare"
+    };
     let bindings: Vec<(&str, &str)> = if app.fullscreen == FullscreenView::None {
         vec![
             ("t/w/m/a", "scope"),
             ("T/W/M/A", "cards"),
+            ("d", "dates"),
+            ("D", compare_label),
+            ("p", "providers"),
             ("g", &group_label),
             ("h", "history"),
             ("e", "sessions"),

@@ -9,9 +9,9 @@ use crate::tui::theme;
 pub fn render(frame: &mut Frame) {
     let area = frame.area();
 
-    // Size the popup: 50 cols wide, 18 rows tall (or smaller if terminal is tiny)
-    let popup_width = area.width.min(52);
-    let popup_height = area.height.min(22);
+    // Size the popup: 54 cols wide, 25 rows tall (or smaller if terminal is tiny)
+    let popup_width = area.width.min(54);
+    let popup_height = area.height.min(25);
 
     let [popup_area] = Layout::horizontal([Constraint::Length(popup_width)])
         .flex(Flex::Center)
@@ -39,6 +39,9 @@ pub fn render(frame: &mut Frame) {
         ("t / w / m / a", "Switch scope (Today/Week/Month/All)"),
         ("T / W / M / A", "Toggle matching summary card only"),
         ("← / →", "Cycle scope left/right"),
+        ("d", "Open custom date range picker"),
+        ("D", "Toggle period-over-period compare"),
+        ("p", "Filter providers (multi-select)"),
         ("g", "Cycle group-by (model/client/both)"),
         ("h", "Toggle historical periods"),
         ("e", "Toggle sessions view"),

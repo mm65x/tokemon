@@ -1,8 +1,9 @@
-use std::collections::HashMap;
+use std::borrow::Cow;
+use std::collections::{BTreeSet, HashMap};
 use std::time::{Duration as StdDuration, Instant};
 
 use crate::timestamp;
-use chrono::{Duration, NaiveDate, Utc};
+use chrono::{Datelike, Duration, NaiveDate, Utc};
 use crossterm::event::{KeyCode, KeyEvent, MouseEvent};
 use ratatui::layout::Rect;
 use rayon::prelude::*;
@@ -16,6 +17,8 @@ use crate::{cache, cost, dedup, pacemaker, rollup};
 use super::diff::{self, RowKey};
 use super::event::Event;
 use super::views::dashboard::{self, MouseAction};
+use super::views::date_range::{self, CustomDateRange, DatePreset, DateRangeState};
+use super::views::provider_filter::{self, ProviderFilterState, ProviderOption};
 use super::views::settings::{self, MouseAction as SettingsMouseAction};
 use super::widgets::heatmap::{self, HeatmapDay};
 use super::widgets::spike_chart::{self, SpikeSeries};
@@ -136,6 +139,92 @@ impl SummaryCardVisibility {
     }
 }
 
+/// Period-over-period comparison metrics for a summary card.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CardComparison {
+    pub prev_cost: f64,
+    pub prev_tokens: u64,
+    pub cost_delta_pct: Option<f64>,
+    pub cost_delta_usd: f64,
+    pub tokens_delta_pct: Option<f64>,
+}
+
+impl CardComparison {
+    /// Compute comparison deltas between a current period and its immediately preceding period.
+    #[must_use]
+    pub fn compute(
+        current_cost: f64,
+        current_tokens: u64,
+        prev_cost: f64,
+        prev_tokens: u64,
+    ) -> Self {
+        Self {
+            prev_cost,
+            prev_tokens,
+            cost_delta_pct: compute_cost_delta_pct(current_cost, prev_cost),
+            cost_delta_usd: current_cost - prev_cost,
+            tokens_delta_pct: compute_tokens_delta_pct(current_tokens, prev_tokens),
+        }
+    }
+}
+
+/// Compute percentage change in cost, returning `None` when baseline is zero.
+#[must_use]
+pub fn compute_cost_delta_pct(current: f64, prev: f64) -> Option<f64> {
+    if prev <= 1e-9 {
+        None
+    } else {
+        Some(((current - prev) / prev) * 100.0)
+    }
+}
+
+/// Compute percentage change in tokens, returning `None` when baseline is zero.
+#[must_use]
+#[allow(clippy::cast_precision_loss)]
+pub fn compute_tokens_delta_pct(current: u64, prev: u64) -> Option<f64> {
+    if prev == 0 {
+        None
+    } else {
+        Some(((current as f64 - prev as f64) / prev as f64) * 100.0)
+    }
+}
+
+/// Return the inclusive `(since, until)` date window of the immediately preceding period.
+#[must_use]
+pub fn previous_period_range(scope: Scope, today: NaiveDate) -> Option<(NaiveDate, NaiveDate)> {
+    match scope {
+        Scope::Today => {
+            let yesterday = today - Duration::days(1);
+            Some((yesterday, yesterday))
+        }
+        Scope::Week => {
+            let week_start =
+                today - Duration::days(i64::from(today.weekday().num_days_from_monday()));
+            Some((
+                week_start - Duration::days(7),
+                week_start - Duration::days(1),
+            ))
+        }
+        Scope::Month => {
+            let month_start = date_range::first_of_month(today);
+            let prev_start = date_range::previous_month_start(month_start);
+            let prev_end = month_start - Duration::days(1);
+            Some((prev_start, prev_end))
+        }
+        Scope::AllTime => None,
+    }
+}
+
+/// Canonical lookup key for matching a model row against `prev_model_costs`.
+#[must_use]
+pub(crate) fn model_compare_key(mu: &ModelUsage, group_by: GroupBy) -> String {
+    match group_by {
+        GroupBy::Model => mu.model.clone(),
+        GroupBy::ModelClient => format!("{}\0{}", mu.model, mu.provider),
+        GroupBy::Client => mu.provider.clone(),
+    }
+}
+
 /// Data for one summary card (Today / This Week / This Month / All Time).
 #[derive(Debug, Clone)]
 pub struct CardData {
@@ -145,6 +234,8 @@ pub struct CardData {
     pub sparkline: Vec<u64>,
     /// Trend indicator: positive = increasing, negative = decreasing, zero = flat.
     pub trend: i8,
+    /// Period-over-period comparison (`None` for All Time).
+    pub comparison: Option<CardComparison>,
 }
 
 /// Interactive region currently under the pointer.
@@ -163,6 +254,7 @@ impl CardData {
             tokens: 0,
             sparkline: Vec::new(),
             trend: 0,
+            comparison: None,
         }
     }
 
@@ -304,6 +396,30 @@ pub struct App {
     pub(crate) config_only: bool,
     /// Settings editor state.
     pub settings_state: SettingsState,
+    /// Subset of enabled provider IDs (`None` = all providers enabled).
+    pub enabled_providers: Option<BTreeSet<String>>,
+    /// Whether the multi-provider checkbox filter modal is shown.
+    pub show_provider_filter: bool,
+    /// Interactive state for the provider filter modal.
+    pub provider_filter_state: ProviderFilterState,
+    /// Whether period-over-period comparison badges/deltas are shown.
+    pub show_compare: bool,
+    /// Per-model previous-period cost map for the active scope/range.
+    pub prev_model_costs: HashMap<String, f64>,
+    /// Per-model previous-period token map for the active scope/range (`--no-cost`).
+    pub prev_model_tokens: HashMap<String, u64>,
+    /// Aggregate previous-period cost for the active detail table (`None` = no prior period).
+    pub detail_prev_total_cost: Option<f64>,
+    /// Aggregate previous-period tokens for the active detail table (`None` = no prior period).
+    pub detail_prev_total_tokens: Option<u64>,
+    /// Active custom date range overriding standard scope filtering in the detail table.
+    pub custom_range: Option<CustomDateRange>,
+    /// Whether the custom date range picker modal is shown.
+    pub show_date_range: bool,
+    /// Interactive state for the custom date range picker modal.
+    pub date_range_state: DateRangeState,
+    /// Extra cache-loaded records when `custom_range` reaches earlier than `cached_records`.
+    custom_range_records: Option<Vec<Record>>,
     /// Whether the UI state has changed and needs a redraw.
     /// Set by event handlers, cleared after each frame is drawn.
     pub dirty: bool,
@@ -314,7 +430,7 @@ pub struct App {
     /// Source registry (created once, reused for tick-based polling).
     registry: SourceSet,
     /// Whether to skip cost calculation.
-    no_cost: bool,
+    pub no_cost: bool,
     /// Cached raw records for the current data load.
     cached_records: Vec<Record>,
     /// Previous model snapshot for diffing.
@@ -397,6 +513,18 @@ impl App {
             show_settings: false,
             config_only: false,
             settings_state: SettingsState::new(config),
+            enabled_providers: None,
+            show_provider_filter: false,
+            provider_filter_state: ProviderFilterState::default(),
+            show_compare: false,
+            prev_model_costs: HashMap::new(),
+            prev_model_tokens: HashMap::new(),
+            detail_prev_total_cost: None,
+            detail_prev_total_tokens: None,
+            custom_range: None,
+            show_date_range: false,
+            date_range_state: DateRangeState::default(),
+            custom_range_records: None,
             dirty: true,
             config: config.clone(),
             pricing: None,
@@ -471,11 +599,13 @@ impl App {
                     }
                     self.dirty |= data_changed || day_rolled_over;
                 } else {
-                    let next_rate = pacemaker::compute_burn_rate(&self.cached_records);
-                    let next_pace = pacemaker::compute_today_active_pace(
+                    let active = filter_records_by_providers(
                         &self.cached_records,
-                        self.config.timezone,
+                        self.enabled_providers.as_ref(),
                     );
+                    let next_rate = pacemaker::compute_burn_rate(&active);
+                    let next_pace =
+                        pacemaker::compute_today_active_pace(&active, self.config.timezone);
                     if next_rate != self.burn_rate || next_pace != self.today_active_pace {
                         self.burn_rate = next_rate;
                         self.today_active_pace = next_pace;
@@ -523,7 +653,8 @@ impl App {
         if self.show_settings {
             return self.handle_settings_mouse(mouse, terminal_area);
         }
-        if self.show_help || self.filter_active {
+        if self.show_provider_filter || self.show_date_range || self.show_help || self.filter_active
+        {
             return self.set_hover(None);
         }
 
@@ -629,6 +760,16 @@ impl App {
             return self.handle_settings_key(key);
         }
 
+        // Provider filter modal
+        if self.show_provider_filter {
+            return self.handle_provider_filter_key(key);
+        }
+
+        // Custom date range picker modal
+        if self.show_date_range {
+            return self.handle_date_range_key(key);
+        }
+
         // If help is shown, any key dismisses it
         if self.show_help {
             self.show_help = false;
@@ -704,6 +845,25 @@ impl App {
                 self.settings_state = SettingsState::new(&self.config);
                 true
             }
+            KeyCode::Char('p') => {
+                self.show_provider_filter = true;
+                self.provider_filter_state.selected = 0;
+                true
+            }
+            KeyCode::Char('D') => {
+                self.show_compare = !self.show_compare;
+                true
+            }
+            KeyCode::Char('d') => {
+                let today = timestamp::today_in(self.config.timezone);
+                let (since, until) = match &self.custom_range {
+                    Some(range) => (range.since, range.until),
+                    None => (self.scope.since_in(self.config.timezone), today),
+                };
+                self.date_range_state = DateRangeState::seeded(since, until);
+                self.show_date_range = true;
+                true
+            }
             KeyCode::Char('/') => {
                 self.filter_active = true;
                 self.filter_text = self.applied_filter.clone();
@@ -720,8 +880,10 @@ impl App {
             }
             KeyCode::Char('g') => {
                 self.group_by = self.group_by.next();
-                if let Err(e) = self.compute_all_time_base() {
-                    self.set_warning(format!("History refresh failed: {e}"));
+                if self.read_cache.is_some() {
+                    if let Err(e) = self.compute_all_time_base() {
+                        self.set_warning(format!("History refresh failed: {e}"));
+                    }
                 }
                 self.prev_models.clear();
                 self.highlight_map.clear();
@@ -764,12 +926,10 @@ impl App {
                     Scope::Month => Scope::Week,
                     Scope::AllTime => Scope::Month,
                 };
-                if new_scope == self.scope {
+                if new_scope == self.scope && self.custom_range.is_none() {
                     false
                 } else {
-                    self.scope = new_scope;
-                    self.reset_view_state();
-                    true
+                    self.select_scope(new_scope)
                 }
             }
             KeyCode::Right => {
@@ -778,12 +938,10 @@ impl App {
                     Scope::Week => Scope::Month,
                     Scope::Month | Scope::AllTime => Scope::AllTime,
                 };
-                if new_scope == self.scope {
+                if new_scope == self.scope && self.custom_range.is_none() {
                     false
                 } else {
-                    self.scope = new_scope;
-                    self.reset_view_state();
-                    true
+                    self.select_scope(new_scope)
                 }
             }
             _ => false,
@@ -792,8 +950,393 @@ impl App {
 
     fn select_scope(&mut self, scope: Scope) -> bool {
         self.scope = scope;
+        self.custom_range = None;
+        self.custom_range_records = None;
         self.reset_view_state();
         true
+    }
+
+    /// Returns whether `provider` is enabled under the active interactive provider filter.
+    #[must_use]
+    pub fn provider_enabled(&self, provider: &str) -> bool {
+        self.enabled_providers
+            .as_ref()
+            .is_none_or(|enabled| enabled.contains(provider))
+    }
+
+    /// Build sorted provider options from loaded records.
+    #[must_use]
+    pub fn provider_options(&self) -> Vec<ProviderOption> {
+        provider_filter::build_provider_options(&self.cached_records)
+    }
+
+    /// Concise filter indicator (e.g. `providers: 2/4`) when a provider subset is active.
+    #[must_use]
+    pub fn provider_filter_badge(&self) -> Option<String> {
+        let enabled = self.enabled_providers.as_ref()?;
+        let options = self.provider_options();
+        let total = options.len();
+        let active = options
+            .iter()
+            .filter(|opt| enabled.contains(&opt.id))
+            .count();
+        Some(format!("providers: {active}/{total}"))
+    }
+
+    /// Active label for the detail table scope (`Custom · ...`, preset label, or `Scope::label`).
+    #[must_use]
+    pub fn detail_scope_label(&self) -> String {
+        match &self.custom_range {
+            Some(range) => range.label.clone(),
+            None => self.scope.label().to_string(),
+        }
+    }
+
+    /// Short prior-period label for the detail table header when Compare mode is active.
+    #[must_use]
+    pub fn compare_period_label(&self) -> Option<&'static str> {
+        if let Some(ref range) = self.custom_range {
+            if range.is_all_time() {
+                None
+            } else {
+                Some("vs Prior")
+            }
+        } else {
+            match self.scope {
+                Scope::Today => Some("vs Yesterday"),
+                Scope::Week => Some("vs Last Week"),
+                Scope::Month => Some("vs Last Month"),
+                Scope::AllTime => None,
+            }
+        }
+    }
+
+    /// Whether History view aggregates by week (vs day) for the active scope or custom range.
+    #[must_use]
+    pub fn history_uses_weekly(&self) -> bool {
+        if let Some(ref range) = self.custom_range {
+            range.is_all_time() || range.span_days() > 14
+        } else {
+            matches!(self.scope, Scope::Month | Scope::AllTime)
+        }
+    }
+
+    /// Cost scale for detail rows accounting for active custom date ranges.
+    #[must_use]
+    pub fn detail_cost_scale(&self) -> crate::render::CostScale {
+        if let Some(ref range) = self.custom_range {
+            if range.is_all_time() {
+                self.cost_scale_for(Scope::AllTime)
+            } else if range.span_days() <= 1 {
+                self.cost_scale_for(Scope::Today)
+            } else if range.span_days() <= 7 {
+                self.cost_scale_for(Scope::Week)
+            } else {
+                self.cost_scale_for(Scope::Month)
+            }
+        } else {
+            self.cost_scale_for(self.scope)
+        }
+    }
+
+    fn handle_provider_filter_key(&mut self, key: KeyEvent) -> bool {
+        let options = self.provider_options();
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('p') => {
+                self.show_provider_filter = false;
+                true
+            }
+            KeyCode::Char('j') | KeyCode::Down => {
+                if options.is_empty() {
+                    return false;
+                }
+                let max = options.len().saturating_sub(1);
+                let next = (self.provider_filter_state.selected + 1).min(max);
+                if next == self.provider_filter_state.selected {
+                    false
+                } else {
+                    self.provider_filter_state.selected = next;
+                    true
+                }
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                let next = self.provider_filter_state.selected.saturating_sub(1);
+                if next == self.provider_filter_state.selected {
+                    false
+                } else {
+                    self.provider_filter_state.selected = next;
+                    true
+                }
+            }
+            KeyCode::Char(' ') | KeyCode::Enter => {
+                if options.is_empty() {
+                    return false;
+                }
+                let idx = self
+                    .provider_filter_state
+                    .selected
+                    .min(options.len().saturating_sub(1));
+                let target_id = options[idx].id.clone();
+
+                match self.enabled_providers.as_mut() {
+                    None => {
+                        let mut set: BTreeSet<String> =
+                            options.iter().map(|opt| opt.id.clone()).collect();
+                        set.remove(&target_id);
+                        self.enabled_providers = Some(set);
+                    }
+                    Some(set) => {
+                        if !set.remove(&target_id) {
+                            set.insert(target_id);
+                        }
+                        if options.iter().all(|opt| set.contains(&opt.id)) {
+                            self.enabled_providers = None;
+                        }
+                    }
+                }
+                self.apply_provider_filter_change();
+                true
+            }
+            KeyCode::Char('a') => {
+                if options.is_empty() {
+                    return false;
+                }
+                let all_enabled = self
+                    .enabled_providers
+                    .as_ref()
+                    .is_none_or(|set| options.iter().all(|opt| set.contains(&opt.id)));
+                if all_enabled {
+                    self.enabled_providers = Some(BTreeSet::new());
+                } else {
+                    self.enabled_providers = None;
+                }
+                self.apply_provider_filter_change();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn apply_provider_filter_change(&mut self) {
+        if self.read_cache.is_some() {
+            if let Err(e) = self.compute_all_time_base() {
+                self.set_warning(format!("History refresh failed: {e}"));
+            }
+        }
+        self.recompute_cards();
+        self.reset_view_state();
+        self.refresh_active_visual();
+    }
+
+    fn handle_date_range_edit_key(&mut self, key: KeyEvent) -> bool {
+        match key.code {
+            KeyCode::Esc => {
+                self.date_range_state.editing = false;
+                true
+            }
+            KeyCode::Tab => {
+                self.date_range_state.selected =
+                    if self.date_range_state.selected == DateRangeState::SINCE_INDEX {
+                        DateRangeState::UNTIL_INDEX
+                    } else {
+                        DateRangeState::SINCE_INDEX
+                    };
+                true
+            }
+            KeyCode::Enter => {
+                if let Ok(range) = self.date_range_state.validation() {
+                    self.date_range_state.editing = false;
+                    self.show_date_range = false;
+                    self.apply_custom_range(range);
+                } else if self.date_range_state.selected == DateRangeState::SINCE_INDEX
+                    && NaiveDate::parse_from_str(
+                        self.date_range_state.since_input.trim(),
+                        "%Y-%m-%d",
+                    )
+                    .is_ok()
+                {
+                    self.date_range_state.selected = DateRangeState::UNTIL_INDEX;
+                }
+                true
+            }
+            KeyCode::Backspace => {
+                if let Some(buf) = self.date_range_state.active_input_mut() {
+                    buf.pop();
+                }
+                true
+            }
+            KeyCode::Char(c) if c.is_ascii_digit() || c == '-' => {
+                if let Some(buf) = self.date_range_state.active_input_mut() {
+                    if buf.len() < 10 {
+                        buf.push(c);
+                    }
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn handle_date_range_key(&mut self, key: KeyEvent) -> bool {
+        if self.date_range_state.editing {
+            return self.handle_date_range_edit_key(key);
+        }
+
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('d') => {
+                self.show_date_range = false;
+                true
+            }
+            KeyCode::Char('r') => {
+                self.show_date_range = false;
+                self.clear_custom_range();
+                true
+            }
+            KeyCode::Char('t') => {
+                self.show_date_range = false;
+                self.select_scope(Scope::Today)
+            }
+            KeyCode::Char('w') => {
+                self.show_date_range = false;
+                self.select_scope(Scope::Week)
+            }
+            KeyCode::Char('m') => {
+                self.show_date_range = false;
+                self.select_scope(Scope::Month)
+            }
+            KeyCode::Char('a') => {
+                self.show_date_range = false;
+                self.select_scope(Scope::AllTime)
+            }
+            KeyCode::Char('j') | KeyCode::Down => {
+                let next = (self.date_range_state.selected + 1).min(DateRangeState::ITEM_COUNT - 1);
+                if next == self.date_range_state.selected {
+                    false
+                } else {
+                    self.date_range_state.selected = next;
+                    true
+                }
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                let next = self.date_range_state.selected.saturating_sub(1);
+                if next == self.date_range_state.selected {
+                    false
+                } else {
+                    self.date_range_state.selected = next;
+                    true
+                }
+            }
+            KeyCode::Tab => {
+                self.date_range_state.selected = match self.date_range_state.selected {
+                    0..=7 => DateRangeState::SINCE_INDEX,
+                    DateRangeState::SINCE_INDEX => DateRangeState::UNTIL_INDEX,
+                    DateRangeState::UNTIL_INDEX => DateRangeState::APPLY_INDEX,
+                    _ => 0,
+                };
+                true
+            }
+            KeyCode::Enter | KeyCode::Char(' ') => match self.date_range_state.selected {
+                idx if idx < DatePreset::ALL.len() => {
+                    let today = timestamp::today_in(self.config.timezone);
+                    let range = DatePreset::ALL[idx].resolve(today);
+                    self.show_date_range = false;
+                    self.apply_custom_range(range);
+                    true
+                }
+                DateRangeState::SINCE_INDEX | DateRangeState::UNTIL_INDEX => {
+                    self.date_range_state.editing = true;
+                    true
+                }
+                DateRangeState::APPLY_INDEX => {
+                    if let Ok(range) = self.date_range_state.validation() {
+                        self.show_date_range = false;
+                        self.apply_custom_range(range);
+                    }
+                    true
+                }
+                _ => false,
+            },
+            KeyCode::Char(c)
+                if (c.is_ascii_digit() || c == '-')
+                    && matches!(
+                        self.date_range_state.selected,
+                        DateRangeState::SINCE_INDEX | DateRangeState::UNTIL_INDEX
+                    ) =>
+            {
+                self.date_range_state.editing = true;
+                if let Some(buf) = self.date_range_state.active_input_mut() {
+                    if buf.len() < 10 {
+                        buf.push(c);
+                    }
+                }
+                true
+            }
+            KeyCode::Backspace
+                if matches!(
+                    self.date_range_state.selected,
+                    DateRangeState::SINCE_INDEX | DateRangeState::UNTIL_INDEX
+                ) =>
+            {
+                self.date_range_state.editing = true;
+                if let Some(buf) = self.date_range_state.active_input_mut() {
+                    buf.pop();
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn apply_custom_range(&mut self, range: CustomDateRange) {
+        self.custom_range = Some(range);
+        self.refresh_custom_range_records();
+        self.reset_view_state();
+    }
+
+    fn clear_custom_range(&mut self) {
+        self.custom_range = None;
+        self.custom_range_records = None;
+        self.reset_view_state();
+    }
+
+    fn refresh_custom_range_records(&mut self) {
+        let Some(ref range) = self.custom_range else {
+            self.custom_range_records = None;
+            return;
+        };
+        if range.is_all_time() || self.read_cache.is_none() {
+            self.custom_range_records = None;
+            return;
+        }
+        let tz = self.config.timezone;
+        let window_start = in_memory_window_start(tz);
+        let load_since = range.since - Duration::days(range.span_days());
+        if load_since >= window_start {
+            self.custom_range_records = None;
+            return;
+        }
+        if let Some(c) = self.read_cache.as_ref() {
+            match c.load_entries_filtered(
+                Some(load_since),
+                Some(range.until),
+                &self.config.providers,
+            ) {
+                Ok(mut entries) => {
+                    if !self.no_cost {
+                        if let Some(engine) = self.pricing.as_ref() {
+                            engine.apply_costs(&mut entries);
+                        }
+                    }
+                    entries.sort_by_key(|e| e.timestamp);
+                    self.custom_range_records = Some(entries);
+                }
+                Err(e) => {
+                    self.custom_range_records = None;
+                    self.set_warning(format!("Custom range query failed: {e}"));
+                }
+            }
+        }
     }
 
     fn scroll_down(&mut self, rows: u16) -> bool {
@@ -1013,26 +1556,32 @@ impl App {
 
     /// Load all records older than the in-memory window, apply pricing,
     /// and compute base totals and weekly sparkline for the All Time card.
-    /// Called once at startup.
+    /// Called once at startup and when provider filters or grouping change.
     fn compute_all_time_base(&mut self) -> crate::error::Result<()> {
         let tz = self.config.timezone;
-        let cutoff = Scope::Month.since_in(tz) - Duration::days(30);
+        let cutoff = in_memory_window_start(tz);
         let Some(cutoff_pred) = cutoff.pred_opt() else {
             return Ok(());
         };
 
+        if self
+            .enabled_providers
+            .as_ref()
+            .is_some_and(BTreeSet::is_empty)
+        {
+            self.clear_all_time_base();
+            return Ok(());
+        }
+
         let cache = cache::Cache::open_read_only_with_busy_timeout(TUI_CACHE_BUSY_TIMEOUT)?;
         let mut historical =
             cache.load_entries_filtered(None, Some(cutoff_pred), &self.config.providers)?;
+        if let Some(ref enabled) = self.enabled_providers {
+            historical.retain(|r| enabled.contains(r.provider.as_ref()));
+        }
 
         if historical.is_empty() {
-            self.all_time_base_cost = 0.0;
-            self.all_time_base_tokens = 0;
-            self.all_time_base_sparkline.clear();
-            self.all_time_base_start_week = None;
-            self.all_time_base_models.clear();
-            self.all_time_base_weekly.clear();
-            self.all_time_base_first_date = None;
+            self.clear_all_time_base();
             return Ok(());
         }
 
@@ -1072,6 +1621,16 @@ impl App {
         self.all_time_base_weekly = all_time_base_weekly;
         self.all_time_base_first_date = all_time_base_first_date;
         Ok(())
+    }
+
+    fn clear_all_time_base(&mut self) {
+        self.all_time_base_cost = 0.0;
+        self.all_time_base_tokens = 0;
+        self.all_time_base_sparkline.clear();
+        self.all_time_base_start_week = None;
+        self.all_time_base_models.clear();
+        self.all_time_base_weekly.clear();
+        self.all_time_base_first_date = None;
     }
 
     /// Poll source files for mtime changes, re-parse any that changed,
@@ -1195,6 +1754,7 @@ impl App {
         };
         self.last_data_version = data_version;
         self.cached_records = records;
+        self.refresh_custom_range_records();
 
         // Snapshot cards before recomputing to detect card-only changes.
         let prev_cards_tokens: Vec<u64> = self.cards.iter().map(|c| c.tokens).collect();
@@ -1280,14 +1840,16 @@ impl App {
         )
     }
 
+    #[allow(clippy::too_many_lines)]
     fn recompute_cards(&mut self) {
         let tz = self.config.timezone;
         let today = timestamp::today_in(tz);
         let use_cost = self.config.sparkline_metric == crate::config::SparklineMetric::Cost;
+        let active =
+            filter_records_by_providers(&self.cached_records, self.enabled_providers.as_ref());
 
         // Today card
-        let today_records: Vec<&Record> = self
-            .cached_records
+        let today_records: Vec<&Record> = active
             .iter()
             .filter(|r| timestamp::date_for(r.timestamp, tz) == today)
             .collect();
@@ -1296,8 +1858,7 @@ impl App {
 
         // This week card
         let week_start = Scope::Week.since_in(tz);
-        let week_records: Vec<&Record> = self
-            .cached_records
+        let week_records: Vec<&Record> = active
             .iter()
             .filter(|r| timestamp::date_for(r.timestamp, tz) >= week_start)
             .collect();
@@ -1307,18 +1868,12 @@ impl App {
         // Build sparkline: N-hour buckets for the week
         #[allow(clippy::cast_possible_truncation)]
         let week_bucket_hours = self.config.week_bucket_hours as u32;
-        self.cards[1].sparkline = build_hour_sparkline(
-            &self.cached_records,
-            week_start,
-            week_bucket_hours,
-            use_cost,
-            tz,
-        );
+        self.cards[1].sparkline =
+            build_hour_sparkline(&active, week_start, week_bucket_hours, use_cost, tz);
 
         // This month card
         let month_start = Scope::Month.since_in(tz);
-        let month_records: Vec<&Record> = self
-            .cached_records
+        let month_records: Vec<&Record> = active
             .iter()
             .filter(|r| timestamp::date_for(r.timestamp, tz) >= month_start)
             .collect();
@@ -1328,52 +1883,82 @@ impl App {
         // Build sparkline: N-day buckets for the month
         #[allow(clippy::cast_possible_truncation)]
         let month_bucket_days = self.config.month_bucket_days as u32;
-        self.cards[2].sparkline = build_day_sparkline(
-            &self.cached_records,
-            month_start,
-            month_bucket_days,
-            use_cost,
-            tz,
-        );
+        self.cards[2].sparkline =
+            build_day_sparkline(&active, month_start, month_bucket_days, use_cost, tz);
 
         // Today sparkline: N-minute buckets
         #[allow(clippy::cast_possible_truncation)]
         let today_bucket_mins = self.config.today_bucket_mins as u32;
-        self.cards[0].sparkline =
-            build_minute_sparkline(&self.cached_records, today_bucket_mins, use_cost, tz);
+        self.cards[0].sparkline = build_minute_sparkline(&active, today_bucket_mins, use_cost, tz);
 
         // All Time card: base (historical) + current window
-        let window_cost: f64 = self
-            .cached_records
-            .iter()
-            .map(|r| r.cost_usd.unwrap_or(0.0))
-            .sum();
-        let window_tokens: u64 = self
-            .cached_records
+        let window_cost: f64 = active.iter().map(|r| r.cost_usd.unwrap_or(0.0)).sum();
+        let window_tokens: u64 = active
             .iter()
             .map(super::super::types::Record::total_tokens)
             .sum();
-        self.cards[3].cost = self.all_time_base_cost + window_cost;
-        self.cards[3].tokens = self.all_time_base_tokens + window_tokens;
-        self.cards[3].sparkline = merge_weekly_sparklines(
-            &self.all_time_base_sparkline,
-            self.all_time_base_start_week,
-            &self.cached_records,
-            use_cost,
-            tz,
-        );
+        let include_base = self.enabled_providers.is_none() || self.read_cache.is_some();
+        let base_cost = if include_base {
+            self.all_time_base_cost
+        } else {
+            0.0
+        };
+        let base_tokens = if include_base {
+            self.all_time_base_tokens
+        } else {
+            0
+        };
+        let base_sparkline: &[u64] = if include_base {
+            &self.all_time_base_sparkline
+        } else {
+            &[]
+        };
+        let base_start_week = if include_base {
+            self.all_time_base_start_week
+        } else {
+            None
+        };
+        self.cards[3].cost = base_cost + window_cost;
+        self.cards[3].tokens = base_tokens + window_tokens;
+        self.cards[3].sparkline =
+            merge_weekly_sparklines(base_sparkline, base_start_week, &active, use_cost, tz);
+
+        // Compute period-over-period comparisons for Today, This Week, and This Month.
+        // All Time has no prior period.
+        for scope in Scope::ALL {
+            let idx = scope.card_index();
+            self.cards[idx].comparison = previous_period_range(scope, today).map(|(ps, pu)| {
+                let prev_records: Vec<&Record> = active
+                    .iter()
+                    .filter(|r| {
+                        let d = timestamp::date_for(r.timestamp, tz);
+                        d >= ps && d <= pu
+                    })
+                    .collect();
+                CardComparison::compute(
+                    self.cards[idx].cost,
+                    self.cards[idx].tokens,
+                    sum_cost(&prev_records),
+                    sum_tokens(&prev_records),
+                )
+            });
+        }
 
         // Compute trends from sparkline data
         for card in &mut self.cards {
             card.trend = compute_trend(&card.sparkline);
         }
 
-        let window_first = self
-            .cached_records
+        let window_first = active
             .iter()
             .map(|r| timestamp::date_for(r.timestamp, tz))
             .min();
-        let earliest = match (self.all_time_base_first_date, window_first) {
+        let base_first = if include_base {
+            self.all_time_base_first_date
+        } else {
+            None
+        };
+        let earliest = match (base_first, window_first) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
         };
@@ -1381,8 +1966,8 @@ impl App {
             u32::try_from((today - d).num_days().max(0) + 1).unwrap_or(1)
         });
 
-        self.burn_rate = pacemaker::compute_burn_rate(&self.cached_records);
-        self.today_active_pace = pacemaker::compute_today_active_pace(&self.cached_records, tz);
+        self.burn_rate = pacemaker::compute_burn_rate(&active);
+        self.today_active_pace = pacemaker::compute_today_active_pace(&active, tz);
     }
 
     /// Resolve the time-horizon cost scale for `scope`.
@@ -1415,21 +2000,39 @@ impl App {
         self.recompute_detail();
     }
 
+    #[allow(clippy::too_many_lines)]
     fn recompute_detail(&mut self) {
         let tz = self.config.timezone;
-        let since = self.scope.since_in(tz);
-        let filtered: Vec<&Record> = self
-            .cached_records
+        let today = timestamp::today_in(tz);
+        let source_slice: &[Record] = self
+            .custom_range_records
+            .as_deref()
+            .unwrap_or(&self.cached_records);
+
+        let (since, until, include_all_time_base) = match &self.custom_range {
+            Some(range) => (range.since, Some(range.until), range.is_all_time()),
+            None => (self.scope.since_in(tz), None, self.scope == Scope::AllTime),
+        };
+
+        let filtered: Vec<&Record> = source_slice
             .iter()
-            .filter(|r| timestamp::date_for(r.timestamp, tz) >= since)
+            .filter(|r| {
+                if !self.provider_enabled(r.provider.as_ref()) {
+                    return false;
+                }
+                let d = timestamp::date_for(r.timestamp, tz);
+                d >= since && until.is_none_or(|u| d <= u)
+            })
             .collect();
 
-        // Aggregate into model-level breakdown for the selected scope
+        // Aggregate into model-level breakdown for the selected scope or custom range
         let summaries = rollup::aggregate_daily_refs_in(&filtered, tz);
         let window_models = aggregate_summaries_to_models(&summaries, self.group_by);
 
         // For All Time, merge historical base models with current window.
-        let mut models = if self.scope == Scope::AllTime {
+        let use_base = include_all_time_base
+            && (self.enabled_providers.is_none() || self.read_cache.is_some());
+        let mut models = if use_base {
             merge_model_usages(&self.all_time_base_models, &window_models)
         } else {
             window_models
@@ -1459,15 +2062,62 @@ impl App {
         self.detail_total_thinking = models.iter().map(|m| m.thinking_tokens).sum();
         self.detail_models = models;
 
+        // Compute previous-period per-model comparison map for the active scope/range
+        self.prev_model_costs.clear();
+        self.prev_model_tokens.clear();
+        let prev_range = match &self.custom_range {
+            Some(range) if range.is_all_time() => None,
+            Some(range) => {
+                let span = range.span_days();
+                Some((
+                    range.since - Duration::days(span),
+                    range.since - Duration::days(1),
+                ))
+            }
+            None => previous_period_range(self.scope, today),
+        };
+        if let Some((prev_since, prev_until)) = prev_range {
+            let prev_filtered: Vec<&Record> = source_slice
+                .iter()
+                .filter(|r| {
+                    if !self.provider_enabled(r.provider.as_ref()) {
+                        return false;
+                    }
+                    let d = timestamp::date_for(r.timestamp, tz);
+                    d >= prev_since && d <= prev_until
+                })
+                .collect();
+            let prev_summaries = rollup::aggregate_daily_refs_in(&prev_filtered, tz);
+            let mut prev_models = aggregate_summaries_to_models(&prev_summaries, self.group_by);
+            if let Some(ref fl) = filter_lower {
+                prev_models.retain(|m| matches_model_filter(m, fl));
+            }
+            let prev_total_cost: f64 = prev_models.iter().map(|m| m.cost_usd).sum();
+            let prev_total_tokens: u64 = prev_models
+                .iter()
+                .map(super::super::types::ModelUsage::total_tokens)
+                .sum();
+            for mu in &prev_models {
+                let key = model_compare_key(mu, self.group_by);
+                *self.prev_model_costs.entry(key.clone()).or_insert(0.0) += mu.cost_usd;
+                *self.prev_model_tokens.entry(key).or_insert(0) += mu.total_tokens();
+            }
+            self.detail_prev_total_cost = Some(prev_total_cost);
+            self.detail_prev_total_tokens = Some(prev_total_tokens);
+        } else {
+            self.detail_prev_total_cost = None;
+            self.detail_prev_total_tokens = None;
+        }
+
         // Historical summaries for the history view
         if self.show_history {
-            self.history_summaries = match self.scope {
-                Scope::Today | Scope::Week => summaries,
-                Scope::Month => rollup::aggregate_weekly_refs_in(&filtered, tz),
-                Scope::AllTime => {
-                    let window_weekly = rollup::aggregate_weekly_refs_in(&filtered, tz);
-                    merge_period_summaries(&self.all_time_base_weekly, &window_weekly)
-                }
+            self.history_summaries = if use_base {
+                let window_weekly = rollup::aggregate_weekly_refs_in(&filtered, tz);
+                merge_period_summaries(&self.all_time_base_weekly, &window_weekly)
+            } else if self.history_uses_weekly() {
+                rollup::aggregate_weekly_refs_in(&filtered, tz)
+            } else {
+                summaries
             };
 
             // Regroup, filter, and sort models within each period based on current settings
@@ -1529,7 +2179,10 @@ impl App {
         match cache::Cache::open_read_only_with_busy_timeout(TUI_CACHE_BUSY_TIMEOUT).and_then(
             |cache| cache.load_entries_filtered(Some(since), None, &self.config.providers),
         ) {
-            Ok(records) => {
+            Ok(mut records) => {
+                if let Some(ref enabled) = self.enabled_providers {
+                    records.retain(|r| enabled.contains(r.provider.as_ref()));
+                }
                 self.heatmap_data = heatmap::build_heatmap_data_in(&records, tz);
             }
             Err(error) => {
@@ -1545,16 +2198,29 @@ impl App {
     fn recompute_spike_chart(&mut self) {
         let now = Utc::now();
         let start = timestamp::start_of_day_in(now, self.config.timezone);
-        self.spike_data = Some(spike_chart::build_spike_data(
-            &self.cached_records,
-            start,
-            now,
-            5 * 60,
-        ));
+        let active =
+            filter_records_by_providers(&self.cached_records, self.enabled_providers.as_ref());
+        self.spike_data = Some(spike_chart::build_spike_data(&active, start, now, 5 * 60));
     }
 }
 
 // ── Helpers ───────────────────────────────────────────────────────────────
+
+fn filter_records_by_providers<'a>(
+    records: &'a [Record],
+    enabled: Option<&BTreeSet<String>>,
+) -> Cow<'a, [Record]> {
+    match enabled {
+        None => Cow::Borrowed(records),
+        Some(set) => Cow::Owned(
+            records
+                .iter()
+                .filter(|r| set.contains(r.provider.as_ref()))
+                .cloned()
+                .collect(),
+        ),
+    }
+}
 
 fn matches_model_filter(m: &ModelUsage, filter_lower: &str) -> bool {
     m.model.to_lowercase().contains(filter_lower)
@@ -1691,15 +2357,20 @@ fn load_cached_records(
     Ok((entries, ver))
 }
 
+#[must_use]
+fn in_memory_window_start(tz: crate::config::TimezoneMode) -> NaiveDate {
+    date_range::previous_month_start(Scope::Month.since_in(tz))
+}
+
 fn load_records_from_cache(
     c: &cache::Cache,
     pricing: Option<&cost::PricingEngine>,
     providers: &[String],
     tz: crate::config::TimezoneMode,
 ) -> crate::error::Result<Vec<Record>> {
-    // Load everything — the TUI filters in memory for card summaries.
-    // We load the last ~60 days to keep things bounded.
-    let since = Scope::Month.since_in(tz) - chrono::Duration::days(30);
+    // Load the current month plus the complete previous month so period-over-period
+    // card comparisons and recent custom ranges work purely in memory.
+    let since = in_memory_window_start(tz);
     let mut entries = c.load_entries_filtered(Some(since), None, providers)?;
 
     // Apply pricing from pre-loaded engine (no disk I/O here).
@@ -1730,6 +2401,94 @@ fn table_row_count(
         detail_models.len()
     };
     data_rows.saturating_add(1)
+}
+
+#[cfg(test)]
+impl App {
+    /// Construct an isolated in-memory `App` seeded with synthetic records for unit and render tests.
+    #[must_use]
+    pub(crate) fn from_records_for_test(
+        config: Config,
+        scope: Scope,
+        records: Vec<Record>,
+    ) -> Self {
+        let mut app = Self {
+            scope,
+            group_by: GroupBy::ModelClient,
+            show_history: false,
+            show_sessions: false,
+            cards: [
+                CardData::new("Today"),
+                CardData::new("This Week"),
+                CardData::new("This Month"),
+                CardData::new("All Time"),
+            ],
+            burn_rate: pacemaker::BurnRate::default(),
+            today_active_pace: pacemaker::BurnRate::default(),
+            card_visibility: SummaryCardVisibility::default(),
+            detail_models: Vec::new(),
+            detail_total_cost: 0.0,
+            detail_total_tokens: 0,
+            detail_total_requests: 0,
+            detail_total_input: 0,
+            detail_total_output: 0,
+            detail_total_cache_read: 0,
+            detail_total_cache_write: 0,
+            detail_total_thinking: 0,
+            history_summaries: Vec::new(),
+            detail_sessions: Vec::new(),
+            scroll_offset: 0,
+            should_quit: false,
+            show_help: false,
+            filter_active: false,
+            filter_text: String::new(),
+            applied_filter: String::new(),
+            sort_order: SortOrder::CostDesc,
+            highlight_map: HashMap::new(),
+            hovered: None,
+            last_warning: None,
+            fullscreen: FullscreenView::None,
+            heatmap_data: Vec::new(),
+            spike_data: None,
+            show_settings: false,
+            config_only: false,
+            settings_state: SettingsState::new(&config),
+            enabled_providers: None,
+            show_provider_filter: false,
+            provider_filter_state: ProviderFilterState::default(),
+            show_compare: false,
+            prev_model_costs: HashMap::new(),
+            prev_model_tokens: HashMap::new(),
+            detail_prev_total_cost: None,
+            detail_prev_total_tokens: None,
+            custom_range: None,
+            show_date_range: false,
+            date_range_state: DateRangeState::default(),
+            custom_range_records: None,
+            dirty: false,
+            no_cost: config.no_cost,
+            last_today: timestamp::today_in(config.timezone),
+            config,
+            pricing: None,
+            registry: SourceSet::new(),
+            cached_records: records,
+            prev_models: Vec::new(),
+            initial_load_done: true,
+            all_time_base_cost: 0.0,
+            all_time_base_tokens: 0,
+            all_time_base_sparkline: Vec::new(),
+            all_time_base_start_week: None,
+            all_time_base_models: Vec::new(),
+            all_time_base_weekly: Vec::new(),
+            all_time_base_first_date: None,
+            all_time_elapsed_days: 1,
+            read_cache: None,
+            last_data_version: None,
+        };
+        app.recompute_cards();
+        app.recompute_detail();
+        app
+    }
 }
 
 #[cfg(test)]
@@ -1940,68 +2699,8 @@ mod tests {
             session_id: Some("sess-1".to_string()),
         };
 
-        let mut app = App {
-            scope: Scope::Today,
-            group_by: GroupBy::ModelClient,
-            show_history: false,
-            show_sessions: false,
-            cards: std::array::from_fn(|i| CardData {
-                label: Scope::ALL[i].label(),
-                cost: 0.0,
-                tokens: 0,
-                sparkline: Vec::new(),
-                trend: 0,
-            }),
-            burn_rate: pacemaker::BurnRate::default(),
-            today_active_pace: pacemaker::BurnRate::default(),
-            card_visibility: SummaryCardVisibility::default(),
-            detail_models: Vec::new(),
-            detail_total_cost: 0.0,
-            detail_total_tokens: 0,
-            detail_total_requests: 0,
-            detail_total_input: 0,
-            detail_total_output: 0,
-            detail_total_cache_read: 0,
-            detail_total_cache_write: 0,
-            detail_total_thinking: 0,
-            history_summaries: Vec::new(),
-            detail_sessions: Vec::new(),
-            scroll_offset: 0,
-            should_quit: false,
-            show_help: false,
-            filter_active: false,
-            filter_text: String::new(),
-            applied_filter: String::new(),
-            sort_order: SortOrder::CostDesc,
-            highlight_map: HashMap::new(),
-            hovered: None,
-            last_warning: None,
-            fullscreen: FullscreenView::None,
-            heatmap_data: Vec::new(),
-            spike_data: None,
-            show_settings: false,
-            config_only: false,
-            settings_state: SettingsState::new(&cfg),
-            dirty: false,
-            config: cfg.clone(),
-            pricing: None,
-            registry: SourceSet::new(),
-            no_cost: false,
-            cached_records: vec![rec],
-            prev_models: Vec::new(),
-            initial_load_done: true,
-            all_time_base_cost: 0.0,
-            all_time_base_tokens: 0,
-            all_time_base_sparkline: Vec::new(),
-            all_time_base_start_week: None,
-            all_time_base_models: Vec::new(),
-            all_time_base_weekly: Vec::new(),
-            all_time_base_first_date: None,
-            all_time_elapsed_days: 1,
-            read_cache: None,
-            last_data_version: None,
-            last_today: timestamp::today_in(cfg.timezone),
-        };
+        let mut app = App::from_records_for_test(cfg.clone(), Scope::Today, vec![rec]);
+        app.dirty = false;
 
         cfg.today_bucket_mins = 60;
         app.settings_state.draft = cfg;
@@ -2020,6 +2719,333 @@ mod tests {
                 elapsed_days: 1,
                 daily_budget: None,
             }
+        );
+    }
+
+    fn key_event(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, crossterm::event::KeyModifiers::NONE)
+    }
+
+    fn record_at(
+        ts: chrono::DateTime<Utc>,
+        provider: &'static str,
+        model: &str,
+        tokens: u64,
+        cost: f64,
+        session: &str,
+    ) -> Record {
+        Record {
+            timestamp: ts,
+            provider: Cow::Borrowed(provider),
+            model: Some(model.to_string()),
+            input_tokens: tokens,
+            output_tokens: 0,
+            cache_read_tokens: 0,
+            cache_creation_tokens: 0,
+            thinking_tokens: 0,
+            cost_usd: Some(cost),
+            message_id: None,
+            request_id: None,
+            session_id: Some(session.to_string()),
+        }
+    }
+
+    fn render_dashboard_text(app: &App, width: u16, height: u16) -> String {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+
+        let backend = TestBackend::new(width, height);
+        let mut terminal = Terminal::new(backend).expect("test terminal");
+        terminal
+            .draw(|frame| dashboard::render(frame, app))
+            .expect("render dashboard");
+        let buf = terminal.backend().buffer();
+        let mut out = String::new();
+        for y in 0..buf.area.height {
+            for x in 0..buf.area.width {
+                out.push_str(buf[(x, y)].symbol());
+            }
+            out.push('\n');
+        }
+        out
+    }
+
+    #[test]
+    fn provider_filter_modal_toggles_subset_all_none_and_updates_all_views() {
+        let now = Utc::now();
+        let records = vec![
+            record_at(
+                now - Duration::minutes(5),
+                "claude-code",
+                "claude-sonnet-4-6",
+                1_000,
+                4.0,
+                "s-claude",
+            ),
+            record_at(
+                now - Duration::minutes(3),
+                "codex",
+                "gpt-5",
+                500,
+                1.5,
+                "s-codex",
+            ),
+        ];
+        let mut app = App::from_records_for_test(Config::default(), Scope::Today, records);
+        assert_eq!(app.provider_filter_badge(), None);
+        assert!((app.cards[0].cost - 5.5).abs() < 1e-9);
+        assert_eq!(app.detail_models.len(), 2);
+
+        // Press 'p' to open provider filter modal
+        assert!(app.handle_key(key_event(KeyCode::Char('p'))));
+        assert!(app.show_provider_filter);
+        assert_eq!(app.provider_filter_state.selected, 0);
+
+        // Options sorted by cost desc: [claude-code ($4.00), codex ($1.50)]
+        // Press Space to uncheck claude-code -> only codex remains
+        assert!(app.handle_key(key_event(KeyCode::Char(' '))));
+        assert_eq!(
+            app.provider_filter_badge().as_deref(),
+            Some("providers: 1/2")
+        );
+        assert!((app.cards[0].cost - 1.5).abs() < 1e-9);
+        assert_eq!(app.detail_total_tokens, 500);
+        assert_eq!(app.detail_models.len(), 1);
+        assert_eq!(app.detail_models[0].provider, "codex");
+
+        // Verify sessions, history, and spike chart all respect enabled_providers
+        app.show_sessions = true;
+        app.recompute_detail();
+        assert_eq!(app.detail_sessions.len(), 1);
+        assert_eq!(app.detail_sessions[0].client, "Codex CLI");
+
+        app.show_sessions = false;
+        app.show_history = true;
+        app.recompute_detail();
+        assert_eq!(app.history_summaries.len(), 1);
+        assert_eq!(app.history_summaries[0].models.len(), 1);
+        assert_eq!(app.history_summaries[0].models[0].provider, "codex");
+
+        app.recompute_spike_chart();
+        let spike_total: u64 = app
+            .spike_data
+            .as_ref()
+            .expect("spike data")
+            .buckets
+            .iter()
+            .map(spike_chart::SpikeBucket::total_tokens)
+            .sum();
+        assert_eq!(spike_total, 500);
+
+        // Press 'a' while subset is active -> restores all providers (None)
+        assert!(app.handle_key(key_event(KeyCode::Char('a'))));
+        assert!(app.enabled_providers.is_none());
+        assert_eq!(app.provider_filter_badge(), None);
+        assert!((app.cards[0].cost - 5.5).abs() < 1e-9);
+
+        // Press 'a' while all enabled -> disables all (empty set)
+        assert!(app.handle_key(key_event(KeyCode::Char('a'))));
+        assert_eq!(
+            app.provider_filter_badge().as_deref(),
+            Some("providers: 0/2")
+        );
+        assert!((app.cards[0].cost - 0.0).abs() < 1e-9);
+        assert!(!app.burn_rate.is_active());
+
+        // Move down & re-enable codex, then close with Esc
+        assert!(app.handle_key(key_event(KeyCode::Char('j'))));
+        assert_eq!(app.provider_filter_state.selected, 1);
+        assert!(app.handle_key(key_event(KeyCode::Enter)));
+        assert_eq!(
+            app.provider_filter_badge().as_deref(),
+            Some("providers: 1/2")
+        );
+        assert!(app.handle_key(key_event(KeyCode::Esc)));
+        assert!(!app.show_provider_filter);
+    }
+
+    #[test]
+    fn compare_mode_computes_deltas_and_renders_cards_and_table() {
+        let cfg = Config {
+            timezone: crate::config::TimezoneMode::Utc,
+            ..Default::default()
+        };
+        let today = timestamp::today_in(cfg.timezone);
+        let today_ts = today.and_hms_opt(12, 0, 0).expect("valid time").and_utc();
+        let yest_ts = (today - Duration::days(1))
+            .and_hms_opt(12, 0, 0)
+            .expect("valid time")
+            .and_utc();
+
+        let records = vec![
+            // Yesterday: sonnet $10.00
+            record_at(
+                yest_ts,
+                "claude-code",
+                "claude-sonnet-4-6",
+                10_000,
+                10.0,
+                "s1",
+            ),
+            // Today: sonnet $15.00 (+50%), gpt-5 $3.00 (new!)
+            record_at(
+                today_ts,
+                "claude-code",
+                "claude-sonnet-4-6",
+                15_000,
+                15.0,
+                "s2",
+            ),
+            record_at(today_ts, "codex", "gpt-5", 5_000, 3.0, "s3"),
+        ];
+        let mut app = App::from_records_for_test(cfg, Scope::Today, records);
+
+        // Card 0 (Today): $18.00 vs Yesterday $10.00 => +80%, +$8.00
+        let today_cmp = app.cards[0].comparison.expect("today comparison");
+        assert!((today_cmp.prev_cost - 10.0).abs() < 1e-9);
+        assert!((today_cmp.cost_delta_usd - 8.0).abs() < 1e-9);
+        assert!((today_cmp.cost_delta_pct.expect("pct") - 80.0).abs() < 1e-6);
+        // Card 3 (All Time): no prior period
+        assert!(app.cards[3].comparison.is_none());
+
+        // Toggle Compare mode with 'D'
+        assert!(app.handle_key(key_event(KeyCode::Char('D'))));
+        assert!(app.show_compare);
+
+        let rendered = render_dashboard_text(&app, 120, 32);
+        assert!(rendered.contains("Today · vs Yesterday"), "{rendered}");
+        assert!(rendered.contains("+80% (+$8.00)"), "{rendered}");
+        assert!(rendered.contains("Δ%"), "{rendered}");
+        assert!(rendered.contains("+50%"), "{rendered}");
+        assert!(rendered.contains("new"), "{rendered}");
+        assert!(rendered.contains("compare:on"), "{rendered}");
+    }
+
+    #[test]
+    fn previous_period_range_covers_yesterday_last_week_last_month_and_all_time() {
+        let date = NaiveDate::from_ymd_opt(2026, 4, 15).expect("valid date"); // Wednesday
+        assert_eq!(
+            previous_period_range(Scope::Today, date),
+            Some((
+                NaiveDate::from_ymd_opt(2026, 4, 14).unwrap(),
+                NaiveDate::from_ymd_opt(2026, 4, 14).unwrap()
+            ))
+        );
+        // Week of 2026-04-15 starts Mon 2026-04-13 -> Last week is Mon 2026-04-06 .. Sun 2026-04-12
+        assert_eq!(
+            previous_period_range(Scope::Week, date),
+            Some((
+                NaiveDate::from_ymd_opt(2026, 4, 6).unwrap(),
+                NaiveDate::from_ymd_opt(2026, 4, 12).unwrap()
+            ))
+        );
+        // Last month of April 2026 -> March 1 .. March 31
+        assert_eq!(
+            previous_period_range(Scope::Month, date),
+            Some((
+                NaiveDate::from_ymd_opt(2026, 3, 1).unwrap(),
+                NaiveDate::from_ymd_opt(2026, 3, 31).unwrap()
+            ))
+        );
+        assert_eq!(previous_period_range(Scope::AllTime, date), None);
+    }
+
+    #[test]
+    fn custom_date_range_modal_filters_detail_and_clears_on_scope_or_reset() {
+        let cfg = Config {
+            timezone: crate::config::TimezoneMode::Utc,
+            ..Default::default()
+        };
+        let d1 = NaiveDate::from_ymd_opt(2026, 12, 1)
+            .unwrap()
+            .and_hms_opt(10, 0, 0)
+            .unwrap()
+            .and_utc();
+        let d5 = NaiveDate::from_ymd_opt(2026, 12, 5)
+            .unwrap()
+            .and_hms_opt(10, 0, 0)
+            .unwrap()
+            .and_utc();
+        let d20 = NaiveDate::from_ymd_opt(2026, 12, 20)
+            .unwrap()
+            .and_hms_opt(10, 0, 0)
+            .unwrap()
+            .and_utc();
+
+        let records = vec![
+            record_at(d1, "claude-code", "claude-sonnet-4-6", 1_000, 1.0, "s1"),
+            record_at(d5, "codex", "gpt-5", 2_000, 2.0, "s2"),
+            record_at(d20, "gemini", "gemini-2.5-pro", 3_000, 3.0, "s3"),
+        ];
+        let mut app = App::from_records_for_test(cfg, Scope::Today, records);
+
+        // Open Date Range modal via 'd'
+        assert!(app.handle_key(key_event(KeyCode::Char('d'))));
+        assert!(app.show_date_range);
+
+        // Set custom range via state edit + Enter
+        app.date_range_state.selected = DateRangeState::SINCE_INDEX;
+        app.date_range_state.editing = true;
+        app.date_range_state.since_input = "2026-12-01".to_string();
+        app.date_range_state.until_input = "2026-12-10".to_string();
+        assert!(app.handle_key(key_event(KeyCode::Enter)));
+        assert!(!app.show_date_range);
+
+        let range = app.custom_range.as_ref().expect("custom range applied");
+        assert_eq!(range.label, "Custom · 2026-12-01..2026-12-10");
+        assert_eq!(app.detail_models.len(), 2);
+        assert_eq!(app.detail_total_tokens, 3_000);
+        assert!((app.detail_total_cost - 3.0).abs() < 1e-9);
+
+        let rendered = render_dashboard_text(&app, 120, 32);
+        assert!(
+            rendered.contains("Custom · 2026-12-01..2026-12-10"),
+            "{rendered}"
+        );
+
+        // Reopen modal and press 'r' to clear custom range
+        assert!(app.handle_key(key_event(KeyCode::Char('d'))));
+        assert!(app.handle_key(key_event(KeyCode::Char('r'))));
+        assert!(!app.show_date_range);
+        assert!(app.custom_range.is_none());
+
+        // Apply custom range again, then press 'w' inside modal to clear & switch to Week
+        assert!(app.handle_key(key_event(KeyCode::Char('d'))));
+        assert!(app.handle_key(key_event(KeyCode::Char('j')))); // Yesterday preset
+        assert!(app.handle_key(key_event(KeyCode::Enter)));
+        assert_eq!(
+            app.custom_range.as_ref().map(|r| r.label.as_str()),
+            Some("Yesterday")
+        );
+
+        assert!(app.handle_key(key_event(KeyCode::Char('d'))));
+        assert!(app.handle_key(key_event(KeyCode::Char('w'))));
+        assert!(!app.show_date_range);
+        assert!(app.custom_range.is_none());
+        assert_eq!(app.scope, Scope::Week);
+    }
+
+    #[test]
+    fn help_and_status_bar_advertise_new_shortcuts() {
+        let mut app = App::from_records_for_test(Config::default(), Scope::Today, Vec::new());
+        let dashboard_txt = render_dashboard_text(&app, 160, 30);
+        assert!(dashboard_txt.contains("dates"), "{dashboard_txt}");
+        assert!(dashboard_txt.contains("compare"), "{dashboard_txt}");
+        assert!(dashboard_txt.contains("providers"), "{dashboard_txt}");
+
+        app.show_help = true;
+        let help_txt = render_dashboard_text(&app, 100, 32);
+        assert!(
+            help_txt.contains("Open custom date range picker"),
+            "{help_txt}"
+        );
+        assert!(
+            help_txt.contains("Toggle period-over-period compare"),
+            "{help_txt}"
+        );
+        assert!(
+            help_txt.contains("Filter providers (multi-select)"),
+            "{help_txt}"
         );
     }
 }

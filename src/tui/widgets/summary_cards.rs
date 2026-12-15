@@ -1,24 +1,46 @@
 use ratatui::layout::{Constraint, Layout, Rect};
-use ratatui::style::Modifier;
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Sparkline};
 use ratatui::Frame;
 
-use crate::tui::app::{App, HoverTarget, Scope, SummaryCardVisibility};
+use crate::render::{format_cost, format_tokens_short};
+use crate::tui::app::{App, CardData, HoverTarget, Scope, SummaryCardVisibility};
 use crate::tui::theme;
+
+#[derive(Clone, Copy)]
+#[allow(clippy::struct_excessive_bools)]
+struct CardRenderOpts {
+    active: bool,
+    hovered: bool,
+    show_sparklines: bool,
+    show_compare: bool,
+    no_cost: bool,
+}
 
 /// Render the visible summary cards: Today, This Week, This Month, All Time.
 pub fn render(frame: &mut Frame, area: Rect, app: &App) {
     let show_sparklines = app.config.show_sparklines;
+    let show_compare = app.show_compare;
+    let no_cost = app.no_cost;
+    let has_custom_range = app.custom_range.is_some();
     for (scope, card_area) in visible_card_areas(area, app.card_visibility) {
+        let opts = CardRenderOpts {
+            active: scope == app.scope && !has_custom_range,
+            hovered: matches!(
+                app.hovered.as_ref(),
+                Some(HoverTarget::Card(hovered)) if *hovered == scope
+            ),
+            show_sparklines,
+            show_compare,
+            no_cost,
+        };
         render_card(
             frame,
             card_area,
             &app.cards[scope.card_index()],
             app.cost_scale_for(scope),
-            scope == app.scope,
-            matches!(app.hovered.as_ref(), Some(HoverTarget::Card(hovered)) if *hovered == scope),
-            show_sparklines,
+            opts,
         );
     }
 }
@@ -60,15 +82,21 @@ fn contains(area: Rect, column: u16, row: u16) -> bool {
         && row < area.y.saturating_add(area.height)
 }
 
+#[allow(clippy::too_many_lines)]
 fn render_card(
     frame: &mut Frame,
     area: Rect,
-    card: &crate::tui::app::CardData,
+    card: &CardData,
     cost_scale: crate::render::CostScale,
-    active: bool,
-    hovered: bool,
-    show_sparklines: bool,
+    opts: CardRenderOpts,
 ) {
+    let CardRenderOpts {
+        active,
+        hovered,
+        show_sparklines,
+        show_compare,
+        no_cost,
+    } = opts;
     let surface = if hovered {
         theme::SURFACE_HOVER
     } else {
@@ -94,7 +122,32 @@ fn render_card(
         return;
     }
 
-    let constraints = if inner.height >= 5 {
+    let constraints = if show_compare {
+        if inner.height >= 5 {
+            vec![
+                Constraint::Length(1),
+                Constraint::Length(1),
+                Constraint::Length(1),
+                Constraint::Length(1),
+                Constraint::Min(1),
+            ]
+        } else if inner.height >= 4 {
+            vec![
+                Constraint::Length(1),
+                Constraint::Length(1),
+                Constraint::Length(1),
+                Constraint::Length(1),
+            ]
+        } else if inner.height >= 3 {
+            vec![
+                Constraint::Length(1),
+                Constraint::Length(1),
+                Constraint::Length(1),
+            ]
+        } else {
+            vec![Constraint::Length(1), Constraint::Length(1)]
+        }
+    } else if inner.height >= 5 {
         vec![
             Constraint::Length(1),
             Constraint::Length(1),
@@ -128,7 +181,7 @@ fn render_card(
         Span::styled(card.label, label_style),
         Span::styled(
             format!(" {}", card.trend_symbol()),
-            ratatui::style::Style::default().fg(trend_color).bg(surface),
+            Style::default().fg(trend_color).bg(surface),
         ),
     ]);
     frame.render_widget(label, card_areas[0]);
@@ -141,31 +194,169 @@ fn render_card(
     ));
     frame.render_widget(cost_line, card_areas[1]);
 
-    if card_areas.len() >= 3 {
-        let tokens_line = Line::from(Span::styled(
-            card.tokens_str(),
-            theme::card_secondary().bg(surface),
-        ));
-        frame.render_widget(tokens_line, card_areas[2]);
+    if show_compare {
+        if card_areas.len() >= 4 {
+            let tokens_line = Line::from(Span::styled(
+                card.tokens_str(),
+                theme::card_secondary().bg(surface),
+            ));
+            frame.render_widget(tokens_line, card_areas[2]);
+
+            let (delta_text, delta_color) =
+                format_card_delta(card, no_cost, usize::from(card_areas[3].width));
+            let delta_line = Line::from(Span::styled(
+                delta_text,
+                Style::default()
+                    .fg(delta_color)
+                    .bg(surface)
+                    .add_modifier(Modifier::BOLD),
+            ));
+            frame.render_widget(delta_line, card_areas[3]);
+
+            if card_areas.len() >= 5 && !card.sparkline.is_empty() && show_sparklines {
+                render_sparkline(frame, card_areas[4], &card.sparkline, active, surface);
+            }
+        } else if card_areas.len() >= 3 {
+            let (delta_text, delta_color) =
+                format_card_delta(card, no_cost, usize::from(card_areas[2].width));
+            let delta_line = Line::from(Span::styled(
+                delta_text,
+                Style::default()
+                    .fg(delta_color)
+                    .bg(surface)
+                    .add_modifier(Modifier::BOLD),
+            ));
+            frame.render_widget(delta_line, card_areas[2]);
+        }
+    } else {
+        if card_areas.len() >= 3 {
+            let tokens_line = Line::from(Span::styled(
+                card.tokens_str(),
+                theme::card_secondary().bg(surface),
+            ));
+            frame.render_widget(tokens_line, card_areas[2]);
+        }
+
+        if card_areas.len() >= 4 && !card.sparkline.is_empty() && show_sparklines {
+            render_sparkline(frame, card_areas[3], &card.sparkline, active, surface);
+        }
+    }
+}
+
+fn render_sparkline(
+    frame: &mut Frame,
+    area: Rect,
+    sparkline_data: &[u64],
+    active: bool,
+    surface: Color,
+) {
+    let width = usize::from(area.width);
+    let data = if sparkline_data.len() > width {
+        &sparkline_data[sparkline_data.len() - width..]
+    } else {
+        sparkline_data
+    };
+    let sparkline = Sparkline::default().data(data).style(
+        Style::default()
+            .fg(if active {
+                theme::ACCENT
+            } else {
+                theme::ACCENT_DIM
+            })
+            .bg(surface),
+    );
+    frame.render_widget(sparkline, area);
+}
+
+/// Format a crisp period-over-period delta badge and semantic colour for a summary card.
+#[must_use]
+pub(crate) fn format_card_delta(
+    card: &CardData,
+    no_cost: bool,
+    max_width: usize,
+) -> (String, Color) {
+    let Some(cmp) = card.comparison else {
+        return ("—".to_string(), theme::DIM);
+    };
+
+    if no_cost {
+        if card.tokens == 0 && cmp.prev_tokens == 0 {
+            return ("—".to_string(), theme::DIM);
+        }
+        let Some(pct) = cmp.tokens_delta_pct else {
+            let full = format!("new (+{})", format_tokens_short(card.tokens));
+            let text = if full.len() <= max_width {
+                full
+            } else {
+                "new".to_string()
+            };
+            return (text, theme::YELLOW);
+        };
+        let pct_str = format_pct(pct);
+        let diff_sign = if card.tokens >= cmp.prev_tokens {
+            "+"
+        } else {
+            "-"
+        };
+        let abs_diff = card.tokens.abs_diff(cmp.prev_tokens);
+        let full = format!("{pct_str} ({diff_sign}{})", format_tokens_short(abs_diff));
+        let text = if full.len() <= max_width {
+            full
+        } else {
+            pct_str
+        };
+        return (text, delta_color_for_pct(pct));
     }
 
-    if card_areas.len() >= 4 && !card.sparkline.is_empty() && show_sparklines {
-        let width = card_areas[3].width as usize;
-        let data = if card.sparkline.len() > width {
-            &card.sparkline[card.sparkline.len() - width..]
+    if card.cost <= 1e-9 && cmp.prev_cost <= 1e-9 {
+        return ("—".to_string(), theme::DIM);
+    }
+    let Some(pct) = cmp.cost_delta_pct else {
+        let full = format!("new (+{})", format_cost(card.cost));
+        let text = if full.len() <= max_width {
+            full
         } else {
-            &card.sparkline
+            "new".to_string()
         };
-        let sparkline = Sparkline::default().data(data).style(
-            ratatui::style::Style::default()
-                .fg(if active {
-                    theme::ACCENT
-                } else {
-                    theme::ACCENT_DIM
-                })
-                .bg(surface),
-        );
-        frame.render_widget(sparkline, card_areas[3]);
+        return (text, theme::YELLOW);
+    };
+
+    let pct_str = format_pct(pct);
+    let usd_sign = if cmp.cost_delta_usd >= 0.0 { "+" } else { "-" };
+    let full = format!(
+        "{pct_str} ({usd_sign}{})",
+        format_cost(cmp.cost_delta_usd.abs())
+    );
+    let text = if full.len() <= max_width {
+        full
+    } else {
+        pct_str
+    };
+    (text, delta_color_for_pct(pct))
+}
+
+#[must_use]
+fn format_pct(pct: f64) -> String {
+    let rounded = pct.round();
+    if rounded == 0.0 {
+        "0%".to_string()
+    } else if rounded >= 1000.0 {
+        "+999%+".to_string()
+    } else {
+        format!("{rounded:+.0}%")
+    }
+}
+
+#[must_use]
+fn delta_color_for_pct(pct: f64) -> Color {
+    if pct < -0.5 {
+        theme::GREEN
+    } else if pct >= 25.0 {
+        theme::RED
+    } else if pct > 0.5 {
+        theme::YELLOW
+    } else {
+        theme::DIM
     }
 }
 
@@ -209,5 +400,66 @@ mod tests {
             scope_at(Rect::new(0, 1, 60, 7), visibility, 1, 1),
             Some(Scope::Week)
         );
+    }
+
+    #[test]
+    fn format_card_delta_handles_increase_decrease_zero_baseline_and_no_cost() {
+        use crate::tui::app::{CardComparison, CardData};
+        use crate::tui::theme;
+
+        let up = CardData {
+            label: "Today",
+            cost: 14.20,
+            tokens: 200_000,
+            sparkline: Vec::new(),
+            trend: 1,
+            comparison: Some(CardComparison::compute(14.20, 200_000, 10.00, 100_000)),
+        };
+        let (txt, color) = super::format_card_delta(&up, false, 30);
+        assert_eq!(txt, "+42% (+$4.20)");
+        assert_eq!(color, theme::RED);
+
+        let down = CardData {
+            label: "Today",
+            cost: 7.80,
+            tokens: 50_000,
+            sparkline: Vec::new(),
+            trend: -1,
+            comparison: Some(CardComparison::compute(7.80, 50_000, 10.00, 100_000)),
+        };
+        let (txt, color) = super::format_card_delta(&down, false, 30);
+        assert_eq!(txt, "-22% (-$2.20)");
+        assert_eq!(color, theme::GREEN);
+
+        // Zero baseline -> "new" (no division by zero)
+        let fresh = CardData {
+            label: "Today",
+            cost: 3.50,
+            tokens: 50_000,
+            sparkline: Vec::new(),
+            trend: 1,
+            comparison: Some(CardComparison::compute(3.50, 50_000, 0.0, 0)),
+        };
+        let (txt, color) = super::format_card_delta(&fresh, false, 30);
+        assert_eq!(txt, "new (+$3.50)");
+        assert_eq!(color, theme::YELLOW);
+
+        // No prior period (All Time) -> "—"
+        let all_time = CardData {
+            label: "All Time",
+            cost: 100.0,
+            tokens: 1_000_000,
+            sparkline: Vec::new(),
+            trend: 0,
+            comparison: None,
+        };
+        let (txt, color) = super::format_card_delta(&all_time, false, 30);
+        assert_eq!(txt, "—");
+        assert_eq!(color, theme::DIM);
+
+        // --no-cost mode renders token delta
+        let (tok_txt, tok_color) = super::format_card_delta(&down, true, 30);
+        assert_eq!(tok_txt, "-50% (-50.0K)");
+        assert_eq!(tok_color, theme::GREEN);
     }
 }

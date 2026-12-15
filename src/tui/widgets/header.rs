@@ -33,6 +33,15 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
         "idle".to_string()
     };
     brand_spans.push(Span::styled(rate_text, theme::text_dim()));
+    if let Some(badge) = app.provider_filter_badge() {
+        brand_spans.push(Span::styled("  ·  ", theme::text_dim()));
+        brand_spans.push(Span::styled(
+            badge,
+            ratatui::style::Style::default()
+                .fg(theme::YELLOW)
+                .bg(theme::BG),
+        ));
+    }
     let brand = Line::from(brand_spans);
     frame.render_widget(brand, left);
 

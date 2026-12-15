@@ -164,7 +164,10 @@ pub fn render_in(frame: &mut Frame, area: Rect, data: &[HeatmapDay], today: Naiv
                 ));
             } else {
                 let empty = if cell_width == 1 { "·" } else { "· " };
-                spans.push(Span::styled(empty, Style::default().fg(theme::BORDER)));
+                spans.push(Span::styled(
+                    empty,
+                    Style::default().fg(theme::border_color()),
+                ));
             }
         }
 

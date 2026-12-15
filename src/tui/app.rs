@@ -1,13 +1,16 @@
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::time::{Duration as StdDuration, Instant};
 
 use crate::timestamp;
-use chrono::{Duration, NaiveDate, Utc};
+use chrono::{DateTime, Duration, Local, NaiveDate, Utc};
 use crossterm::event::{KeyCode, KeyEvent, MouseEvent};
 use ratatui::layout::Rect;
 use rayon::prelude::*;
+use serde::Serialize;
 
-use crate::config::Config;
+use crate::config::{Config, TimezoneMode};
+use crate::display;
 use crate::render::{self, format_tokens_short};
 use crate::source::SourceSet;
 use crate::types::{GroupBy, ModelUsage, PeriodSummary, Record, SessionSummary};
@@ -154,6 +157,87 @@ pub(crate) enum HoverTarget {
     TableRow(RowKey),
 }
 
+/// Active period drilled into from History view.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DrillPeriod {
+    pub date: NaiveDate,
+    pub label: String,
+    pub is_weekly: bool,
+}
+
+/// Prior view state saved before drilling down via `Enter`.
+#[derive(Debug, Clone)]
+pub(crate) struct DrillSnapshot {
+    pub show_history: bool,
+    pub show_sessions: bool,
+    pub applied_filter: String,
+    pub selected_row: Option<usize>,
+    pub scroll_offset: u16,
+    pub drill_period: Option<DrillPeriod>,
+    pub drill_breadcrumb: Option<String>,
+}
+
+/// Map Cyrillic (ЙЦУКЕН) and Greek keyboard layout characters back to physical
+/// US-QWERTY command characters. Intended for command mode only.
+#[must_use]
+pub fn normalize_hotkey(c: char) -> char {
+    match c {
+        'й' | ';' => 'q',
+        'Й' => 'Q',
+        'ц' | 'ς' => 'w',
+        'Ц' => 'W',
+        'у' | 'ε' => 'e',
+        'У' | 'Ε' => 'E',
+        'к' | 'ρ' => 'r',
+        'К' | 'Ρ' => 'R',
+        'е' | 'τ' => 't',
+        'Е' | 'Τ' => 'T',
+        'н' | 'υ' => 'y',
+        'Н' | 'Υ' => 'Y',
+        'г' | 'θ' => 'u',
+        'Г' | 'Θ' => 'U',
+        'ш' | 'ι' => 'i',
+        'Ш' | 'Ι' => 'I',
+        'щ' | 'ο' => 'o',
+        'Щ' | 'Ο' => 'O',
+        'з' | 'π' => 'p',
+        'З' | 'Π' => 'P',
+        'ф' | 'α' => 'a',
+        'Ф' | 'Α' => 'A',
+        'ы' | 'і' | 'σ' => 's',
+        'Ы' | 'І' | 'Σ' => 'S',
+        'в' | 'δ' => 'd',
+        'В' | 'Δ' => 'D',
+        'а' | 'φ' => 'f',
+        'А' | 'Φ' => 'F',
+        'п' | 'γ' => 'g',
+        'П' | 'Γ' => 'G',
+        'р' | 'η' => 'h',
+        'Р' | 'Η' => 'H',
+        'о' | 'ξ' => 'j',
+        'О' | 'Ξ' => 'J',
+        'л' | 'κ' => 'k',
+        'Л' | 'Κ' => 'K',
+        'д' | 'λ' => 'l',
+        'Д' | 'Λ' => 'L',
+        'я' | 'ζ' => 'z',
+        'Я' | 'Ζ' => 'Z',
+        'ч' | 'χ' => 'x',
+        'Ч' | 'Χ' => 'X',
+        'с' | 'ψ' => 'c',
+        'С' | 'Ψ' => 'C',
+        'м' | 'ω' => 'v',
+        'М' | 'Ω' => 'V',
+        'и' | 'β' => 'b',
+        'И' | 'Β' => 'B',
+        'т' | 'ν' => 'n',
+        'Т' | 'Ν' => 'N',
+        'ь' | 'μ' => 'm',
+        'Ь' | 'Μ' => 'M',
+        _ => c,
+    }
+}
+
 impl CardData {
     #[must_use]
     fn new(label: &'static str) -> Self {
@@ -270,6 +354,18 @@ pub struct App {
     pub detail_sessions: Vec<SessionSummary>,
     /// Scroll offset for the detail table.
     pub scroll_offset: u16,
+    /// Currently selected data row index in the detail table, if any.
+    pub selected_row: Option<usize>,
+    /// Approximate visible body rows in the detail table (updated from terminal size).
+    pub table_body_rows: u16,
+    /// Stack of saved states for interactive `Enter` / `Esc` drill-down.
+    pub(crate) drill_stack: Vec<DrillSnapshot>,
+    /// Active period filter when drilled in from History view.
+    pub(crate) drill_period: Option<DrillPeriod>,
+    /// Breadcrumb title shown on the usage table when drilled down.
+    pub drill_breadcrumb: Option<String>,
+    /// Whether the app is running in bundled `--sample` demo mode.
+    pub sample_mode: bool,
     /// Whether the app should quit.
     pub should_quit: bool,
     /// Whether the help overlay is shown.
@@ -292,6 +388,8 @@ pub struct App {
     /// with the instant it was received. Displayed in the status bar
     /// for a few seconds then cleared.
     pub last_warning: Option<(String, Instant)>,
+    /// Last confirmation toast message, displayed briefly in the status bar.
+    pub last_notice: Option<(String, Instant)>,
     /// Optional fullscreen visualization.
     pub fullscreen: FullscreenView,
     /// Daily contribution data loaded on demand.
@@ -354,9 +452,9 @@ pub struct App {
 }
 
 impl App {
-    /// Create a new app and perform the initial data load.
-    pub fn new(config: &Config, initial_scope: Scope, offline: bool) -> Self {
-        let mut app = Self {
+    #[must_use]
+    fn empty_state(config: &Config, initial_scope: Scope, sample_mode: bool) -> Self {
+        Self {
             scope: initial_scope,
             group_by: GroupBy::ModelClient,
             show_history: false,
@@ -382,6 +480,12 @@ impl App {
             history_summaries: Vec::new(),
             detail_sessions: Vec::new(),
             scroll_offset: 0,
+            selected_row: None,
+            table_body_rows: 15,
+            drill_stack: Vec::new(),
+            drill_period: None,
+            drill_breadcrumb: None,
+            sample_mode,
             should_quit: false,
             show_help: false,
             filter_active: false,
@@ -391,6 +495,7 @@ impl App {
             highlight_map: HashMap::new(),
             hovered: None,
             last_warning: None,
+            last_notice: None,
             fullscreen: FullscreenView::None,
             heatmap_data: Vec::new(),
             spike_data: None,
@@ -416,7 +521,13 @@ impl App {
             read_cache: None,
             last_data_version: None,
             last_today: timestamp::today_in(config.timezone),
-        };
+        }
+    }
+
+    /// Create a new app and perform the initial data load.
+    pub fn new(config: &Config, initial_scope: Scope, offline: bool) -> Self {
+        super::theme::set_theme(config.theme);
+        let mut app = Self::empty_state(config, initial_scope, false);
         // Load pricing engine once. Online loading already uses a fresh cache
         // without fetching, and refreshes stale data before falling back to it.
         if !config.no_cost {
@@ -439,8 +550,46 @@ impl App {
         app
     }
 
+    /// Create an app populated purely from the bundled 35-day sample dataset.
+    #[must_use]
+    pub fn new_sample(config: &Config, initial_scope: Scope) -> Self {
+        Self::new_sample_at(config, initial_scope, Utc::now())
+    }
+
+    /// Create a deterministic sample-mode app anchored at `anchor`.
+    #[must_use]
+    pub fn new_sample_at(config: &Config, initial_scope: Scope, anchor: DateTime<Utc>) -> Self {
+        super::theme::set_theme(config.theme);
+        let mut app = Self::empty_state(config, initial_scope, true);
+        let mut records = super::sample::generate_sample_records(anchor);
+        if !config.providers.is_empty() {
+            records.retain(|r| {
+                config
+                    .providers
+                    .iter()
+                    .any(|p| p.eq_ignore_ascii_case(r.provider.as_ref()))
+            });
+        }
+        if config.no_cost {
+            for r in &mut records {
+                r.cost_usd = None;
+            }
+        }
+        app.cached_records = records;
+        app.recompute_cards();
+        app.recompute_detail();
+        app.initial_load_done = true;
+        app.prev_models = app.detail_models.clone();
+        app
+    }
+
     /// Handle an incoming event. Returns `true` if the UI needs a redraw.
     pub fn handle_event(&mut self, event: &Event, terminal_area: Rect) -> bool {
+        if terminal_area.height > 0 {
+            let layout =
+                dashboard::dashboard_layout(terminal_area, self.card_visibility.any_visible());
+            self.table_body_rows = layout.usage_table.height.saturating_sub(3);
+        }
         match event {
             Event::Key(key) => {
                 let changed = self.handle_key(*key);
@@ -459,18 +608,27 @@ impl App {
                 let day_rolled_over = today != self.last_today;
                 if day_rolled_over {
                     self.last_today = today;
-                    if let Err(e) = self.compute_all_time_base() {
-                        self.set_warning(format!("History unavailable: {e}"));
+                    if !self.sample_mode {
+                        if let Err(e) = self.compute_all_time_base() {
+                            self.set_warning(format!("History unavailable: {e}"));
+                        }
                     }
                 }
 
-                if day_rolled_over || self.check_cache_data_version_changed() {
+                if !self.sample_mode && (day_rolled_over || self.check_cache_data_version_changed())
+                {
                     let data_changed = self.reload_from_cache();
                     if data_changed {
                         self.refresh_active_visual();
                     }
                     self.dirty |= data_changed || day_rolled_over;
                 } else {
+                    if self.sample_mode && day_rolled_over {
+                        self.recompute_cards();
+                        self.recompute_detail();
+                        self.refresh_active_visual();
+                        self.dirty = true;
+                    }
                     let next_rate = pacemaker::compute_burn_rate(&self.cached_records);
                     let next_pace = pacemaker::compute_today_active_pace(
                         &self.cached_records,
@@ -489,6 +647,13 @@ impl App {
                         self.dirty = true;
                     }
                 }
+                // Expire old notices
+                if let Some((_, t)) = &self.last_notice {
+                    if t.elapsed().as_secs_f64() >= WARNING_DISPLAY_SECS {
+                        self.last_notice = None;
+                        self.dirty = true;
+                    }
+                }
                 // Expire settings flash message
                 if self.settings_state.flash_message.is_some() {
                     self.settings_state.expire_flash();
@@ -499,6 +664,9 @@ impl App {
                 self.dirty
             }
             Event::DataChanged => {
+                if self.sample_mode {
+                    return false;
+                }
                 // The watcher already wrote to the cache — re-read and refresh visuals.
                 let data_changed = self.reload_from_cache();
                 if data_changed {
@@ -523,18 +691,19 @@ impl App {
         if self.show_settings {
             return self.handle_settings_mouse(mouse, terminal_area);
         }
-        if self.show_help || self.filter_active {
+        if self.show_help || self.filter_active || self.fullscreen != FullscreenView::None {
             return self.set_hover(None);
         }
 
         let hover_changed = self.set_hover(dashboard::hover_target(terminal_area, self, mouse));
-        let action_changed =
-            match dashboard::mouse_action(terminal_area, self.card_visibility, mouse) {
-                Some(MouseAction::SelectScope(scope)) => self.select_scope(scope),
-                Some(MouseAction::ScrollUp) => self.scroll_up(MOUSE_SCROLL_ROWS),
-                Some(MouseAction::ScrollDown) => self.scroll_down(MOUSE_SCROLL_ROWS),
-                None => false,
-            };
+        let action_changed = match dashboard::mouse_action(terminal_area, self, mouse) {
+            Some(MouseAction::SelectScope(scope)) => self.select_scope(scope),
+            Some(MouseAction::ClickTableHeader) => self.cycle_sort_order(),
+            Some(MouseAction::SelectRow(row)) => self.click_row(row),
+            Some(MouseAction::ScrollUp) => self.scroll_up(MOUSE_SCROLL_ROWS),
+            Some(MouseAction::ScrollDown) => self.scroll_down(MOUSE_SCROLL_ROWS),
+            None => false,
+        };
         hover_changed || action_changed
     }
 
@@ -617,8 +786,27 @@ impl App {
         })
     }
 
+    /// Returns the current confirmation toast if it's still fresh (< 5 seconds old).
+    #[must_use]
+    pub fn active_notice(&self) -> Option<&str> {
+        self.last_notice.as_ref().and_then(|(msg, t)| {
+            if t.elapsed().as_secs_f64() < WARNING_DISPLAY_SECS {
+                Some(msg.as_str())
+            } else {
+                None
+            }
+        })
+    }
+
     fn set_warning(&mut self, message: String) {
+        self.last_notice = None;
         self.last_warning = Some((message, Instant::now()));
+        self.dirty = true;
+    }
+
+    fn set_notice(&mut self, message: String) {
+        self.last_warning = None;
+        self.last_notice = Some((message, Instant::now()));
         self.dirty = true;
     }
 
@@ -635,13 +823,18 @@ impl App {
             return true;
         }
 
-        // Filter input mode
+        // Filter input mode (raw characters, no hotkey normalization)
         if self.filter_active {
             return self.handle_filter_key(key);
         }
 
+        let normalized_code = match key.code {
+            KeyCode::Char(c) => KeyCode::Char(normalize_hotkey(c)),
+            other => other,
+        };
+
         if self.fullscreen != FullscreenView::None {
-            return match key.code {
+            return match normalized_code {
                 KeyCode::Esc => {
                     self.fullscreen = FullscreenView::None;
                     true
@@ -654,6 +847,7 @@ impl App {
                     self.show_help = true;
                     true
                 }
+                KeyCode::Char('P') => self.cycle_theme(),
                 KeyCode::Char('c') => {
                     self.fullscreen = if self.fullscreen == FullscreenView::Heatmap {
                         FullscreenView::None
@@ -676,25 +870,31 @@ impl App {
             };
         }
 
-        if let KeyCode::Char(c) = key.code {
+        if let KeyCode::Char(c) = normalized_code {
             if let Some(scope) = Scope::from_card_toggle_key(c) {
                 self.card_visibility.toggle(scope);
                 return true;
             }
         }
 
-        match key.code {
-            KeyCode::Char('q') | KeyCode::Esc => {
-                if self.applied_filter.is_empty() {
+        match normalized_code {
+            KeyCode::Char('q') => {
+                self.should_quit = true;
+                false
+            }
+            KeyCode::Esc => {
+                if self.pop_drill() {
+                    true
+                } else if self.applied_filter.is_empty() {
                     self.should_quit = true;
                     false
                 } else {
-                    // First Esc/q clears the filter
                     self.applied_filter.clear();
-                    self.recompute_detail();
+                    self.reset_view_state();
                     true
                 }
             }
+            KeyCode::Enter => self.drill_selected(),
             KeyCode::Char('?') => {
                 self.show_help = true;
                 true
@@ -704,6 +904,8 @@ impl App {
                 self.settings_state = SettingsState::new(&self.config);
                 true
             }
+            KeyCode::Char('P') => self.cycle_theme(),
+            KeyCode::Char('x') => self.export_current_view(),
             KeyCode::Char('/') => {
                 self.filter_active = true;
                 self.filter_text = self.applied_filter.clone();
@@ -713,15 +915,13 @@ impl App {
             KeyCode::Char('w') => self.select_scope(Scope::Week),
             KeyCode::Char('m') => self.select_scope(Scope::Month),
             KeyCode::Char('a') => self.select_scope(Scope::AllTime),
-            KeyCode::Char('s') => {
-                self.sort_order = self.sort_order.next();
-                self.reset_view_state();
-                true
-            }
+            KeyCode::Char('s') => self.cycle_sort_order(),
             KeyCode::Char('g') => {
                 self.group_by = self.group_by.next();
-                if let Err(e) = self.compute_all_time_base() {
-                    self.set_warning(format!("History refresh failed: {e}"));
+                if !self.sample_mode {
+                    if let Err(e) = self.compute_all_time_base() {
+                        self.set_warning(format!("History refresh failed: {e}"));
+                    }
                 }
                 self.prev_models.clear();
                 self.highlight_map.clear();
@@ -729,19 +929,23 @@ impl App {
                 true
             }
             KeyCode::Char('h') => {
+                self.clear_drill_state();
                 self.show_history = !self.show_history;
                 if self.show_history {
                     self.show_sessions = false;
                 }
+                self.selected_row = None;
                 self.scroll_offset = 0;
                 self.recompute_detail();
                 true
             }
             KeyCode::Char('e') => {
+                self.clear_drill_state();
                 self.show_sessions = !self.show_sessions;
                 if self.show_sessions {
                     self.show_history = false;
                 }
+                self.selected_row = None;
                 self.scroll_offset = 0;
                 self.recompute_detail();
                 true
@@ -756,8 +960,8 @@ impl App {
                 self.fullscreen = FullscreenView::SpikeChart;
                 true
             }
-            KeyCode::Char('j') | KeyCode::Down => self.scroll_down(1),
-            KeyCode::Char('k') | KeyCode::Up => self.scroll_up(1),
+            KeyCode::Char('j') | KeyCode::Down => self.move_selection_down(),
+            KeyCode::Char('k') | KeyCode::Up => self.move_selection_up(),
             KeyCode::Left => {
                 let new_scope = match self.scope {
                     Scope::Today | Scope::Week => Scope::Today,
@@ -767,9 +971,7 @@ impl App {
                 if new_scope == self.scope {
                     false
                 } else {
-                    self.scope = new_scope;
-                    self.reset_view_state();
-                    true
+                    self.select_scope(new_scope)
                 }
             }
             KeyCode::Right => {
@@ -781,9 +983,7 @@ impl App {
                 if new_scope == self.scope {
                     false
                 } else {
-                    self.scope = new_scope;
-                    self.reset_view_state();
-                    true
+                    self.select_scope(new_scope)
                 }
             }
             _ => false,
@@ -791,8 +991,297 @@ impl App {
     }
 
     fn select_scope(&mut self, scope: Scope) -> bool {
+        self.clear_drill_state();
         self.scope = scope;
         self.reset_view_state();
+        true
+    }
+
+    fn cycle_sort_order(&mut self) -> bool {
+        self.sort_order = self.sort_order.next();
+        self.reset_view_state();
+        true
+    }
+
+    fn cycle_theme(&mut self) -> bool {
+        self.config.theme = self.config.theme.cycle();
+        self.settings_state.draft.theme = self.config.theme;
+        super::theme::set_theme(self.config.theme);
+
+        let should_persist =
+            !self.sample_mode && (!cfg!(test) || std::env::var_os("TOKEMON_CONFIG_DIR").is_some());
+        if should_persist {
+            if let Err(err) = self.config.save() {
+                self.set_warning(format!(
+                    "Theme: {} (save failed: {err})",
+                    self.config.theme.label()
+                ));
+                return true;
+            }
+        }
+        self.set_notice(format!("Theme: {}", self.config.theme.label()));
+        true
+    }
+
+    fn export_current_view(&mut self) -> bool {
+        let dir = match std::env::current_dir() {
+            Ok(dir) => dir,
+            Err(err) => {
+                self.set_warning(format!("Export failed: {err}"));
+                return true;
+            }
+        };
+        match self.export_view_to_dir(&dir) {
+            Ok(path) => {
+                let name = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("export.json");
+                self.set_notice(format!("Exported {name}"));
+            }
+            Err(err) => {
+                self.set_warning(format!("Export failed: {err}"));
+            }
+        }
+        true
+    }
+
+    pub(crate) fn export_view_to_dir(&self, dir: &Path) -> std::io::Result<PathBuf> {
+        let stamp = match self.config.timezone {
+            TimezoneMode::Utc => Utc::now().format("%Y%m%d-%H%M%S").to_string(),
+            TimezoneMode::Local => Local::now().format("%Y%m%d-%H%M%S").to_string(),
+        };
+        let filename = format!("tokemon-export-{stamp}.json");
+        let path = dir.join(filename);
+        let payload = self.build_export_payload();
+        let json = serde_json::to_string_pretty(&payload).map_err(std::io::Error::other)?;
+        std::fs::write(&path, format!("{json}\n"))?;
+        Ok(path)
+    }
+
+    fn build_export_payload(&self) -> ViewExport<'_> {
+        let (view, rows) = if self.show_sessions {
+            ("sessions", ExportRows::Sessions(&self.detail_sessions))
+        } else if self.show_history {
+            ("history", ExportRows::History(&self.history_summaries))
+        } else {
+            ("models", ExportRows::Models(&self.detail_models))
+        };
+        ViewExport {
+            exported_at: Utc::now(),
+            scope: self.scope.label(),
+            view,
+            filter: (!self.applied_filter.is_empty()).then_some(self.applied_filter.as_str()),
+            breadcrumb: self.drill_breadcrumb.as_deref(),
+            total_cost: self.detail_total_cost,
+            total_tokens: self.detail_total_tokens,
+            rows,
+        }
+    }
+
+    fn click_row(&mut self, row: usize) -> bool {
+        if row >= self.selectable_row_count() {
+            return false;
+        }
+        if self.selected_row == Some(row) && !self.show_sessions {
+            return self.drill_selected();
+        }
+        self.selected_row = Some(row);
+        self.ensure_selected_visible();
+        true
+    }
+
+    fn drill_selected(&mut self) -> bool {
+        let Some(idx) = self.selected_row else {
+            return false;
+        };
+
+        if self.show_sessions {
+            return false;
+        }
+
+        if self.show_history {
+            let Some(summary) = self.history_summary_at_row(idx).cloned() else {
+                return false;
+            };
+            self.push_drill_snapshot();
+            let is_weekly = matches!(self.scope, Scope::Month | Scope::AllTime);
+            self.show_history = false;
+            self.show_sessions = false;
+            self.drill_period = Some(DrillPeriod {
+                date: summary.date,
+                label: summary.label.clone(),
+                is_weekly,
+            });
+            self.drill_breadcrumb = Some(format!(
+                "{} · History › {}",
+                self.scope.label(),
+                summary.label
+            ));
+            self.selected_row = None;
+            self.scroll_offset = 0;
+            self.recompute_detail();
+            return true;
+        }
+
+        let Some(mu) = self.detail_models.get(idx).cloned() else {
+            return false;
+        };
+        let target_label = if self.group_by == GroupBy::Client || mu.model.is_empty() {
+            display::display_client(&mu.provider).into_owned()
+        } else {
+            display::display_model(&mu.model)
+        };
+        if target_label.is_empty() {
+            return false;
+        }
+
+        self.push_drill_snapshot();
+        self.show_sessions = true;
+        self.show_history = false;
+        self.applied_filter.clone_from(&target_label);
+        self.drill_breadcrumb = Some(match &self.drill_breadcrumb {
+            Some(parent) => format!("{parent} › {target_label} · Sessions"),
+            None => format!("{} › {target_label} · Sessions", self.scope.label()),
+        });
+        self.selected_row = None;
+        self.scroll_offset = 0;
+        self.recompute_detail();
+        true
+    }
+
+    fn pop_drill(&mut self) -> bool {
+        let Some(snapshot) = self.drill_stack.pop() else {
+            return false;
+        };
+        self.show_history = snapshot.show_history;
+        self.show_sessions = snapshot.show_sessions;
+        self.applied_filter = snapshot.applied_filter;
+        self.selected_row = snapshot.selected_row;
+        self.scroll_offset = snapshot.scroll_offset;
+        self.drill_period = snapshot.drill_period;
+        self.drill_breadcrumb = snapshot.drill_breadcrumb;
+        self.recompute_detail();
+        true
+    }
+
+    fn push_drill_snapshot(&mut self) {
+        self.drill_stack.push(DrillSnapshot {
+            show_history: self.show_history,
+            show_sessions: self.show_sessions,
+            applied_filter: self.applied_filter.clone(),
+            selected_row: self.selected_row,
+            scroll_offset: self.scroll_offset,
+            drill_period: self.drill_period.clone(),
+            drill_breadcrumb: self.drill_breadcrumb.clone(),
+        });
+    }
+
+    fn clear_drill_state(&mut self) {
+        if let Some(root) = self.drill_stack.first() {
+            self.applied_filter = root.applied_filter.clone();
+        }
+        self.drill_stack.clear();
+        self.drill_period = None;
+        self.drill_breadcrumb = None;
+    }
+
+    #[must_use]
+    fn history_summary_at_row(&self, row_idx: usize) -> Option<&PeriodSummary> {
+        let mut cursor = 0usize;
+        for summary in &self.history_summaries {
+            let block_len = 1usize.saturating_add(summary.models.len());
+            if row_idx < cursor.saturating_add(block_len) {
+                return Some(summary);
+            }
+            cursor = cursor.saturating_add(block_len);
+        }
+        None
+    }
+
+    #[must_use]
+    pub(crate) fn selectable_row_count(&self) -> usize {
+        if self.show_sessions {
+            self.detail_sessions.len()
+        } else if self.show_history {
+            self.history_summaries
+                .iter()
+                .map(|summary| 1usize.saturating_add(summary.models.len()))
+                .sum()
+        } else {
+            self.detail_models.len()
+        }
+    }
+
+    fn validate_selection(&mut self) {
+        let count = self.selectable_row_count();
+        if count == 0 {
+            self.selected_row = None;
+            self.scroll_offset = 0;
+            return;
+        }
+        if let Some(idx) = self.selected_row {
+            if idx >= count {
+                self.selected_row = Some(count - 1);
+            }
+        }
+        let max_scroll =
+            u16::try_from(self.rendered_row_count().saturating_sub(1)).unwrap_or(u16::MAX);
+        self.scroll_offset = self.scroll_offset.min(max_scroll);
+    }
+
+    fn ensure_selected_visible(&mut self) {
+        let Some(selected) = self.selected_row else {
+            return;
+        };
+        let visible_rows = usize::from(self.table_body_rows.max(1));
+        let offset = usize::from(self.scroll_offset);
+        if selected < offset {
+            self.scroll_offset = u16::try_from(selected).unwrap_or(u16::MAX);
+        } else if selected >= offset.saturating_add(visible_rows) {
+            let next_offset = selected.saturating_add(1).saturating_sub(visible_rows);
+            self.scroll_offset = u16::try_from(next_offset).unwrap_or(u16::MAX);
+        }
+    }
+
+    fn move_selection_down(&mut self) -> bool {
+        let count = self.selectable_row_count();
+        if count == 0 {
+            return false;
+        }
+        let next = match self.selected_row {
+            None => 0,
+            Some(idx) if idx + 1 < count => idx + 1,
+            Some(_) => return false,
+        };
+        self.selected_row = Some(next);
+        self.ensure_selected_visible();
+        true
+    }
+
+    fn move_selection_up(&mut self) -> bool {
+        let count = self.selectable_row_count();
+        if count == 0 {
+            return false;
+        }
+        let next = match self.selected_row {
+            None => {
+                if self.scroll_offset > 0 {
+                    return self.scroll_up(1);
+                }
+                return false;
+            }
+            Some(0) => {
+                if self.scroll_offset > 0 {
+                    self.scroll_offset = 0;
+                    return true;
+                }
+                return false;
+            }
+            Some(idx) => idx - 1,
+        };
+        self.selected_row = Some(next);
+        self.ensure_selected_visible();
         true
     }
 
@@ -891,8 +1380,12 @@ impl App {
             }
         }
 
-        // Normal settings navigation
-        match key.code {
+        // Normal settings navigation (command mode — normalize hotkeys)
+        let nav_code = match key.code {
+            KeyCode::Char(c) => KeyCode::Char(normalize_hotkey(c)),
+            other => other,
+        };
+        match nav_code {
             KeyCode::Esc | KeyCode::Char('S') => {
                 // Close settings, discard unsaved changes
                 self.show_settings = false;
@@ -956,6 +1449,14 @@ impl App {
 
     fn save_settings(&mut self) -> bool {
         let old_config = self.config.clone();
+        if self.sample_mode {
+            self.apply_saved_config(&old_config, false);
+            self.settings_state.unsaved = false;
+            self.settings_state.confirming_save = false;
+            self.settings_state.flash_message =
+                Some(("Applied (sample mode)".to_string(), Instant::now()));
+            return true;
+        }
         match self.settings_state.draft.save() {
             Ok(()) => {
                 self.apply_saved_config(&old_config, true);
@@ -974,11 +1475,13 @@ impl App {
 
     fn apply_saved_config(&mut self, old_config: &Config, load_io: bool) {
         self.config = self.settings_state.draft.clone();
+        super::theme::set_theme(self.config.theme);
         self.no_cost = self.settings_state.draft.no_cost;
         self.last_today = timestamp::today_in(self.config.timezone);
+        let allow_io = load_io && !self.sample_mode;
 
         let pricing_toggled_on = old_config.no_cost && !self.no_cost;
-        if pricing_toggled_on && self.pricing.is_none() && load_io {
+        if pricing_toggled_on && self.pricing.is_none() && allow_io {
             if let Ok(engine) = cost::PricingEngine::load(self.config.offline) {
                 self.pricing = Some(engine);
             }
@@ -989,7 +1492,7 @@ impl App {
             || self.config.providers != old_config.providers
             || self.no_cost != old_config.no_cost;
 
-        if load_io && base_changed {
+        if allow_io && base_changed {
             if let Err(e) = self.compute_all_time_base() {
                 self.set_warning(format!("History refresh failed: {e}"));
             }
@@ -999,14 +1502,14 @@ impl App {
             || self.config.providers != old_config.providers
             || self.no_cost != old_config.no_cost;
 
-        if load_io && cache_filter_changed {
+        if allow_io && cache_filter_changed {
             self.dirty |= self.reload_from_cache();
         } else {
             self.recompute_cards();
             self.recompute_detail();
             self.dirty = true;
         }
-        if load_io || self.fullscreen == FullscreenView::SpikeChart {
+        if allow_io || self.fullscreen != FullscreenView::None {
             self.refresh_active_visual();
         }
     }
@@ -1405,16 +1908,17 @@ impl App {
         }
     }
 
-    #[allow(clippy::too_many_lines)]
     /// Reset view state when scope/filter/sort/group-by changes.
-    /// Clears highlights and scroll, then recomputes the detail table.
+    /// Clears highlights, selection, and scroll, then recomputes the detail table.
     fn reset_view_state(&mut self) {
         self.scroll_offset = 0;
+        self.selected_row = None;
         self.prev_models.clear();
         self.highlight_map.clear();
         self.recompute_detail();
     }
 
+    #[allow(clippy::too_many_lines)]
     fn recompute_detail(&mut self) {
         let tz = self.config.timezone;
         let since = self.scope.since_in(tz);
@@ -1424,15 +1928,46 @@ impl App {
             .filter(|r| timestamp::date_for(r.timestamp, tz) >= since)
             .collect();
 
-        // Aggregate into model-level breakdown for the selected scope
-        let summaries = rollup::aggregate_daily_refs_in(&filtered, tz);
-        let window_models = aggregate_summaries_to_models(&summaries, self.group_by);
-
-        // For All Time, merge historical base models with current window.
-        let mut models = if self.scope == Scope::AllTime {
-            merge_model_usages(&self.all_time_base_models, &window_models)
+        // When drilled into a period from History view, restrict records to that period.
+        let period_filtered: Vec<&Record> = if let Some(ref period) = self.drill_period {
+            filtered
+                .iter()
+                .copied()
+                .filter(|r| {
+                    let d = timestamp::date_for(r.timestamp, tz);
+                    if period.is_weekly {
+                        d >= period.date && d <= period.date + Duration::days(6)
+                    } else {
+                        d == period.date
+                    }
+                })
+                .collect()
         } else {
-            window_models
+            filtered.clone()
+        };
+
+        // Aggregate into model-level breakdown for the selected scope (or drilled period)
+        let summaries = rollup::aggregate_daily_refs_in(&period_filtered, tz);
+        let mut models = if let Some(ref period) = self.drill_period {
+            if self.scope == Scope::AllTime && period.is_weekly {
+                let window_weekly = rollup::aggregate_weekly_refs_in(&filtered, tz);
+                let merged_weekly =
+                    merge_period_summaries(&self.all_time_base_weekly, &window_weekly);
+                merged_weekly
+                    .into_iter()
+                    .find(|s| s.date == period.date)
+                    .map(|matched| aggregate_summaries_to_models(&[matched], self.group_by))
+                    .unwrap_or_default()
+            } else {
+                aggregate_summaries_to_models(&summaries, self.group_by)
+            }
+        } else {
+            let window_models = aggregate_summaries_to_models(&summaries, self.group_by);
+            if self.scope == Scope::AllTime {
+                merge_model_usages(&self.all_time_base_models, &window_models)
+            } else {
+                window_models
+            }
         };
 
         // Apply provider/model filter if set
@@ -1494,7 +2029,7 @@ impl App {
         }
 
         if self.show_sessions {
-            let mut sessions = rollup::aggregate_by_session_refs_in(&filtered, tz);
+            let mut sessions = rollup::aggregate_by_session_refs_in(&period_filtered, tz);
             if let Some(ref fl) = filter_lower {
                 sessions.retain(|s| matches_session_filter(s, fl));
             }
@@ -1512,6 +2047,8 @@ impl App {
         } else {
             self.detail_sessions.clear();
         }
+
+        self.validate_selection();
     }
 
     fn refresh_active_visual(&mut self) {
@@ -1525,6 +2062,10 @@ impl App {
 
     fn recompute_heatmap(&mut self) {
         let tz = self.config.timezone;
+        if self.sample_mode {
+            self.heatmap_data = heatmap::build_heatmap_data_in(&self.cached_records, tz);
+            return;
+        }
         let since = timestamp::today_in(tz) - Duration::days(365);
         match cache::Cache::open_read_only_with_busy_timeout(TUI_CACHE_BUSY_TIMEOUT).and_then(
             |cache| cache.load_entries_filtered(Some(since), None, &self.config.providers),
@@ -1552,6 +2093,28 @@ impl App {
             5 * 60,
         ));
     }
+}
+
+#[derive(Debug, Serialize)]
+struct ViewExport<'a> {
+    exported_at: DateTime<Utc>,
+    scope: &'static str,
+    view: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    filter: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    breadcrumb: Option<&'a str>,
+    total_cost: f64,
+    total_tokens: u64,
+    rows: ExportRows<'a>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(untagged)]
+enum ExportRows<'a> {
+    Sessions(&'a [SessionSummary]),
+    History(&'a [PeriodSummary]),
+    Models(&'a [ModelUsage]),
 }
 
 // ── Helpers ───────────────────────────────────────────────────────────────
@@ -1920,6 +2483,9 @@ mod tests {
 
     #[test]
     fn apply_saved_config_refreshes_sparklines_and_burn_rate() {
+        let _guard = crate::tui::theme::TEST_THEME_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut cfg = Config {
             today_bucket_mins: 10,
             ..Default::default()
@@ -1940,68 +2506,10 @@ mod tests {
             session_id: Some("sess-1".to_string()),
         };
 
-        let mut app = App {
-            scope: Scope::Today,
-            group_by: GroupBy::ModelClient,
-            show_history: false,
-            show_sessions: false,
-            cards: std::array::from_fn(|i| CardData {
-                label: Scope::ALL[i].label(),
-                cost: 0.0,
-                tokens: 0,
-                sparkline: Vec::new(),
-                trend: 0,
-            }),
-            burn_rate: pacemaker::BurnRate::default(),
-            today_active_pace: pacemaker::BurnRate::default(),
-            card_visibility: SummaryCardVisibility::default(),
-            detail_models: Vec::new(),
-            detail_total_cost: 0.0,
-            detail_total_tokens: 0,
-            detail_total_requests: 0,
-            detail_total_input: 0,
-            detail_total_output: 0,
-            detail_total_cache_read: 0,
-            detail_total_cache_write: 0,
-            detail_total_thinking: 0,
-            history_summaries: Vec::new(),
-            detail_sessions: Vec::new(),
-            scroll_offset: 0,
-            should_quit: false,
-            show_help: false,
-            filter_active: false,
-            filter_text: String::new(),
-            applied_filter: String::new(),
-            sort_order: SortOrder::CostDesc,
-            highlight_map: HashMap::new(),
-            hovered: None,
-            last_warning: None,
-            fullscreen: FullscreenView::None,
-            heatmap_data: Vec::new(),
-            spike_data: None,
-            show_settings: false,
-            config_only: false,
-            settings_state: SettingsState::new(&cfg),
-            dirty: false,
-            config: cfg.clone(),
-            pricing: None,
-            registry: SourceSet::new(),
-            no_cost: false,
-            cached_records: vec![rec],
-            prev_models: Vec::new(),
-            initial_load_done: true,
-            all_time_base_cost: 0.0,
-            all_time_base_tokens: 0,
-            all_time_base_sparkline: Vec::new(),
-            all_time_base_start_week: None,
-            all_time_base_models: Vec::new(),
-            all_time_base_weekly: Vec::new(),
-            all_time_base_first_date: None,
-            all_time_elapsed_days: 1,
-            read_cache: None,
-            last_data_version: None,
-            last_today: timestamp::today_in(cfg.timezone),
-        };
+        let mut app = App::empty_state(&cfg, Scope::Today, true);
+        app.cached_records = vec![rec];
+        app.initial_load_done = true;
+        app.dirty = false;
 
         cfg.today_bucket_mins = 60;
         app.settings_state.draft = cfg;
@@ -2021,5 +2529,283 @@ mod tests {
                 daily_budget: None,
             }
         );
+    }
+
+    #[test]
+    fn normalize_hotkey_maps_cyrillic_and_greek_layouts() {
+        // Russian ЙЦУКЕН
+        for (src, dst) in [
+            ('е', 't'),
+            ('ц', 'w'),
+            ('ь', 'm'),
+            ('ф', 'a'),
+            ('ы', 's'),
+            ('п', 'g'),
+            ('р', 'h'),
+            ('у', 'e'),
+            ('с', 'c'),
+            ('м', 'v'),
+            ('о', 'j'),
+            ('л', 'k'),
+            ('й', 'q'),
+            ('Ы', 'S'),
+            ('З', 'P'),
+            ('ч', 'x'),
+        ] {
+            assert_eq!(normalize_hotkey(src), dst, "Russian '{src}' -> '{dst}'");
+        }
+
+        // Ukrainian ЙЦУКЕН specifics
+        assert_eq!(normalize_hotkey('і'), 's');
+        assert_eq!(normalize_hotkey('І'), 'S');
+
+        // Greek QWERTY layout
+        for (src, dst) in [
+            ('τ', 't'),
+            ('ς', 'w'),
+            ('μ', 'm'),
+            ('α', 'a'),
+            ('σ', 's'),
+            ('γ', 'g'),
+            ('η', 'h'),
+            ('ε', 'e'),
+            ('ψ', 'c'),
+            ('ω', 'v'),
+            ('ξ', 'j'),
+            ('κ', 'k'),
+            (';', 'q'),
+            ('Σ', 'S'),
+            ('Π', 'P'),
+            ('χ', 'x'),
+        ] {
+            assert_eq!(normalize_hotkey(src), dst, "Greek '{src}' -> '{dst}'");
+        }
+
+        // Latin chars pass through unchanged.
+        assert_eq!(normalize_hotkey('q'), 'q');
+        assert_eq!(normalize_hotkey('P'), 'P');
+    }
+
+    #[test]
+    fn hotkey_normalization_applies_in_command_mode_but_not_filter_or_settings_edit() {
+        let _guard = crate::tui::theme::TEST_THEME_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut app = App::new_sample(&Config::default(), Scope::Today);
+
+        // Russian 'ц' -> 'w' switches scope to Week in command mode.
+        assert!(app.handle_key(KeyEvent::from(KeyCode::Char('ц'))));
+        assert_eq!(app.scope, Scope::Week);
+
+        // Greek 'З' / 'Π' -> 'P' cycles theme in command mode.
+        assert!(app.handle_key(KeyEvent::from(KeyCode::Char('Π'))));
+        assert_eq!(app.config.theme, crate::config::TuiTheme::Light);
+
+        // Inside `/` filter input, Cyrillic stays raw (never normalized).
+        assert!(app.handle_key(KeyEvent::from(KeyCode::Char('/'))));
+        assert!(app.filter_active);
+        assert!(app.handle_key(KeyEvent::from(KeyCode::Char('й'))));
+        assert_eq!(app.filter_text, "й");
+        assert!(app.handle_key(KeyEvent::from(KeyCode::Esc)));
+
+        // Inside settings text edit, non-ASCII characters stay un-normalized.
+        app.show_settings = true;
+        app.settings_state.editing = true;
+        app.settings_state.selected = SettingField::ALL
+            .iter()
+            .position(|f| *f == SettingField::Providers)
+            .expect("providers field");
+        assert!(app.handle_key(KeyEvent::from(KeyCode::Char('й'))));
+        assert_eq!(app.settings_state.edit_buffer, "й");
+
+        super::super::theme::set_theme(crate::config::TuiTheme::Dark);
+    }
+
+    #[test]
+    fn enter_drills_from_models_to_sessions_and_esc_pops_while_q_quits() {
+        let _guard = crate::tui::theme::TEST_THEME_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut app = App::new_sample(&Config::default(), Scope::Today);
+        let initial_model_count = app.detail_models.len();
+        assert!(initial_model_count >= 2);
+
+        // Select row 1 via 'j' twice -> row 1.
+        assert!(app.handle_key(KeyEvent::from(KeyCode::Char('j'))));
+        assert_eq!(app.selected_row, Some(0));
+        assert!(app.handle_key(KeyEvent::from(KeyCode::Char('j'))));
+        assert_eq!(app.selected_row, Some(1));
+
+        let expected_model = display::display_model(&app.detail_models[1].model);
+        assert!(app.handle_key(KeyEvent::from(KeyCode::Enter)));
+        assert!(app.show_sessions);
+        assert!(!app.show_history);
+        assert_eq!(app.applied_filter, expected_model);
+        assert!(!app.detail_sessions.is_empty());
+        assert!(app
+            .drill_breadcrumb
+            .as_deref()
+            .is_some_and(|b| b.contains(&expected_model)));
+
+        // Esc pops cleanly back to Models with prior selection restored.
+        assert!(app.handle_key(KeyEvent::from(KeyCode::Esc)));
+        assert!(!app.show_sessions);
+        assert!(app.applied_filter.is_empty());
+        assert!(app.drill_breadcrumb.is_none());
+        assert_eq!(app.selected_row, Some(1));
+        assert_eq!(app.detail_models.len(), initial_model_count);
+        assert!(!app.should_quit);
+
+        // Drill again, then verify 'q' quits immediately without popping first.
+        assert!(app.handle_key(KeyEvent::from(KeyCode::Enter)));
+        assert!(app.show_sessions);
+        assert!(!app.handle_key(KeyEvent::from(KeyCode::Char('q'))));
+        assert!(app.should_quit);
+    }
+
+    #[test]
+    fn enter_drills_from_history_to_period_models_with_breadcrumb_and_esc_pops() {
+        let _guard = crate::tui::theme::TEST_THEME_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut app = App::new_sample(&Config::default(), Scope::Month);
+
+        assert!(app.handle_key(KeyEvent::from(KeyCode::Char('h'))));
+        assert!(app.show_history);
+        assert!(!app.history_summaries.is_empty());
+
+        let expected_label = app.history_summaries[0].label.clone();
+        assert!(app.handle_key(KeyEvent::from(KeyCode::Char('j'))));
+        assert_eq!(app.selected_row, Some(0));
+
+        assert!(app.handle_key(KeyEvent::from(KeyCode::Enter)));
+        assert!(!app.show_history);
+        assert!(!app.show_sessions);
+        assert_eq!(
+            app.drill_breadcrumb.as_deref(),
+            Some(format!("This Month · History › {expected_label}").as_str())
+        );
+        assert!(!app.detail_models.is_empty());
+
+        // Esc pops back to History view.
+        assert!(app.handle_key(KeyEvent::from(KeyCode::Esc)));
+        assert!(app.show_history);
+        assert!(app.drill_breadcrumb.is_none());
+        assert_eq!(app.selected_row, Some(0));
+    }
+
+    #[test]
+    fn mouse_header_click_and_second_row_click_work() {
+        let _guard = crate::tui::theme::TEST_THEME_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut app = App::new_sample(&Config::default(), Scope::Month);
+        let area = Rect::new(0, 0, 80, 30);
+
+        let initial_sort = app.sort_order;
+        let header_click = MouseEvent {
+            kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+            column: 10,
+            row: 9,
+            modifiers: crossterm::event::KeyModifiers::NONE,
+        };
+        assert!(app.handle_event(&Event::Mouse(header_click), area));
+        assert_eq!(app.sort_order, initial_sort.next());
+
+        // First click on row 0 selects row 0.
+        let row0_click = MouseEvent {
+            kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+            column: 10,
+            row: 10,
+            modifiers: crossterm::event::KeyModifiers::NONE,
+        };
+        assert!(app.handle_event(&Event::Mouse(row0_click), area));
+        assert_eq!(app.selected_row, Some(0));
+        assert!(!app.show_sessions);
+
+        // Second click on already-selected row 0 triggers drill-down.
+        assert!(app.handle_event(&Event::Mouse(row0_click), area));
+        assert!(app.show_sessions);
+    }
+
+    #[test]
+    fn p_cycles_theme_live_and_sets_confirmation_toast() {
+        let _guard = crate::tui::theme::TEST_THEME_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut app = App::new_sample(&Config::default(), Scope::Today);
+        assert_eq!(app.config.theme, crate::config::TuiTheme::Dark);
+        assert_eq!(
+            super::super::theme::current_theme(),
+            crate::config::TuiTheme::Dark
+        );
+
+        assert!(app.handle_key(KeyEvent::from(KeyCode::Char('P'))));
+        assert_eq!(app.config.theme, crate::config::TuiTheme::Light);
+        assert_eq!(
+            super::super::theme::current_theme(),
+            crate::config::TuiTheme::Light
+        );
+        assert_eq!(app.active_notice(), Some("Theme: Light"));
+
+        assert!(app.handle_key(KeyEvent::from(KeyCode::Char('P'))));
+        assert_eq!(app.config.theme, crate::config::TuiTheme::Colorblind);
+        assert_eq!(
+            super::super::theme::current_theme(),
+            crate::config::TuiTheme::Colorblind
+        );
+        assert_eq!(app.active_notice(), Some("Theme: Colorblind"));
+
+        // Also works inside fullscreen heatmap/spike view.
+        app.fullscreen = FullscreenView::Heatmap;
+        assert!(app.handle_key(KeyEvent::from(KeyCode::Char('P'))));
+        assert_eq!(app.config.theme, crate::config::TuiTheme::Dark);
+        assert_eq!(
+            super::super::theme::current_theme(),
+            crate::config::TuiTheme::Dark
+        );
+    }
+
+    #[test]
+    fn export_view_to_dir_writes_valid_json_for_all_modes() {
+        let _guard = crate::tui::theme::TEST_THEME_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut app = App::new_sample(&Config::default(), Scope::Week);
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        // Models view export
+        let models_path = app
+            .export_view_to_dir(dir.path())
+            .expect("export models view");
+        let name = models_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .expect("filename");
+        assert!(name.starts_with("tokemon-export-") && name.ends_with(".json"));
+        let models_json: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&models_path).unwrap()).unwrap();
+        assert_eq!(models_json["view"], "models");
+        assert!(!models_json["rows"].as_array().unwrap().is_empty());
+
+        // History view export
+        app.handle_key(KeyEvent::from(KeyCode::Char('h')));
+        let history_path = app
+            .export_view_to_dir(dir.path())
+            .expect("export history view");
+        let history_json: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&history_path).unwrap()).unwrap();
+        assert_eq!(history_json["view"], "history");
+        assert!(!history_json["rows"].as_array().unwrap().is_empty());
+
+        // Sessions view export
+        app.handle_key(KeyEvent::from(KeyCode::Char('e')));
+        let sessions_path = app
+            .export_view_to_dir(dir.path())
+            .expect("export sessions view");
+        let sessions_json: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&sessions_path).unwrap()).unwrap();
+        assert_eq!(sessions_json["view"], "sessions");
+        assert!(!sessions_json["rows"].as_array().unwrap().is_empty());
     }
 }

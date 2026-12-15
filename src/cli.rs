@@ -216,6 +216,10 @@ pub enum Commands {
         /// Data refresh interval in seconds (0 = use config or default of 2s)
         #[arg(long, default_value = "0")]
         interval: u64,
+
+        /// Launch with built-in sample data without reading local logs or cache
+        #[arg(long)]
+        sample: bool,
     },
 }
 
@@ -318,5 +322,25 @@ mod tests {
             } => assert_eq!(client, "codex"),
             _ => panic!("unexpected parsed command for mcp config"),
         }
+    }
+
+    #[test]
+    fn cli_parses_top_sample_flag() {
+        let normal = Cli::try_parse_from(["tokemon", "top"]).expect("parse top");
+        assert!(matches!(
+            normal.command,
+            Commands::Top { sample: false, .. }
+        ));
+
+        let sample =
+            Cli::try_parse_from(["tokemon", "top", "--sample", "--view", "month"]).expect("sample");
+        assert!(matches!(
+            sample.command,
+            Commands::Top {
+                sample: true,
+                ref view,
+                ..
+            } if view == "month"
+        ));
     }
 }

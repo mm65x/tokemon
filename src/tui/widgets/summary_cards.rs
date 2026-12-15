@@ -70,14 +70,14 @@ fn render_card(
     show_sparklines: bool,
 ) {
     let surface = if hovered {
-        theme::SURFACE_HOVER
+        theme::surface_hover()
     } else {
-        theme::SURFACE
+        theme::surface()
     };
     let border_style = if active {
-        theme::border().fg(theme::ACCENT)
+        theme::border().fg(theme::accent())
     } else if hovered {
-        theme::border().fg(theme::ACCENT_DIM)
+        theme::border().fg(theme::accent_dim())
     } else {
         theme::border()
     };
@@ -120,9 +120,9 @@ fn render_card(
         theme::card_label().bg(surface)
     };
     let trend_color = match card.trend.cmp(&0) {
-        std::cmp::Ordering::Greater => theme::GREEN,
-        std::cmp::Ordering::Less => theme::RED,
-        std::cmp::Ordering::Equal => theme::DIM,
+        std::cmp::Ordering::Greater => theme::green(),
+        std::cmp::Ordering::Less => theme::red(),
+        std::cmp::Ordering::Equal => theme::dim(),
     };
     let label = Line::from(vec![
         Span::styled(card.label, label_style),
@@ -159,9 +159,9 @@ fn render_card(
         let sparkline = Sparkline::default().data(data).style(
             ratatui::style::Style::default()
                 .fg(if active {
-                    theme::ACCENT
+                    theme::accent()
                 } else {
-                    theme::ACCENT_DIM
+                    theme::accent_dim()
                 })
                 .bg(surface),
         );

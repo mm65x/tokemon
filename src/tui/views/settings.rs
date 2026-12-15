@@ -57,9 +57,9 @@ pub fn render(frame: &mut Frame, app: &App) {
         .title(Span::styled(title, theme::header()))
         .borders(Borders::ALL)
         .border_style(theme::border().fg(if state.unsaved {
-            theme::YELLOW
+            theme::yellow()
         } else {
-            theme::ACCENT
+            theme::accent()
         }))
         .style(theme::card());
 
@@ -126,12 +126,12 @@ pub fn render(frame: &mut Frame, app: &App) {
             .saturating_sub(2); // right margin
 
         let line = if is_selected {
-            let bg = theme::ACCENT_DIM;
+            let bg = theme::accent_dim();
             Line::from(vec![
                 Span::styled(
                     label_part,
                     ratatui::style::Style::default()
-                        .fg(theme::FG_BRIGHT)
+                        .fg(theme::fg_bright())
                         .bg(bg)
                         .add_modifier(ratatui::style::Modifier::BOLD),
                 ),
@@ -140,9 +140,9 @@ pub fn render(frame: &mut Frame, app: &App) {
                     value_display,
                     ratatui::style::Style::default()
                         .fg(if state.editing {
-                            theme::YELLOW
+                            theme::yellow()
                         } else {
-                            theme::FG_BRIGHT
+                            theme::fg_bright()
                         })
                         .bg(bg)
                         .add_modifier(ratatui::style::Modifier::BOLD),
@@ -167,8 +167,8 @@ pub fn render(frame: &mut Frame, app: &App) {
         lines.push(Line::from(Span::styled(
             format!("  {msg}"),
             ratatui::style::Style::default()
-                .fg(theme::GREEN)
-                .bg(theme::SURFACE)
+                .fg(theme::green())
+                .bg(theme::surface())
                 .add_modifier(ratatui::style::Modifier::BOLD),
         )));
     }
@@ -194,8 +194,8 @@ pub fn render(frame: &mut Frame, app: &App) {
             Span::styled(
                 ": Review save  ",
                 ratatui::style::Style::default()
-                    .fg(theme::YELLOW)
-                    .bg(theme::SURFACE),
+                    .fg(theme::yellow())
+                    .bg(theme::surface()),
             ),
             Span::styled("Esc", theme::status_key()),
             Span::styled(": Discard", theme::card_secondary()),

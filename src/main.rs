@@ -80,9 +80,13 @@ fn main() -> anyhow::Result<()> {
             json: cli.json,
             offline: cli.offline || config.offline,
         }),
-        Commands::Top { view, interval } => {
+        Commands::Top {
+            view,
+            interval,
+            sample,
+        } => {
             let (effective_config, tick, offline) = resolve_top_config(&cli, &config, *interval);
-            tui::run(&effective_config, view, tick, offline)
+            tui::run(&effective_config, view, tick, offline, *sample)
         }
     }
 }

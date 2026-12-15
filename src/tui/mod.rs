@@ -1,6 +1,7 @@
 mod app;
 pub(crate) mod diff;
 mod event;
+mod sample;
 pub(crate) mod settings_state;
 pub(crate) mod source_editor;
 mod sparkline_data;
@@ -38,6 +39,7 @@ pub fn run(
     initial_view: &str,
     tick_interval: u64,
     offline: bool,
+    sample: bool,
 ) -> anyhow::Result<()> {
     let scope = parse_scope(initial_view);
 
@@ -52,7 +54,7 @@ pub fn run(
         .enable_all()
         .build()?;
 
-    runtime.block_on(async { run_async(config, scope, tick_secs, offline, false).await })
+    runtime.block_on(async { run_async(config, scope, tick_secs, offline, false, sample).await })
 }
 
 /// Run the keyboard-driven configuration editor without requiring a dashboard session.
@@ -61,8 +63,17 @@ pub fn run_config(config: &Config, offline: bool) -> anyhow::Result<()> {
         .enable_all()
         .build()?;
 
-    runtime
-        .block_on(async { run_async(config, Scope::Today, DEFAULT_TICK_SECS, offline, true).await })
+    runtime.block_on(async {
+        run_async(
+            config,
+            Scope::Today,
+            DEFAULT_TICK_SECS,
+            offline,
+            true,
+            false,
+        )
+        .await
+    })
 }
 
 /// Run the guided editor for user-defined local sources.
@@ -76,20 +87,28 @@ async fn run_async(
     tick_secs: u64,
     offline: bool,
     config_only: bool,
+    sample: bool,
 ) -> anyhow::Result<()> {
+    theme::set_theme(config.theme);
     let mut terminal = terminal::init()?;
     let mut terminal_area = Rect::from(terminal.size()?);
-    let mut app = App::new(config, scope, offline);
+    let mut app = if sample {
+        App::new_sample(config, scope)
+    } else {
+        App::new(config, scope, offline)
+    };
     app.config_only = config_only;
     app.show_settings = config_only;
 
     let mut events = EventHandler::new(Duration::from_secs(tick_secs));
     events.start();
 
-    // Start the file watcher / background poller thread.
+    // Start the file watcher / background poller thread (disabled in sample mode).
     // It will send Event::DataChanged when changed source files hit the cache.
-    let event_tx = events.sender();
-    watcher::start(event_tx, Duration::from_secs(tick_secs));
+    if !sample {
+        let event_tx = events.sender();
+        watcher::start(event_tx, Duration::from_secs(tick_secs));
+    }
 
     // Render initial state immediately before waiting on events.
     terminal.draw(|frame| {

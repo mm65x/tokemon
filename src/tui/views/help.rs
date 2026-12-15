@@ -9,9 +9,36 @@ use crate::tui::theme;
 pub fn render(frame: &mut Frame) {
     let area = frame.area();
 
-    // Size the popup: 50 cols wide, 18 rows tall (or smaller if terminal is tiny)
-    let popup_width = area.width.min(52);
-    let popup_height = area.height.min(22);
+    let bindings = vec![
+        ("t / w / m / a", "Switch scope (Today/Week/Month/All)"),
+        ("T / W / M / A", "Toggle matching summary card only"),
+        ("← / →", "Cycle scope left/right"),
+        ("Enter", "Drill into model sessions / period"),
+        ("Esc", "Back, clear filter, or quit"),
+        ("g", "Cycle group-by (model/client/both)"),
+        ("h", "Toggle historical periods"),
+        ("e", "Toggle sessions view"),
+        ("c", "Open contribution heatmap"),
+        ("v", "Open token spike chart"),
+        ("s", "Cycle sort (cost/tokens/name/reqs)"),
+        ("/", "Filter by model/provider"),
+        ("j / ↓", "Move selection down / scroll"),
+        ("k / ↑", "Move selection up / scroll"),
+        ("P", "Cycle theme (Dark/Light/Colorblind)"),
+        ("x", "Export current view to JSON"),
+        ("Mouse", "Click cards/headers/rows, scroll"),
+        ("S", "Open settings editor"),
+        ("?", "Toggle this help"),
+        ("q", "Quit"),
+        ("", ""),
+        ("", "Data refreshes every tick interval."),
+        ("", "Bar durations configurable via S."),
+    ];
+
+    // Size the popup to fit all bindings cleanly (or smaller if terminal is tiny)
+    let popup_width = area.width.min(56);
+    #[allow(clippy::cast_possible_truncation)]
+    let popup_height = area.height.min((bindings.len() as u16) + 2);
 
     let [popup_area] = Layout::horizontal([Constraint::Length(popup_width)])
         .flex(Flex::Center)
@@ -30,33 +57,10 @@ pub fn render(frame: &mut Frame) {
             theme::header(),
         ))
         .borders(Borders::ALL)
-        .border_style(theme::border().fg(theme::ACCENT))
+        .border_style(theme::border().fg(theme::accent()))
         .style(theme::card());
 
     let inner = block.inner(popup_area);
-
-    let bindings = vec![
-        ("t / w / m / a", "Switch scope (Today/Week/Month/All)"),
-        ("T / W / M / A", "Toggle matching summary card only"),
-        ("← / →", "Cycle scope left/right"),
-        ("g", "Cycle group-by (model/client/both)"),
-        ("h", "Toggle historical periods"),
-        ("e", "Toggle sessions view"),
-        ("c", "Open contribution heatmap"),
-        ("v", "Open token spike chart"),
-        ("s", "Cycle sort (cost/tokens/name/reqs)"),
-        ("/", "Filter by model/provider"),
-        ("j / ↓", "Scroll table down"),
-        ("k / ↑", "Scroll table up"),
-        ("Mouse", "Click scope cards / scroll table"),
-        ("S", "Open settings editor"),
-        ("?", "Toggle this help"),
-        ("Esc", "Back, clear filter, or quit"),
-        ("q", "Quit"),
-        ("", ""),
-        ("", "Data refreshes every tick interval."),
-        ("", "Bar durations configurable via S."),
-    ];
 
     let lines: Vec<Line> = bindings
         .iter()
@@ -65,7 +69,7 @@ pub fn render(frame: &mut Frame) {
                 Line::from(Span::styled(*desc, theme::text_dim()))
             } else {
                 Line::from(vec![
-                    Span::styled(format!("  {key:<10}"), theme::status_key()),
+                    Span::styled(format!("  {key:<13}"), theme::status_key()),
                     Span::styled(format!(" {desc}"), theme::text()),
                 ])
             }

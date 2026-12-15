@@ -124,6 +124,48 @@ impl std::fmt::Display for TimezoneMode {
     }
 }
 
+/// Color theme preset for the TUI dashboard.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TuiTheme {
+    #[default]
+    Dark,
+    Light,
+    Colorblind,
+}
+
+impl TuiTheme {
+    /// Cycle to the next theme preset.
+    #[must_use]
+    pub fn cycle(self) -> Self {
+        match self {
+            Self::Dark => Self::Light,
+            Self::Light => Self::Colorblind,
+            Self::Colorblind => Self::Dark,
+        }
+    }
+
+    /// Human-readable label for the theme preset.
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Dark => "Dark",
+            Self::Light => "Light",
+            Self::Colorblind => "Colorblind",
+        }
+    }
+}
+
+impl std::fmt::Display for TuiTheme {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Dark => f.write_str("dark"),
+            Self::Light => f.write_str("light"),
+            Self::Colorblind => f.write_str("colorblind"),
+        }
+    }
+}
+
 /// User configuration for tokemon
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -181,6 +223,10 @@ pub struct Config {
 
     /// This Month sparkline bucket size in days (default: 1)
     pub month_bucket_days: u64,
+
+    /// Color theme preset for `tokemon top`
+    #[serde(default)]
+    pub theme: TuiTheme,
 }
 
 /// Budget limits for the pacemaker system (all in USD)
@@ -236,6 +282,7 @@ impl Default for Config {
             today_bucket_mins: 10,
             week_bucket_hours: 4,
             month_bucket_days: 1,
+            theme: TuiTheme::Dark,
         }
     }
 }
@@ -419,6 +466,7 @@ mod tests {
         assert_eq!(config.today_bucket_mins, 10);
         assert_eq!(config.week_bucket_hours, 4);
         assert_eq!(config.month_bucket_days, 1);
+        assert_eq!(config.theme, TuiTheme::Dark);
 
         assert!(config.columns.date);
         assert!(config.columns.model);
@@ -523,5 +571,30 @@ mod tests {
         assert_eq!(table["custom_option"].as_str(), Some("keep"));
         assert_eq!(table["columns"]["custom_column"].as_bool(), Some(true));
         assert_eq!(table["columns"]["cost"].as_bool(), Some(true));
+    }
+
+    #[test]
+    fn tui_theme_cycles_labels_and_roundtrips_toml() {
+        assert_eq!(TuiTheme::Dark.cycle(), TuiTheme::Light);
+        assert_eq!(TuiTheme::Light.cycle(), TuiTheme::Colorblind);
+        assert_eq!(TuiTheme::Colorblind.cycle(), TuiTheme::Dark);
+
+        assert_eq!(TuiTheme::Dark.label(), "Dark");
+        assert_eq!(TuiTheme::Light.label(), "Light");
+        assert_eq!(TuiTheme::Colorblind.label(), "Colorblind");
+        assert_eq!(TuiTheme::Dark.to_string(), "dark");
+        assert_eq!(TuiTheme::Light.to_string(), "light");
+        assert_eq!(TuiTheme::Colorblind.to_string(), "colorblind");
+
+        let omitted: Config = toml::from_str("").expect("empty TOML uses default theme");
+        assert_eq!(omitted.theme, TuiTheme::Dark);
+
+        for theme in [TuiTheme::Dark, TuiTheme::Light, TuiTheme::Colorblind] {
+            let mut cfg = Config::default();
+            cfg.theme = theme;
+            let serialized = toml::to_string_pretty(&cfg).expect("serialize config");
+            let decoded: Config = toml::from_str(&serialized).expect("deserialize config");
+            assert_eq!(decoded.theme, theme);
+        }
     }
 }

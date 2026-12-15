@@ -20,8 +20,11 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
         Span::styled("◆ ", theme::header()),
         Span::styled("tokemon", theme::text_bold()),
         Span::styled(concat!(" v", env!("CARGO_PKG_VERSION")), theme::text_dim()),
-        Span::styled("  ·  ", theme::text_dim()),
     ];
+    if app.sample_mode {
+        brand_spans.push(Span::styled(" [sample]", theme::header()));
+    }
+    brand_spans.push(Span::styled("  ·  ", theme::text_dim()));
     let rate_text = if app.burn_rate.is_active() {
         crate::pacemaker::format_burn_rate(&app.burn_rate)
     } else if app.today_active_pace.is_active() {

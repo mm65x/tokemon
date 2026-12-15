@@ -9,9 +9,9 @@ use crate::tui::theme;
 pub fn render(frame: &mut Frame) {
     let area = frame.area();
 
-    // Size the popup: 50 cols wide, 18 rows tall (or smaller if terminal is tiny)
-    let popup_width = area.width.min(52);
-    let popup_height = area.height.min(22);
+    // Size the popup: 56 cols wide, 24 rows tall (or smaller if terminal is tiny)
+    let popup_width = area.width.min(56);
+    let popup_height = area.height.min(24);
 
     let [popup_area] = Layout::horizontal([Constraint::Length(popup_width)])
         .flex(Flex::Center)
@@ -44,6 +44,8 @@ pub fn render(frame: &mut Frame) {
         ("e", "Toggle sessions view"),
         ("c", "Open contribution heatmap"),
         ("v", "Open token spike chart"),
+        ("i", "Open 24×7 activity profile"),
+        ("h/j/k/l", "Move cursor in heatmap (or click)"),
         ("s", "Cycle sort (cost/tokens/name/reqs)"),
         ("/", "Filter by model/provider"),
         ("j / ↓", "Scroll table down"),

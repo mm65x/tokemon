@@ -1,9 +1,9 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration as StdDuration, Instant};
 
 use crate::timestamp;
-use chrono::{Duration, NaiveDate, Utc};
-use crossterm::event::{KeyCode, KeyEvent, MouseEvent};
+use chrono::{DateTime, Duration, NaiveDate, Utc};
+use crossterm::event::{KeyCode, KeyEvent, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::Rect;
 use rayon::prelude::*;
 
@@ -17,8 +17,13 @@ use super::diff::{self, RowKey};
 use super::event::Event;
 use super::views::dashboard::{self, MouseAction};
 use super::views::settings::{self, MouseAction as SettingsMouseAction};
+use super::widgets::activity_profile::ActivityProfileData;
+use super::widgets::budget_bar;
 use super::widgets::heatmap::{self, HeatmapDay};
 use super::widgets::spike_chart::{self, SpikeSeries};
+
+/// Rolling window (in minutes) used to count live active sessions.
+const ACTIVE_SESSION_WINDOW_MINUTES: i64 = 10;
 
 /// Duration (in seconds) for the per-cell highlight fade animation.
 const HIGHLIGHT_DURATION_SECS: f64 = 1.5;
@@ -43,6 +48,7 @@ pub enum FullscreenView {
     None,
     Heatmap,
     SpikeChart,
+    ActivityProfile,
 }
 
 /// Which time window the detail table shows.
@@ -251,6 +257,8 @@ pub struct App {
     pub burn_rate: pacemaker::BurnRate,
     /// Today's gap-trimmed active pace (fallback shown when idle).
     pub today_active_pace: pacemaker::BurnRate,
+    /// Distinct non-empty session IDs with activity in the last 10 minutes.
+    pub active_session_count: usize,
     /// Which summary cards are visible for this TUI session.
     pub card_visibility: SummaryCardVisibility,
     /// Detail table rows for the selected scope.
@@ -296,8 +304,12 @@ pub struct App {
     pub fullscreen: FullscreenView,
     /// Daily contribution data loaded on demand.
     pub heatmap_data: Vec<HeatmapDay>,
+    /// Selected day cursor in the contribution heatmap.
+    pub heatmap_selected_date: Option<NaiveDate>,
     /// Today's token activity loaded on demand.
     pub spike_data: Option<SpikeSeries>,
+    /// 24×7 activity profile loaded on demand.
+    pub activity_profile: Option<ActivityProfileData>,
     /// Whether the settings overlay is shown.
     pub show_settings: bool,
     /// Whether this session should exit when the settings overlay closes.
@@ -370,6 +382,7 @@ impl App {
             card_visibility: SummaryCardVisibility::default(),
             burn_rate: pacemaker::BurnRate::default(),
             today_active_pace: pacemaker::BurnRate::default(),
+            active_session_count: 0,
             detail_models: Vec::new(),
             detail_total_cost: 0.0,
             detail_total_tokens: 0,
@@ -393,7 +406,9 @@ impl App {
             last_warning: None,
             fullscreen: FullscreenView::None,
             heatmap_data: Vec::new(),
+            heatmap_selected_date: None,
             spike_data: None,
+            activity_profile: None,
             show_settings: false,
             config_only: false,
             settings_state: SettingsState::new(config),
@@ -443,7 +458,7 @@ impl App {
     pub fn handle_event(&mut self, event: &Event, terminal_area: Rect) -> bool {
         match event {
             Event::Key(key) => {
-                let changed = self.handle_key(*key);
+                let changed = self.handle_key(*key, terminal_area);
                 self.dirty |= changed;
                 changed
             }
@@ -476,9 +491,15 @@ impl App {
                         &self.cached_records,
                         self.config.timezone,
                     );
-                    if next_rate != self.burn_rate || next_pace != self.today_active_pace {
+                    let next_active_sessions =
+                        count_active_sessions_at(&self.cached_records, Utc::now());
+                    if next_rate != self.burn_rate
+                        || next_pace != self.today_active_pace
+                        || next_active_sessions != self.active_session_count
+                    {
                         self.burn_rate = next_rate;
                         self.today_active_pace = next_pace;
+                        self.active_session_count = next_active_sessions;
                         self.dirty = true;
                     }
                 }
@@ -527,14 +548,36 @@ impl App {
             return self.set_hover(None);
         }
 
+        if self.fullscreen != FullscreenView::None {
+            let hover_changed = self.set_hover(None);
+            if self.fullscreen == FullscreenView::Heatmap
+                && matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left))
+            {
+                let today = timestamp::today_in(self.config.timezone);
+                let content_area = dashboard::fullscreen_content_area(terminal_area);
+                if let Some(date) = heatmap::date_at(content_area, today, mouse.column, mouse.row) {
+                    if self.heatmap_selected_date != Some(date) {
+                        self.heatmap_selected_date = Some(date);
+                        return true;
+                    }
+                }
+            }
+            return hover_changed;
+        }
+
+        let budget_visible = budget_bar::has_active_budget(&self.config.budget, self.scope);
         let hover_changed = self.set_hover(dashboard::hover_target(terminal_area, self, mouse));
-        let action_changed =
-            match dashboard::mouse_action(terminal_area, self.card_visibility, mouse) {
-                Some(MouseAction::SelectScope(scope)) => self.select_scope(scope),
-                Some(MouseAction::ScrollUp) => self.scroll_up(MOUSE_SCROLL_ROWS),
-                Some(MouseAction::ScrollDown) => self.scroll_down(MOUSE_SCROLL_ROWS),
-                None => false,
-            };
+        let action_changed = match dashboard::mouse_action(
+            terminal_area,
+            self.card_visibility,
+            budget_visible,
+            mouse,
+        ) {
+            Some(MouseAction::SelectScope(scope)) => self.select_scope(scope),
+            Some(MouseAction::ScrollUp) => self.scroll_up(MOUSE_SCROLL_ROWS),
+            Some(MouseAction::ScrollDown) => self.scroll_down(MOUSE_SCROLL_ROWS),
+            None => false,
+        };
         hover_changed || action_changed
     }
 
@@ -623,7 +666,7 @@ impl App {
     }
 
     #[allow(clippy::too_many_lines)]
-    fn handle_key(&mut self, key: KeyEvent) -> bool {
+    fn handle_key(&mut self, key: KeyEvent, terminal_area: Rect) -> bool {
         // Settings overlay takes priority
         if self.show_settings {
             return self.handle_settings_key(key);
@@ -671,6 +714,33 @@ impl App {
                         FullscreenView::SpikeChart
                     };
                     true
+                }
+                KeyCode::Char('i') => {
+                    self.fullscreen = if self.fullscreen == FullscreenView::ActivityProfile {
+                        FullscreenView::None
+                    } else {
+                        self.recompute_activity_profile();
+                        FullscreenView::ActivityProfile
+                    };
+                    true
+                }
+                KeyCode::Char('h') | KeyCode::Left
+                    if self.fullscreen == FullscreenView::Heatmap =>
+                {
+                    self.move_heatmap_cursor(-7, terminal_area)
+                }
+                KeyCode::Char('l') | KeyCode::Right
+                    if self.fullscreen == FullscreenView::Heatmap =>
+                {
+                    self.move_heatmap_cursor(7, terminal_area)
+                }
+                KeyCode::Char('k') | KeyCode::Up if self.fullscreen == FullscreenView::Heatmap => {
+                    self.move_heatmap_cursor(-1, terminal_area)
+                }
+                KeyCode::Char('j') | KeyCode::Down
+                    if self.fullscreen == FullscreenView::Heatmap =>
+                {
+                    self.move_heatmap_cursor(1, terminal_area)
                 }
                 _ => false,
             };
@@ -754,6 +824,11 @@ impl App {
             KeyCode::Char('v') => {
                 self.recompute_spike_chart();
                 self.fullscreen = FullscreenView::SpikeChart;
+                true
+            }
+            KeyCode::Char('i') => {
+                self.recompute_activity_profile();
+                self.fullscreen = FullscreenView::ActivityProfile;
                 true
             }
             KeyCode::Char('j') | KeyCode::Down => self.scroll_down(1),
@@ -1383,6 +1458,7 @@ impl App {
 
         self.burn_rate = pacemaker::compute_burn_rate(&self.cached_records);
         self.today_active_pace = pacemaker::compute_today_active_pace(&self.cached_records, tz);
+        self.active_session_count = count_active_sessions_at(&self.cached_records, Utc::now());
     }
 
     /// Resolve the time-horizon cost scale for `scope`.
@@ -1519,23 +1595,75 @@ impl App {
             FullscreenView::None => {}
             FullscreenView::Heatmap => self.recompute_heatmap(),
             FullscreenView::SpikeChart => self.recompute_spike_chart(),
+            FullscreenView::ActivityProfile => self.recompute_activity_profile(),
         }
         self.dirty |= self.fullscreen != FullscreenView::None;
     }
 
+    fn move_heatmap_cursor(&mut self, delta_days: i64, terminal_area: Rect) -> bool {
+        let today = timestamp::today_in(self.config.timezone);
+        let content_area = dashboard::fullscreen_content_area(terminal_area);
+        let (min_date, max_date) = heatmap::grid_bounds(content_area, today);
+        let current = self
+            .heatmap_selected_date
+            .unwrap_or_else(|| heatmap::default_selected_date(&self.heatmap_data, today))
+            .clamp(min_date, max_date);
+        let next = heatmap::move_cursor(current, delta_days, min_date, max_date);
+        if self.heatmap_selected_date == Some(next) {
+            false
+        } else {
+            self.heatmap_selected_date = Some(next);
+            true
+        }
+    }
+
     fn recompute_heatmap(&mut self) {
         let tz = self.config.timezone;
-        let since = timestamp::today_in(tz) - Duration::days(365);
+        let today = timestamp::today_in(tz);
+        let since = today - Duration::days(365);
         match cache::Cache::open_read_only_with_busy_timeout(TUI_CACHE_BUSY_TIMEOUT).and_then(
             |cache| cache.load_entries_filtered(Some(since), None, &self.config.providers),
         ) {
-            Ok(records) => {
+            Ok(mut records) => {
+                if !self.no_cost {
+                    if let Some(engine) = self.pricing.as_ref() {
+                        engine.apply_costs(&mut records);
+                    }
+                }
                 self.heatmap_data = heatmap::build_heatmap_data_in(&records, tz);
+                if self.heatmap_selected_date.is_none() {
+                    self.heatmap_selected_date =
+                        Some(heatmap::default_selected_date(&self.heatmap_data, today));
+                }
             }
             Err(error) => {
                 self.heatmap_data.clear();
                 self.last_warning = Some((
                     format!("Contribution history unavailable: {error}"),
+                    Instant::now(),
+                ));
+            }
+        }
+    }
+
+    fn recompute_activity_profile(&mut self) {
+        let tz = self.config.timezone;
+        let since = timestamp::today_in(tz) - Duration::days(365);
+        match cache::Cache::open_read_only_with_busy_timeout(TUI_CACHE_BUSY_TIMEOUT).and_then(
+            |cache| cache.load_entries_filtered(Some(since), None, &self.config.providers),
+        ) {
+            Ok(mut records) => {
+                if !self.no_cost {
+                    if let Some(engine) = self.pricing.as_ref() {
+                        engine.apply_costs(&mut records);
+                    }
+                }
+                self.activity_profile = Some(ActivityProfileData::from_records_in(&records, tz));
+            }
+            Err(error) => {
+                self.activity_profile = None;
+                self.last_warning = Some((
+                    format!("Activity profile unavailable: {error}"),
                     Instant::now(),
                 ));
             }
@@ -1555,6 +1683,26 @@ impl App {
 }
 
 // ── Helpers ───────────────────────────────────────────────────────────────
+
+/// Count distinct non-empty session IDs with activity within the last 10 minutes of `now`.
+#[must_use]
+pub(crate) fn count_active_sessions_at(records: &[Record], now: DateTime<Utc>) -> usize {
+    let start = now - Duration::minutes(ACTIVE_SESSION_WINDOW_MINUTES);
+    let mut sessions = HashSet::new();
+    for record in records {
+        if record.timestamp >= start && record.timestamp <= now {
+            if let Some(sid) = record
+                .session_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                sessions.insert(sid);
+            }
+        }
+    }
+    sessions.len()
+}
 
 fn matches_model_filter(m: &ModelUsage, filter_lower: &str) -> bool {
     m.model.to_lowercase().contains(filter_lower)
@@ -1954,6 +2102,7 @@ mod tests {
             }),
             burn_rate: pacemaker::BurnRate::default(),
             today_active_pace: pacemaker::BurnRate::default(),
+            active_session_count: 0,
             card_visibility: SummaryCardVisibility::default(),
             detail_models: Vec::new(),
             detail_total_cost: 0.0,
@@ -1978,7 +2127,9 @@ mod tests {
             last_warning: None,
             fullscreen: FullscreenView::None,
             heatmap_data: Vec::new(),
+            heatmap_selected_date: None,
             spike_data: None,
+            activity_profile: None,
             show_settings: false,
             config_only: false,
             settings_state: SettingsState::new(&cfg),
@@ -2021,5 +2172,208 @@ mod tests {
                 daily_budget: None,
             }
         );
+        assert_eq!(app.active_session_count, 1);
+    }
+
+    fn make_test_app(cfg: Config, records: Vec<Record>) -> App {
+        App {
+            scope: Scope::Today,
+            group_by: GroupBy::ModelClient,
+            show_history: false,
+            show_sessions: false,
+            cards: std::array::from_fn(|i| CardData {
+                label: Scope::ALL[i].label(),
+                cost: 0.0,
+                tokens: 0,
+                sparkline: Vec::new(),
+                trend: 0,
+            }),
+            burn_rate: pacemaker::BurnRate::default(),
+            today_active_pace: pacemaker::BurnRate::default(),
+            active_session_count: 0,
+            card_visibility: SummaryCardVisibility::default(),
+            detail_models: Vec::new(),
+            detail_total_cost: 0.0,
+            detail_total_tokens: 0,
+            detail_total_requests: 0,
+            detail_total_input: 0,
+            detail_total_output: 0,
+            detail_total_cache_read: 0,
+            detail_total_cache_write: 0,
+            detail_total_thinking: 0,
+            history_summaries: Vec::new(),
+            detail_sessions: Vec::new(),
+            scroll_offset: 0,
+            should_quit: false,
+            show_help: false,
+            filter_active: false,
+            filter_text: String::new(),
+            applied_filter: String::new(),
+            sort_order: SortOrder::CostDesc,
+            highlight_map: HashMap::new(),
+            hovered: None,
+            last_warning: None,
+            fullscreen: FullscreenView::None,
+            heatmap_data: Vec::new(),
+            heatmap_selected_date: None,
+            spike_data: None,
+            activity_profile: None,
+            show_settings: false,
+            config_only: false,
+            settings_state: SettingsState::new(&cfg),
+            dirty: false,
+            config: cfg.clone(),
+            pricing: None,
+            registry: SourceSet::new(),
+            no_cost: false,
+            cached_records: records,
+            prev_models: Vec::new(),
+            initial_load_done: true,
+            all_time_base_cost: 0.0,
+            all_time_base_tokens: 0,
+            all_time_base_sparkline: Vec::new(),
+            all_time_base_start_week: None,
+            all_time_base_models: Vec::new(),
+            all_time_base_weekly: Vec::new(),
+            all_time_base_first_date: None,
+            all_time_elapsed_days: 1,
+            read_cache: None,
+            last_data_version: None,
+            last_today: timestamp::today_in(cfg.timezone),
+        }
+    }
+
+    #[test]
+    fn count_active_sessions_counts_distinct_non_empty_within_10_minutes() {
+        let now = Utc::now();
+        let make = |mins_ago: i64, sid: Option<&str>| Record {
+            timestamp: now - Duration::minutes(mins_ago),
+            provider: std::borrow::Cow::Borrowed("claude-code"),
+            model: Some("claude-sonnet-4-6".to_string()),
+            input_tokens: 10,
+            output_tokens: 5,
+            cache_read_tokens: 0,
+            cache_creation_tokens: 0,
+            thinking_tokens: 0,
+            cost_usd: Some(0.01),
+            message_id: None,
+            request_id: None,
+            session_id: sid.map(str::to_string),
+        };
+        let records = vec![
+            make(1, Some("s1")),
+            make(3, Some("s1")), // duplicate session
+            make(9, Some("s2")),
+            make(11, Some("s-old")), // outside 10-minute window
+            make(2, None),
+            make(2, Some("   ")),
+        ];
+        assert_eq!(count_active_sessions_at(&records, now), 2);
+    }
+
+    #[test]
+    fn heatmap_cursor_keys_and_mouse_click_update_selection() {
+        use crossterm::event::KeyModifiers;
+
+        let mut app = make_test_app(Config::default(), Vec::new());
+        let today = timestamp::today_in(app.config.timezone);
+        app.fullscreen = FullscreenView::Heatmap;
+        app.heatmap_selected_date = Some(today);
+        let term_area = Rect::new(0, 0, 120, 24);
+
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        assert!(app.handle_key(key(KeyCode::Char('k')), term_area));
+        assert_eq!(app.heatmap_selected_date, Some(today - Duration::days(1)));
+
+        assert!(app.handle_key(key(KeyCode::Char('h')), term_area));
+        assert_eq!(app.heatmap_selected_date, Some(today - Duration::days(8)));
+
+        assert!(app.handle_key(key(KeyCode::Right), term_area));
+        assert_eq!(app.heatmap_selected_date, Some(today - Duration::days(1)));
+
+        assert!(app.handle_key(key(KeyCode::Down), term_area));
+        assert_eq!(app.heatmap_selected_date, Some(today));
+
+        // Clicking the top-left grid cell selects display_start
+        let content_area = dashboard::fullscreen_content_area(term_area);
+        let grid = heatmap::grid_geometry(content_area, today).expect("grid fits");
+        let click = MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: grid.inner.x + 4,
+            row: grid.inner.y + 1,
+            modifiers: KeyModifiers::NONE,
+        };
+        assert!(app.handle_mouse(click, term_area));
+        assert_eq!(app.heatmap_selected_date, Some(grid.display_start));
+    }
+
+    #[test]
+    fn activity_profile_key_toggles_and_esc_closes() {
+        use crossterm::event::KeyModifiers;
+
+        let mut app = make_test_app(Config::default(), Vec::new());
+        let area = Rect::new(0, 0, 100, 30);
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+
+        assert!(app.handle_key(key(KeyCode::Char('i')), area));
+        assert_eq!(app.fullscreen, FullscreenView::ActivityProfile);
+
+        // Pressing 'i' again closes it
+        assert!(app.handle_key(key(KeyCode::Char('i')), area));
+        assert_eq!(app.fullscreen, FullscreenView::None);
+
+        // Open again and close with Esc
+        assert!(app.handle_key(key(KeyCode::Char('i')), area));
+        assert_eq!(app.fullscreen, FullscreenView::ActivityProfile);
+        assert!(app.handle_key(key(KeyCode::Esc), area));
+        assert_eq!(app.fullscreen, FullscreenView::None);
+    }
+
+    #[test]
+    fn dashboard_renders_header_active_pulse_and_budget_strip() {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+
+        let mut cfg = Config::default();
+        cfg.budget.daily = Some(20.0);
+        let mut app = make_test_app(cfg, Vec::new());
+        app.cards[0].cost = 10.0;
+        app.active_session_count = 2;
+
+        let backend = TestBackend::new(140, 24);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| dashboard::render(frame, &app))
+            .unwrap();
+
+        let rendered: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(ratatui::buffer::Cell::symbol)
+            .collect();
+        assert!(rendered.contains("● 2 active"));
+        assert!(rendered.contains("Daily budget"));
+        assert!(rendered.contains("50.0%"));
+        assert!(rendered.contains("$10.00 / $20.00"));
+        assert!(rendered.contains("i profile"));
+
+        // Verify heatmap status bar hints and help overlay also include cursor & profile hints
+        app.fullscreen = FullscreenView::Heatmap;
+        app.show_help = true;
+        terminal
+            .draw(|frame| dashboard::render(frame, &app))
+            .unwrap();
+        let heatmap_rendered: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(ratatui::buffer::Cell::symbol)
+            .collect();
+        assert!(heatmap_rendered.contains("h/j/k/l move"));
+        assert!(heatmap_rendered.contains("click select"));
+        assert!(heatmap_rendered.contains("Open 24×7 activity profile"));
     }
 }

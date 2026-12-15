@@ -51,8 +51,8 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
 
     let sort_label = format!("sort:{}", app.sort_order.label());
     let group_label = format!("group:{}", app.group_by.label());
-    let bindings: Vec<(&str, &str)> = if app.fullscreen == FullscreenView::None {
-        vec![
+    let bindings: Vec<(&str, &str)> = match app.fullscreen {
+        FullscreenView::None => vec![
             ("t/w/m/a", "scope"),
             ("T/W/M/A", "cards"),
             ("g", &group_label),
@@ -60,21 +60,32 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
             ("e", "sessions"),
             ("c", "calendar"),
             ("v", "spikes"),
+            ("i", "profile"),
             ("s", &sort_label),
             ("/", "filter"),
             ("j/k", "scroll"),
             ("S", "settings"),
             ("?", "help"),
             ("q", "quit"),
-        ]
-    } else {
-        vec![
+        ],
+        FullscreenView::Heatmap => vec![
+            ("h/j/k/l", "move"),
+            ("click", "select"),
             ("c", "calendar"),
             ("v", "spikes"),
+            ("i", "profile"),
             ("Esc", "dashboard"),
             ("?", "help"),
             ("q", "quit"),
-        ]
+        ],
+        FullscreenView::SpikeChart | FullscreenView::ActivityProfile => vec![
+            ("c", "calendar"),
+            ("v", "spikes"),
+            ("i", "profile"),
+            ("Esc", "dashboard"),
+            ("?", "help"),
+            ("q", "quit"),
+        ],
     };
 
     for (i, (key, desc)) in bindings.iter().enumerate() {

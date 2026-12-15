@@ -2,13 +2,14 @@ use std::collections::{BTreeMap, HashMap};
 
 use chrono::{Datelike, Duration, NaiveDate, Utc};
 use ratatui::layout::Rect;
-use ratatui::style::{Color, Style};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph};
 use ratatui::Frame;
 
+use super::{intensity_level, provider_name};
 use crate::config::{TimezoneMode, TuiTheme};
-use crate::display;
+use crate::render::{format_cost, format_tokens_short};
 use crate::timestamp;
 use crate::tui::theme;
 use crate::types::Record;
@@ -17,17 +18,123 @@ const LABEL_WIDTH: u16 = 4;
 const WEEKS_IN_YEAR: usize = 53;
 
 /// Aggregated usage for one day in the contribution grid.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct HeatmapDay {
     pub date: NaiveDate,
     pub total_tokens: u64,
+    pub total_cost: f64,
+    pub request_count: u64,
     pub dominant_provider: String,
 }
 
-#[derive(Default)]
+/// Streak and summary metrics derived from daily heatmap contributions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeatmapSummary {
+    pub current_streak_days: u32,
+    pub longest_streak_days: u32,
+    pub active_days: usize,
+    pub busiest_day: Option<(NaiveDate, u64)>,
+}
+
+/// Computed layout metrics shared between rendering, mouse hit-testing, and cursor clamping.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HeatmapGrid {
+    pub inner: Rect,
+    pub cell_width: u16,
+    pub visible_weeks: usize,
+    pub display_start: NaiveDate,
+    pub today: NaiveDate,
+}
+
+#[derive(Debug, Clone, Default)]
 struct DayAccumulator {
     total_tokens: u64,
+    total_cost: f64,
+    request_count: u64,
     provider_tokens: BTreeMap<String, u64>,
+}
+
+/// Pre-aggregated daily accumulator map for fast incremental heatmap merging.
+#[derive(Debug, Clone, Default)]
+pub struct HeatmapBase {
+    days: BTreeMap<NaiveDate, DayAccumulator>,
+}
+
+impl HeatmapBase {
+    /// Aggregate records in `tz`, keeping only records with local date `>= min_date` when given.
+    #[must_use]
+    pub fn from_records_in(
+        records: &[Record],
+        tz: TimezoneMode,
+        min_date: Option<NaiveDate>,
+    ) -> Self {
+        let mut base = Self::default();
+        base.fold_records_in(records, tz, min_date);
+        base
+    }
+
+    fn fold_records_in(
+        &mut self,
+        records: &[Record],
+        tz: TimezoneMode,
+        min_date: Option<NaiveDate>,
+    ) {
+        for record in records {
+            let tokens = record.total_tokens();
+            if tokens == 0 {
+                continue;
+            }
+            let date = timestamp::date_for(record.timestamp, tz);
+            if min_date.is_some_and(|min| date < min) {
+                continue;
+            }
+            let provider = provider_name(record);
+            let day = self.days.entry(date).or_default();
+            day.total_tokens = day.total_tokens.saturating_add(tokens);
+            day.total_cost += record.cost_usd.unwrap_or(0.0);
+            day.request_count = day.request_count.saturating_add(1);
+            let entry = day.provider_tokens.entry(provider).or_default();
+            *entry = entry.saturating_add(tokens);
+        }
+    }
+
+    /// Merge `recent` records onto this historical base and return sorted `HeatmapDay` rows.
+    #[must_use]
+    pub fn merge_records_in(
+        &self,
+        recent: &[Record],
+        tz: TimezoneMode,
+        min_date: Option<NaiveDate>,
+    ) -> Vec<HeatmapDay> {
+        let mut combined = self.clone();
+        combined.fold_records_in(recent, tz, min_date);
+        combined.finalize()
+    }
+
+    #[must_use]
+    fn finalize(self) -> Vec<HeatmapDay> {
+        self.days
+            .into_iter()
+            .map(|(date, day)| {
+                let dominant_provider = day
+                    .provider_tokens
+                    .into_iter()
+                    .max_by(|(provider_a, tokens_a), (provider_b, tokens_b)| {
+                        tokens_a
+                            .cmp(tokens_b)
+                            .then_with(|| provider_b.cmp(provider_a))
+                    })
+                    .map_or_else(|| "Other".to_string(), |(provider, _)| provider);
+                HeatmapDay {
+                    date,
+                    total_tokens: day.total_tokens,
+                    total_cost: day.total_cost,
+                    request_count: day.request_count,
+                    dominant_provider,
+                }
+            })
+            .collect()
+    }
 }
 
 /// Aggregate records into chronological per-day contributions (UTC).
@@ -38,62 +145,190 @@ pub fn build_heatmap_data(records: &[Record]) -> Vec<HeatmapDay> {
 }
 
 /// Aggregate records into chronological per-day contributions in `tz`.
+#[cfg_attr(not(test), allow(dead_code))]
 #[must_use]
 pub fn build_heatmap_data_in(records: &[Record], tz: TimezoneMode) -> Vec<HeatmapDay> {
-    let mut days: BTreeMap<NaiveDate, DayAccumulator> = BTreeMap::new();
-
-    for record in records {
-        let tokens = record.total_tokens();
-        if tokens == 0 {
-            continue;
-        }
-
-        let provider = provider_name(record);
-        let day = days
-            .entry(timestamp::date_for(record.timestamp, tz))
-            .or_default();
-        day.total_tokens = day.total_tokens.saturating_add(tokens);
-        let entry = day.provider_tokens.entry(provider).or_default();
-        *entry = entry.saturating_add(tokens);
-    }
-
-    days.into_iter()
-        .map(|(date, day)| {
-            let dominant_provider = day
-                .provider_tokens
-                .into_iter()
-                .max_by(|(provider_a, tokens_a), (provider_b, tokens_b)| {
-                    tokens_a
-                        .cmp(tokens_b)
-                        .then_with(|| provider_b.cmp(provider_a))
-                })
-                .map_or_else(|| "Other".to_string(), |(provider, _)| provider);
-            HeatmapDay {
-                date,
-                total_tokens: day.total_tokens,
-                dominant_provider,
-            }
-        })
-        .collect()
+    HeatmapBase::from_records_in(records, tz, None).finalize()
 }
 
-fn provider_name(record: &Record) -> String {
-    let provider = display::infer_api_provider(record.model.as_deref().unwrap_or(""));
-    if provider.is_empty() {
-        "Other".to_string()
-    } else {
-        provider.to_string()
+/// Compute streak lengths, active day count, and busiest day up to `today`.
+///
+/// Current streak counts consecutive active days ending on `today`, or ending
+/// on `today - 1 day` if `today` has no recorded activity yet.
+#[must_use]
+pub fn summarize_heatmap(data: &[HeatmapDay], today: NaiveDate) -> HeatmapSummary {
+    let mut active: BTreeMap<NaiveDate, u64> = BTreeMap::new();
+    for day in data {
+        if day.total_tokens > 0 && day.date <= today {
+            let entry = active.entry(day.date).or_default();
+            *entry = entry.saturating_add(day.total_tokens);
+        }
     }
+
+    let active_days = active.len();
+    let busiest_day = active
+        .iter()
+        .max_by(|(date_a, tokens_a), (date_b, tokens_b)| {
+            tokens_a.cmp(tokens_b).then_with(|| date_a.cmp(date_b))
+        })
+        .map(|(&date, &tokens)| (date, tokens));
+
+    let mut longest_streak_days = 0_u32;
+    let mut run = 0_u32;
+    let mut prev_date: Option<NaiveDate> = None;
+    for &date in active.keys() {
+        if prev_date.is_some_and(|prev| prev + Duration::days(1) == date) {
+            run = run.saturating_add(1);
+        } else {
+            run = 1;
+        }
+        longest_streak_days = longest_streak_days.max(run);
+        prev_date = Some(date);
+    }
+
+    let mut current_streak_days = 0_u32;
+    let anchor = if active.contains_key(&today) {
+        Some(today)
+    } else {
+        let yesterday = today - Duration::days(1);
+        active.contains_key(&yesterday).then_some(yesterday)
+    };
+    if let Some(mut cursor) = anchor {
+        while active.contains_key(&cursor) {
+            current_streak_days = current_streak_days.saturating_add(1);
+            cursor -= Duration::days(1);
+        }
+    }
+
+    HeatmapSummary {
+        current_streak_days,
+        longest_streak_days,
+        active_days,
+        busiest_day,
+    }
+}
+
+/// Pick the default selected date: the latest active day on or before `today`, or `today`.
+#[must_use]
+pub fn default_selected_date(data: &[HeatmapDay], today: NaiveDate) -> NaiveDate {
+    data.iter()
+        .filter(|day| day.total_tokens > 0 && day.date <= today)
+        .map(|day| day.date)
+        .max()
+        .unwrap_or(today)
+}
+
+/// Compute the visible grid geometry for `area` and `today`, or `None` if too small.
+#[must_use]
+pub fn grid_geometry(area: Rect, today: NaiveDate) -> Option<HeatmapGrid> {
+    let block = Block::default().borders(Borders::ALL);
+    let inner = block.inner(area);
+
+    if inner.width < 18 || inner.height < 8 {
+        return None;
+    }
+
+    let available_width = inner.width.saturating_sub(LABEL_WIDTH);
+    let cell_width = u16::from(available_width >= (WEEKS_IN_YEAR as u16 * 2)) + 1;
+    let visible_weeks = ((available_width / cell_width) as usize).min(WEEKS_IN_YEAR);
+    if visible_weeks == 0 {
+        return None;
+    }
+
+    let current_monday = monday_of_week(today);
+    let display_start = current_monday - Duration::weeks((visible_weeks - 1) as i64);
+
+    Some(HeatmapGrid {
+        inner,
+        cell_width,
+        visible_weeks,
+        display_start,
+        today,
+    })
+}
+
+/// Return the Monday that begins the full 53-week grid ending `today`.
+#[must_use]
+pub fn full_year_start(today: NaiveDate) -> NaiveDate {
+    monday_of_week(today) - Duration::weeks((WEEKS_IN_YEAR - 1) as i64)
+}
+
+/// Return the `(min_date, max_date)` bounds of the rendered heatmap grid.
+///
+/// Falls back to the full 53-week range ending `today` when `area` is too small.
+#[must_use]
+pub fn grid_bounds(area: Rect, today: NaiveDate) -> (NaiveDate, NaiveDate) {
+    grid_geometry(area, today).map_or_else(
+        || (full_year_start(today), today),
+        |grid| (grid.display_start, grid.today),
+    )
+}
+
+/// Move a heatmap cursor date by `delta_days` within `[min_date, max_date]`.
+///
+/// Horizontal week steps (`|delta_days| == 7`) stay put when the target week
+/// column falls outside `[min_date, max_date]` so the cursor does not jump weekdays.
+#[must_use]
+pub fn move_cursor(
+    current: NaiveDate,
+    delta_days: i64,
+    min_date: NaiveDate,
+    max_date: NaiveDate,
+) -> NaiveDate {
+    let candidate = current + Duration::days(delta_days);
+    if delta_days.abs() == 7 {
+        if candidate < min_date || candidate > max_date {
+            current.clamp(min_date, max_date)
+        } else {
+            candidate
+        }
+    } else {
+        candidate.clamp(min_date, max_date)
+    }
+}
+
+/// Map a terminal cell `(col, row)` inside `area` to the corresponding heatmap date.
+#[must_use]
+pub fn date_at(area: Rect, today: NaiveDate, col: u16, row: u16) -> Option<NaiveDate> {
+    let grid = grid_geometry(area, today)?;
+    let grid_top = grid.inner.y.saturating_add(1);
+    let grid_bottom = grid_top.saturating_add(7);
+    if row < grid_top || row >= grid_bottom {
+        return None;
+    }
+
+    let grid_left = grid.inner.x.saturating_add(LABEL_WIDTH);
+    if col < grid_left {
+        return None;
+    }
+
+    let rel_col = col - grid_left;
+    let week = usize::from(rel_col / grid.cell_width);
+    if week >= grid.visible_weeks {
+        return None;
+    }
+
+    let day_index = usize::from(row - grid_top);
+    let cell_date =
+        grid.display_start + Duration::weeks(week as i64) + Duration::days(day_index as i64);
+    (cell_date <= grid.today).then_some(cell_date)
 }
 
 /// Render a responsive contribution heatmap for the twelve months ending today (UTC).
 #[cfg_attr(not(test), allow(dead_code))]
 pub fn render(frame: &mut Frame, area: Rect, data: &[HeatmapDay]) {
-    render_in(frame, area, data, Utc::now().date_naive());
+    render_in(frame, area, data, Utc::now().date_naive(), None, false);
 }
 
 /// Render a responsive contribution heatmap for the twelve months ending `today`.
-pub fn render_in(frame: &mut Frame, area: Rect, data: &[HeatmapDay], today: NaiveDate) {
+pub fn render_in(
+    frame: &mut Frame,
+    area: Rect,
+    data: &[HeatmapDay],
+    today: NaiveDate,
+    selected_date: Option<NaiveDate>,
+    no_cost: bool,
+) {
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(theme::border())
@@ -105,77 +340,255 @@ pub fn render_in(frame: &mut Frame, area: Rect, data: &[HeatmapDay], today: Naiv
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
-    if inner.width < 18 || inner.height < 8 {
+    let Some(grid) = grid_geometry(area, today) else {
         render_message(frame, inner, "Terminal too small for contribution heatmap");
         return;
-    }
+    };
     if data.is_empty() {
         render_message(frame, inner, "No usage data for the last 12 months");
         return;
     }
 
-    let available_width = inner.width.saturating_sub(LABEL_WIDTH);
-    let cell_width = u16::from(available_width >= (WEEKS_IN_YEAR as u16 * 2));
-    let cell_width = cell_width + 1;
-    let visible_weeks = ((available_width / cell_width) as usize).min(WEEKS_IN_YEAR);
-    if visible_weeks == 0 {
-        render_message(frame, inner, "Terminal too small for contribution heatmap");
-        return;
-    }
-
-    let current_monday = monday_of_week(today);
-    let display_start = current_monday - Duration::weeks((visible_weeks - 1) as i64);
     let day_map: HashMap<NaiveDate, &HeatmapDay> = data.iter().map(|day| (day.date, day)).collect();
     let max_tokens = data
         .iter()
-        .filter(|day| day.date >= display_start && day.date <= today)
+        .filter(|day| day.date >= grid.display_start && day.date <= today)
         .map(|day| day.total_tokens)
         .max()
         .unwrap_or(0);
+    let active_cursor = selected_date
+        .unwrap_or_else(|| default_selected_date(data, today))
+        .clamp(grid.display_start, today);
 
-    let month_labels = build_month_labels(display_start, visible_weeks, cell_width as usize);
+    let month_labels = build_month_labels(
+        grid.display_start,
+        grid.visible_weeks,
+        grid.cell_width as usize,
+    );
     frame.render_widget(
         Line::from(vec![
             Span::raw(" ".repeat(LABEL_WIDTH as usize)),
             Span::styled(month_labels, theme::text_dim()),
         ]),
-        Rect::new(inner.x, inner.y, inner.width, 1),
+        Rect::new(grid.inner.x, grid.inner.y, grid.inner.width, 1),
     );
 
     let labels = ["Mon", "", "Wed", "", "Fri", "", ""];
     for (day_index, label) in labels.iter().enumerate() {
-        let mut spans = Vec::with_capacity(visible_weeks + 1);
+        let mut spans = Vec::with_capacity(grid.visible_weeks + 1);
         spans.push(Span::styled(
             format!("{label:<width$}", width = LABEL_WIDTH as usize),
             theme::text_dim(),
         ));
 
-        for week in 0..visible_weeks {
-            let cell_date =
-                display_start + Duration::weeks(week as i64) + Duration::days(day_index as i64);
-            if cell_date > today {
-                spans.push(Span::raw(" ".repeat(cell_width as usize)));
-            } else if let Some(day) = day_map.get(&cell_date) {
-                let level = intensity_level(day.total_tokens, max_tokens);
-                let color = intensity_color(theme::provider_color(&day.dominant_provider), level);
-                spans.push(Span::styled(
-                    "█".repeat(cell_width as usize),
-                    Style::default().fg(color),
-                ));
-            } else {
-                let empty = if cell_width == 1 { "·" } else { "· " };
-                let empty_color = if theme::current_theme() == TuiTheme::Light {
-                    theme::dim()
-                } else {
-                    theme::border_color()
-                };
-                spans.push(Span::styled(empty, Style::default().fg(empty_color)));
-            }
+        for week in 0..grid.visible_weeks {
+            let cell_date = grid.display_start
+                + Duration::weeks(week as i64)
+                + Duration::days(day_index as i64);
+            spans.push(render_cell_span(
+                cell_date,
+                today,
+                active_cursor,
+                day_map.get(&cell_date).copied(),
+                max_tokens,
+                grid.cell_width,
+            ));
         }
 
         frame.render_widget(
             Line::from(spans),
-            Rect::new(inner.x, inner.y + 1 + day_index as u16, inner.width, 1),
+            Rect::new(
+                grid.inner.x,
+                grid.inner.y + 1 + u16::try_from(day_index).unwrap_or(0),
+                grid.inner.width,
+                1,
+            ),
+        );
+    }
+
+    render_footer(
+        frame,
+        grid.inner,
+        active_cursor,
+        day_map.get(&active_cursor).copied(),
+        &summarize_heatmap(data, today),
+        no_cost,
+    );
+}
+
+fn render_cell_span(
+    cell_date: NaiveDate,
+    today: NaiveDate,
+    active_cursor: NaiveDate,
+    day: Option<&HeatmapDay>,
+    max_tokens: u64,
+    cell_width: u16,
+) -> Span<'static> {
+    if cell_date > today {
+        return Span::raw(" ".repeat(usize::from(cell_width)));
+    }
+    let is_selected = cell_date == active_cursor;
+    if let Some(day) = day {
+        if is_selected {
+            let glyph = if cell_width == 1 { "▣" } else { "▣ " };
+            Span::styled(
+                glyph,
+                Style::default()
+                    .fg(theme::bg())
+                    .bg(theme::fg_bright())
+                    .add_modifier(Modifier::BOLD),
+            )
+        } else {
+            let level = intensity_level(day.total_tokens, max_tokens);
+            let color = intensity_color(theme::provider_color(&day.dominant_provider), level);
+            Span::styled(
+                "█".repeat(usize::from(cell_width)),
+                Style::default().fg(color),
+            )
+        }
+    } else if is_selected {
+        let glyph = if cell_width == 1 { "□" } else { "□ " };
+        Span::styled(
+            glyph,
+            Style::default()
+                .fg(theme::fg_bright())
+                .bg(theme::accent())
+                .add_modifier(Modifier::BOLD),
+        )
+    } else {
+        let empty = if cell_width == 1 { "·" } else { "· " };
+        let empty_color = if theme::current_theme() == TuiTheme::Light {
+            theme::dim()
+        } else {
+            theme::border_color()
+        };
+        Span::styled(empty, Style::default().fg(empty_color))
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn render_footer(
+    frame: &mut Frame,
+    inner: Rect,
+    selected_date: NaiveDate,
+    selected_day: Option<&HeatmapDay>,
+    summary: &HeatmapSummary,
+    no_cost: bool,
+) {
+    let footer_rows = inner.height.saturating_sub(8);
+    if footer_rows == 0 {
+        return;
+    }
+
+    let start_y = if footer_rows >= 3 {
+        inner.y + 9
+    } else {
+        inner.y + 8
+    };
+
+    let compact = inner.width < 88;
+    let sep = if compact { " · " } else { "  ·  " };
+
+    let date_label = selected_date.format("%Y-%m-%d (%a)").to_string();
+    let mut selected_spans = Vec::new();
+    if !compact {
+        selected_spans.push(Span::styled("Selected ", theme::text_dim()));
+    }
+    selected_spans.push(Span::styled(date_label, theme::text_bold()));
+    selected_spans.push(Span::styled(sep, theme::text_dim()));
+
+    if let Some(day) = selected_day {
+        let tok_label = if compact {
+            format!("{} tok", format_tokens_short(day.total_tokens))
+        } else {
+            format!("{} tokens", format_tokens_short(day.total_tokens))
+        };
+        let req_label = if compact || day.request_count == 1 {
+            format!("{} req", day.request_count)
+        } else {
+            format!("{} reqs", day.request_count)
+        };
+        selected_spans.push(Span::styled(tok_label, theme::text()));
+        if !no_cost {
+            selected_spans.push(Span::styled(sep, theme::text_dim()));
+            selected_spans.push(Span::styled(
+                format_cost(day.total_cost),
+                theme::text_bold(),
+            ));
+        }
+        selected_spans.extend([
+            Span::styled(sep, theme::text_dim()),
+            Span::styled(req_label, theme::text()),
+            Span::styled(sep, theme::text_dim()),
+            Span::styled(
+                day.dominant_provider.clone(),
+                Style::default()
+                    .fg(theme::provider_color(&day.dominant_provider))
+                    .bg(theme::bg())
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]);
+    } else {
+        selected_spans.push(Span::styled("No activity", theme::text_dim()));
+    }
+
+    frame.render_widget(
+        Line::from(selected_spans),
+        Rect::new(inner.x, start_y, inner.width, 1),
+    );
+
+    if start_y + 1 < inner.y + inner.height {
+        let cur_label = if compact {
+            format!("{}d cur", summary.current_streak_days)
+        } else {
+            format!("{}d current", summary.current_streak_days)
+        };
+        let longest_label = if compact {
+            format!("{}d max", summary.longest_streak_days)
+        } else {
+            format!("{}d longest", summary.longest_streak_days)
+        };
+        let active_label = if compact {
+            format!("{}d", summary.active_days)
+        } else {
+            format!("{} days", summary.active_days)
+        };
+        let mut streak_spans = vec![
+            Span::styled("Streak ", theme::text_dim()),
+            Span::styled(
+                cur_label,
+                if summary.current_streak_days > 0 {
+                    Style::default()
+                        .fg(theme::green())
+                        .bg(theme::bg())
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    theme::text_dim()
+                },
+            ),
+            Span::styled(" · ", theme::text_dim()),
+            Span::styled(longest_label, theme::text()),
+            Span::styled(format!("{sep}Active "), theme::text_dim()),
+            Span::styled(active_label, theme::text()),
+        ];
+
+        if let Some((busiest_date, busiest_tokens)) = summary.busiest_day {
+            streak_spans.extend([
+                Span::styled(format!("{sep}Busiest "), theme::text_dim()),
+                Span::styled(
+                    format!(
+                        "{} ({})",
+                        busiest_date.format("%Y-%m-%d"),
+                        format_tokens_short(busiest_tokens)
+                    ),
+                    theme::text(),
+                ),
+            ]);
+        }
+
+        frame.render_widget(
+            Line::from(streak_spans),
+            Rect::new(inner.x, start_y + 1, inner.width, 1),
         );
     }
 }
@@ -191,6 +604,7 @@ fn monday_of_week(date: NaiveDate) -> NaiveDate {
 fn build_month_labels(start: NaiveDate, weeks: usize, cell_width: usize) -> String {
     let mut line = vec![b' '; weeks * cell_width];
     let mut previous_month = None;
+    let mut last_written_end = 0_usize;
 
     for week in 0..weeks {
         let date = start + Duration::weeks(week as i64);
@@ -200,23 +614,16 @@ fn build_month_labels(start: NaiveDate, weeks: usize, cell_width: usize) -> Stri
         previous_month = Some(date.month());
         let label = date.format("%b").to_string();
         let offset = week * cell_width;
-        for (index, byte) in label.bytes().enumerate() {
-            if let Some(slot) = line.get_mut(offset + index) {
-                *slot = byte;
-            }
+        if offset < last_written_end || offset + label.len() > line.len() {
+            continue;
         }
+        for (index, byte) in label.bytes().enumerate() {
+            line[offset + index] = byte;
+        }
+        last_written_end = offset + label.len() + 1;
     }
 
     String::from_utf8(line).unwrap_or_default()
-}
-
-fn intensity_level(tokens: u64, max_tokens: u64) -> u8 {
-    if tokens == 0 || max_tokens == 0 {
-        return 0;
-    }
-    #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
-    let level = ((tokens as f64 / max_tokens as f64).sqrt() * 4.0).ceil() as u8;
-    level.clamp(1, 4)
 }
 
 fn intensity_color(color: Color, level: u8) -> Color {
@@ -254,7 +661,7 @@ mod tests {
 
     use super::*;
 
-    fn record(day: u32, model: &str, input: u64, output: u64) -> Record {
+    fn record(day: u32, model: &str, input: u64, output: u64, cost: Option<f64>) -> Record {
         Record {
             timestamp: Utc.with_ymd_and_hms(2026, 7, day, 12, 0, 0).unwrap(),
             provider: Cow::Borrowed("test"),
@@ -265,19 +672,29 @@ mod tests {
             cache_creation_tokens: 0,
             cache_creation_1h_tokens: 0,
             thinking_tokens: 0,
-            cost_usd: None,
+            cost_usd: cost,
             message_id: None,
             request_id: None,
             session_id: None,
         }
     }
 
+    fn day(y: i32, m: u32, d: u32, tokens: u64, cost: f64, reqs: u64) -> HeatmapDay {
+        HeatmapDay {
+            date: NaiveDate::from_ymd_opt(y, m, d).unwrap(),
+            total_tokens: tokens,
+            total_cost: cost,
+            request_count: reqs,
+            dominant_provider: "Anthropic".to_string(),
+        }
+    }
+
     #[test]
-    fn aggregates_days_and_selects_dominant_provider() {
+    fn aggregates_days_costs_requests_and_dominant_provider() {
         let records = vec![
-            record(2, "claude-opus-5", 100, 50),
-            record(2, "gpt-5", 400, 50),
-            record(1, "gemini-2.5-flash", 40, 10),
+            record(2, "claude-opus-5", 100, 50, Some(0.25)),
+            record(2, "gpt-5", 400, 50, Some(0.75)),
+            record(1, "gemini-2.5-flash", 40, 10, Some(0.05)),
         ];
 
         let days = build_heatmap_data(&records);
@@ -285,9 +702,174 @@ mod tests {
         assert_eq!(days.len(), 2);
         assert_eq!(days[0].date, NaiveDate::from_ymd_opt(2026, 7, 1).unwrap());
         assert_eq!(days[0].total_tokens, 50);
+        assert!((days[0].total_cost - 0.05).abs() < 1e-9);
+        assert_eq!(days[0].request_count, 1);
         assert_eq!(days[0].dominant_provider, "Google");
+
         assert_eq!(days[1].total_tokens, 600);
+        assert!((days[1].total_cost - 1.00).abs() < 1e-9);
+        assert_eq!(days[1].request_count, 2);
         assert_eq!(days[1].dominant_provider, "OpenAI");
+    }
+
+    #[test]
+    fn summarize_heatmap_computes_streaks_active_days_and_busiest() {
+        let today = NaiveDate::from_ymd_opt(2026, 7, 10).unwrap();
+        let data = vec![
+            day(2026, 7, 1, 100, 0.1, 1),
+            day(2026, 7, 2, 200, 0.2, 2),
+            day(2026, 7, 3, 500, 0.5, 3),
+            day(2026, 7, 4, 150, 0.1, 1),
+            // gap on 5, 6, 7
+            day(2026, 7, 8, 300, 0.3, 2),
+            day(2026, 7, 9, 400, 0.4, 2),
+            day(2026, 7, 10, 250, 0.2, 1),
+        ];
+
+        let summary = summarize_heatmap(&data, today);
+        assert_eq!(summary.current_streak_days, 3);
+        assert_eq!(summary.longest_streak_days, 4);
+        assert_eq!(summary.active_days, 7);
+        assert_eq!(
+            summary.busiest_day,
+            Some((NaiveDate::from_ymd_opt(2026, 7, 3).unwrap(), 500))
+        );
+    }
+
+    #[test]
+    fn summarize_heatmap_keeps_streak_alive_when_active_yesterday_only() {
+        let today = NaiveDate::from_ymd_opt(2026, 7, 10).unwrap();
+        let data = vec![day(2026, 7, 8, 100, 0.1, 1), day(2026, 7, 9, 200, 0.2, 2)];
+
+        let summary = summarize_heatmap(&data, today);
+        assert_eq!(summary.current_streak_days, 2);
+        assert_eq!(summary.longest_streak_days, 2);
+
+        // Broken when neither today nor yesterday is active
+        let broken = summarize_heatmap(&[day(2026, 7, 7, 100, 0.1, 1)], today);
+        assert_eq!(broken.current_streak_days, 0);
+        assert_eq!(broken.longest_streak_days, 1);
+
+        // Empty dataset
+        let empty = summarize_heatmap(&[], today);
+        assert_eq!(empty.current_streak_days, 0);
+        assert_eq!(empty.longest_streak_days, 0);
+        assert_eq!(empty.active_days, 0);
+        assert_eq!(empty.busiest_day, None);
+    }
+
+    #[test]
+    fn cursor_navigation_preserves_weekday_at_horizontal_edges() {
+        let min_date = NaiveDate::from_ymd_opt(2026, 1, 5).unwrap(); // Mon
+        let max_date = NaiveDate::from_ymd_opt(2026, 7, 10).unwrap(); // Fri
+        let mid = NaiveDate::from_ymd_opt(2026, 7, 8).unwrap(); // Wed
+        let first_week_wed = NaiveDate::from_ymd_opt(2026, 1, 7).unwrap(); // Wed
+
+        assert_eq!(
+            move_cursor(mid, 1, min_date, max_date),
+            NaiveDate::from_ymd_opt(2026, 7, 9).unwrap()
+        );
+        assert_eq!(
+            move_cursor(mid, -1, min_date, max_date),
+            NaiveDate::from_ymd_opt(2026, 7, 7).unwrap()
+        );
+        assert_eq!(
+            move_cursor(mid, -7, min_date, max_date),
+            NaiveDate::from_ymd_opt(2026, 7, 1).unwrap()
+        );
+        // Horizontal week step past right edge stays on Wednesday instead of jumping to Friday
+        assert_eq!(move_cursor(mid, 7, min_date, max_date), mid);
+        // Horizontal week step past left edge stays on Wednesday instead of jumping to Monday
+        assert_eq!(
+            move_cursor(first_week_wed, -7, min_date, max_date),
+            first_week_wed
+        );
+        assert_eq!(move_cursor(min_date, -7, min_date, max_date), min_date);
+        // Single-day vertical steps still clamp to bounds
+        assert_eq!(move_cursor(max_date, 1, min_date, max_date), max_date);
+        assert_eq!(move_cursor(min_date, -1, min_date, max_date), min_date);
+    }
+
+    #[test]
+    fn month_labels_never_collide_on_short_leading_month() {
+        // 2025-07-28 is Monday (Jul), next Monday 2025-08-04 is Aug (week 1).
+        let start = NaiveDate::from_ymd_opt(2025, 7, 28).unwrap();
+        for cell_width in [1_usize, 2] {
+            let labels = build_month_labels(start, WEEKS_IN_YEAR, cell_width);
+            assert!(
+                !labels.contains("JAug") && !labels.contains("JaAug") && !labels.contains("JulAug"),
+                "month label collision at cell_width={cell_width}: {labels:?}"
+            );
+            // Every contiguous alpha token must be a valid 3-char month abbreviation
+            for token in labels.split_whitespace() {
+                assert_eq!(
+                    token.len(),
+                    3,
+                    "unexpected merged/truncated month label {token:?} in {labels:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn incremental_heatmap_base_merges_overlapping_day_and_respects_min_date() {
+        let historical = vec![
+            record(1, "claude-opus-5", 100, 50, Some(0.25)),
+            record(2, "claude-opus-5", 200, 0, Some(0.40)),
+        ];
+        let recent = vec![
+            record(2, "gpt-5", 300, 0, Some(0.60)),
+            record(3, "gemini-2.5-flash", 50, 50, Some(0.10)),
+        ];
+        let min_date = NaiveDate::from_ymd_opt(2026, 7, 2).unwrap();
+
+        let base = HeatmapBase::from_records_in(&historical, TimezoneMode::Utc, Some(min_date));
+        let merged = base.merge_records_in(&recent, TimezoneMode::Utc, Some(min_date));
+
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged[0].date, NaiveDate::from_ymd_opt(2026, 7, 2).unwrap());
+        assert_eq!(merged[0].total_tokens, 500);
+        assert!((merged[0].total_cost - 1.0).abs() < 1e-9);
+        assert_eq!(merged[0].request_count, 2);
+        assert_eq!(merged[0].dominant_provider, "OpenAI");
+        assert_eq!(merged[1].date, NaiveDate::from_ymd_opt(2026, 7, 3).unwrap());
+    }
+
+    #[test]
+    fn date_at_maps_cells_and_rejects_out_of_bounds_or_future_dates() {
+        // 2026-07-15 is a Wednesday (day_index = 2)
+        let today = NaiveDate::from_ymd_opt(2026, 7, 15).unwrap();
+        let area = Rect::new(0, 1, 120, 16);
+        let grid = grid_geometry(area, today).expect("grid should fit");
+        assert_eq!(grid.cell_width, 2);
+        assert_eq!(grid.visible_weeks, WEEKS_IN_YEAR);
+
+        let grid_left = grid.inner.x + LABEL_WIDTH;
+        let grid_top = grid.inner.y + 1;
+
+        // First cell (week 0, Monday) == display_start
+        assert_eq!(
+            date_at(area, today, grid_left, grid_top),
+            Some(grid.display_start)
+        );
+        // Second character of the same 2-wide cell maps to the same date
+        assert_eq!(
+            date_at(area, today, grid_left + 1, grid_top),
+            Some(grid.display_start)
+        );
+        // Last column, Wednesday (day_index = 2) == today
+        let last_week_col =
+            grid_left + u16::try_from(grid.visible_weeks - 1).unwrap() * grid.cell_width;
+        assert_eq!(
+            date_at(area, today, last_week_col, grid_top + 2),
+            Some(today)
+        );
+        // Last column, Thursday (day_index = 3) is in the future -> None
+        assert_eq!(date_at(area, today, last_week_col, grid_top + 3), None);
+        // Header row, label column, and footer row -> None
+        assert_eq!(date_at(area, today, grid_left, grid.inner.y), None);
+        assert_eq!(date_at(area, today, grid.inner.x, grid_top), None);
+        assert_eq!(date_at(area, today, grid_left, grid_top + 7), None);
     }
 
     #[test]
@@ -313,22 +895,54 @@ mod tests {
     }
 
     #[test]
-    fn populated_heatmap_adapts_to_available_width() {
-        let data = [HeatmapDay {
-            date: Utc::now().date_naive(),
-            total_tokens: 1_000,
-            dominant_provider: "Anthropic".to_string(),
-        }];
+    fn populated_heatmap_renders_cursor_and_detail_footer() {
+        let today = NaiveDate::from_ymd_opt(2026, 7, 15).unwrap();
+        let data = [
+            day(2026, 7, 14, 2_500, 0.42, 4),
+            day(2026, 7, 15, 1_000, 0.15, 2),
+        ];
 
-        for width in [20, 120] {
-            let backend = TestBackend::new(width, 12);
+        for width in [20, 80, 120] {
+            let backend = TestBackend::new(width, 14);
             let mut terminal = Terminal::new(backend).unwrap();
             terminal
                 .draw(|frame| {
                     let area = frame.area();
-                    render(frame, area, &data);
+                    render_in(
+                        frame,
+                        area,
+                        &data,
+                        today,
+                        Some(NaiveDate::from_ymd_opt(2026, 7, 14).unwrap()),
+                        false,
+                    );
                 })
                 .unwrap();
+
+            let buf = terminal.backend().buffer();
+            let rendered: String = buf
+                .content()
+                .iter()
+                .map(ratatui::buffer::Cell::symbol)
+                .collect();
+
+            if width == 80 {
+                assert!(rendered.contains("2026-07-14 (Tue)"));
+                assert!(rendered.contains("Anthropic"));
+                assert!(rendered.contains("2d cur"));
+                assert!(rendered.contains("2d max"));
+                assert!(rendered.contains("Active 2d"));
+                assert!(rendered.contains("Busiest 2026-07-14 (2.5K)"));
+            }
+            if width == 120 {
+                assert!(rendered.contains("▣"));
+                assert!(rendered.contains("2026-07-14"));
+                assert!(rendered.contains("$0.42"));
+                assert!(rendered.contains("4 reqs"));
+                assert!(rendered.contains("Anthropic"));
+                assert!(rendered.contains("2d current"));
+                assert!(rendered.contains("Active 2 days"));
+            }
         }
     }
 
@@ -364,5 +978,35 @@ mod tests {
             "Dark theme: Level 4 ({dark_l4:?}) must be brighter than Level 1 ({dark_l1:?})"
         );
         assert_eq!(dark_l4, dark_base);
+    }
+
+    #[test]
+    fn no_cost_mode_omits_dollar_amounts_in_heatmap_footer() {
+        let today = NaiveDate::from_ymd_opt(2026, 7, 15).unwrap();
+        let data = [day(2026, 7, 14, 2_500, 0.0, 4)];
+        let backend = TestBackend::new(100, 14);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| {
+                render_in(
+                    frame,
+                    frame.area(),
+                    &data,
+                    today,
+                    Some(NaiveDate::from_ymd_opt(2026, 7, 14).unwrap()),
+                    true,
+                );
+            })
+            .unwrap();
+        let rendered: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(ratatui::buffer::Cell::symbol)
+            .collect();
+        assert!(!rendered.contains("$0.00"));
+        assert!(rendered.contains("2.5K tokens"));
+        assert!(rendered.contains("Anthropic"));
     }
 }

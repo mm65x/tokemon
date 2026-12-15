@@ -1,10 +1,10 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration as StdDuration, Instant};
 
 use crate::timestamp;
 use chrono::{DateTime, Duration, Local, NaiveDate, Utc};
-use crossterm::event::{KeyCode, KeyEvent, MouseEvent};
+use crossterm::event::{KeyCode, KeyEvent, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::Rect;
 use rayon::prelude::*;
 use serde::Serialize;
@@ -20,9 +20,14 @@ use super::diff::{self, RowKey};
 use super::event::Event;
 use super::views::dashboard::{self, MouseAction};
 use super::views::settings::{self, MouseAction as SettingsMouseAction};
-use super::widgets::heatmap::{self, HeatmapDay};
+use super::widgets::activity_profile::{ActivityProfileBase, ActivityProfileData};
+use super::widgets::budget_bar;
+use super::widgets::heatmap::{self, HeatmapBase, HeatmapDay};
 use super::widgets::spike_chart::{self, SpikeSeries};
 use super::widgets::usage_table::ColumnWidths;
+
+/// Rolling window (in minutes) used to count live active sessions.
+const ACTIVE_SESSION_WINDOW_MINUTES: i64 = 10;
 
 /// Duration (in seconds) for the per-cell highlight fade animation.
 const HIGHLIGHT_DURATION_SECS: f64 = 1.5;
@@ -47,6 +52,7 @@ pub enum FullscreenView {
     None,
     Heatmap,
     SpikeChart,
+    ActivityProfile,
 }
 
 /// Which time window the detail table shows.
@@ -343,6 +349,8 @@ pub struct App {
     pub burn_rate: pacemaker::BurnRate,
     /// Today's gap-trimmed active pace (fallback shown when idle).
     pub today_active_pace: pacemaker::BurnRate,
+    /// Distinct non-empty session IDs with activity in the last 10 minutes.
+    pub active_session_count: usize,
     /// Which summary cards are visible for this TUI session.
     pub card_visibility: SummaryCardVisibility,
     /// Detail table rows for the selected scope.
@@ -411,8 +419,12 @@ pub struct App {
     pub fullscreen: FullscreenView,
     /// Daily contribution data loaded on demand.
     pub heatmap_data: Vec<HeatmapDay>,
+    /// Selected day cursor in the contribution heatmap.
+    pub heatmap_selected_date: Option<NaiveDate>,
     /// Today's token activity loaded on demand.
     pub spike_data: Option<SpikeSeries>,
+    /// 24×7 activity profile loaded on demand.
+    pub activity_profile: Option<ActivityProfileData>,
     /// Whether the settings overlay is shown.
     pub show_settings: bool,
     /// Whether this session should exit when the settings overlay closes.
@@ -466,6 +478,10 @@ pub struct App {
     last_data_version: Option<i64>,
     /// Last calendar date seen in `self.config.timezone` to detect midnight rollover.
     last_today: NaiveDate,
+    /// Cached historical (>in-memory window) base for the 53-week contribution heatmap.
+    heatmap_base: Option<HeatmapBase>,
+    /// Cached historical (>in-memory window) base for the 24×7 activity profile.
+    activity_profile_base: Option<ActivityProfileBase>,
 }
 
 impl App {
@@ -485,6 +501,7 @@ impl App {
             card_visibility: SummaryCardVisibility::default(),
             burn_rate: pacemaker::BurnRate::default(),
             today_active_pace: pacemaker::BurnRate::default(),
+            active_session_count: 0,
             detail_models: Vec::new(),
             detail_total_cost: 0.0,
             detail_total_unpriced: 0,
@@ -520,7 +537,9 @@ impl App {
             last_notice: None,
             fullscreen: FullscreenView::None,
             heatmap_data: Vec::new(),
+            heatmap_selected_date: None,
             spike_data: None,
+            activity_profile: None,
             show_settings: false,
             config_only: false,
             settings_state: SettingsState::new(config),
@@ -543,6 +562,8 @@ impl App {
             read_cache: None,
             last_data_version: None,
             last_today: timestamp::today_in(config.timezone),
+            heatmap_base: None,
+            activity_profile_base: None,
         }
     }
 
@@ -557,7 +578,7 @@ impl App {
             match cost::PricingEngine::load(offline) {
                 Ok(engine) => app.pricing = Some(engine),
                 Err(e) => {
-                    app.last_warning = Some((format!("Pricing unavailable: {e}"), Instant::now()));
+                    app.set_warning(format!("Pricing unavailable: {e}"));
                 }
             }
         }
@@ -616,14 +637,24 @@ impl App {
 
     #[cfg(test)]
     pub(crate) fn handle_key_for_test(&mut self, key: KeyEvent) -> bool {
-        self.handle_key(key)
+        self.handle_key_in(key, Rect::new(0, 0, 120, 30))
+    }
+
+    #[cfg(test)]
+    fn handle_key(&mut self, key: KeyEvent) -> bool {
+        self.handle_key_in(key, Rect::new(0, 0, 120, 30))
     }
 
     fn update_table_body_rows(&mut self, terminal_area: Rect) -> bool {
         if terminal_area.height == 0 {
             return false;
         }
-        let layout = dashboard::dashboard_layout(terminal_area, self.card_visibility.any_visible());
+        let budget_visible = budget_bar::has_active_budget(self);
+        let layout = dashboard::dashboard_layout(
+            terminal_area,
+            self.card_visibility.any_visible(),
+            budget_visible,
+        );
         let next = layout.usage_table.height.saturating_sub(3);
         let changed = next != self.table_body_rows;
         self.table_body_rows = next;
@@ -635,7 +666,7 @@ impl App {
         self.update_table_body_rows(terminal_area);
         match event {
             Event::Key(key) => {
-                let changed = self.handle_key(*key);
+                let changed = self.handle_key_in(*key, terminal_area);
                 if self.update_table_body_rows(terminal_area) {
                     self.scroll_offset = self.scroll_offset.min(self.max_scroll_offset());
                     self.ensure_selected_visible();
@@ -655,6 +686,7 @@ impl App {
                 let day_rolled_over = today != self.last_today;
                 if day_rolled_over {
                     self.last_today = today;
+                    self.invalidate_visual_bases();
                     if !self.sample_mode {
                         if let Err(e) = self.compute_all_time_base() {
                             self.set_warning(format!("History unavailable: {e}"));
@@ -665,7 +697,7 @@ impl App {
                 if !self.sample_mode && (day_rolled_over || self.check_cache_data_version_changed())
                 {
                     let data_changed = self.reload_from_cache();
-                    if data_changed {
+                    if data_changed || day_rolled_over {
                         self.refresh_active_visual();
                     }
                     self.dirty |= data_changed || day_rolled_over;
@@ -681,9 +713,15 @@ impl App {
                         &self.cached_records,
                         self.config.timezone,
                     );
-                    if next_rate != self.burn_rate || next_pace != self.today_active_pace {
+                    let next_active_sessions =
+                        count_active_sessions_at(&self.cached_records, Utc::now());
+                    if next_rate != self.burn_rate
+                        || next_pace != self.today_active_pace
+                        || next_active_sessions != self.active_session_count
+                    {
                         self.burn_rate = next_rate;
                         self.today_active_pace = next_pace;
+                        self.active_session_count = next_active_sessions;
                         self.dirty = true;
                     }
                 }
@@ -740,8 +778,26 @@ impl App {
         if self.show_settings {
             return self.handle_settings_mouse(mouse, terminal_area);
         }
-        if self.show_help || self.filter_active || self.fullscreen != FullscreenView::None {
+        if self.show_help || self.filter_active {
             return self.set_hover(None);
+        }
+
+        if self.fullscreen != FullscreenView::None {
+            let hover_changed = self.set_hover(None);
+            if self.fullscreen == FullscreenView::Heatmap
+                && !self.heatmap_data.is_empty()
+                && matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left))
+            {
+                let today = timestamp::today_in(self.config.timezone);
+                let content_area = dashboard::fullscreen_content_area(terminal_area);
+                if let Some(date) = heatmap::date_at(content_area, today, mouse.column, mouse.row) {
+                    if self.heatmap_selected_date != Some(date) {
+                        self.heatmap_selected_date = Some(date);
+                        return true;
+                    }
+                }
+            }
+            return hover_changed;
         }
 
         let hover_changed = self.set_hover(dashboard::hover_target(terminal_area, self, mouse));
@@ -860,7 +916,7 @@ impl App {
     }
 
     #[allow(clippy::too_many_lines)]
-    fn handle_key(&mut self, key: KeyEvent) -> bool {
+    fn handle_key_in(&mut self, key: KeyEvent, terminal_area: Rect) -> bool {
         // Settings overlay takes priority
         if self.show_settings {
             return self.handle_settings_key(key);
@@ -914,6 +970,33 @@ impl App {
                         FullscreenView::SpikeChart
                     };
                     true
+                }
+                KeyCode::Char('i') => {
+                    self.fullscreen = if self.fullscreen == FullscreenView::ActivityProfile {
+                        FullscreenView::None
+                    } else {
+                        self.recompute_activity_profile();
+                        FullscreenView::ActivityProfile
+                    };
+                    true
+                }
+                KeyCode::Char('h') | KeyCode::Left
+                    if self.fullscreen == FullscreenView::Heatmap =>
+                {
+                    self.move_heatmap_cursor(-7, terminal_area)
+                }
+                KeyCode::Char('l') | KeyCode::Right
+                    if self.fullscreen == FullscreenView::Heatmap =>
+                {
+                    self.move_heatmap_cursor(7, terminal_area)
+                }
+                KeyCode::Char('k') | KeyCode::Up if self.fullscreen == FullscreenView::Heatmap => {
+                    self.move_heatmap_cursor(-1, terminal_area)
+                }
+                KeyCode::Char('j') | KeyCode::Down
+                    if self.fullscreen == FullscreenView::Heatmap =>
+                {
+                    self.move_heatmap_cursor(1, terminal_area)
                 }
                 _ => false,
             };
@@ -1007,6 +1090,11 @@ impl App {
             KeyCode::Char('v') => {
                 self.recompute_spike_chart();
                 self.fullscreen = FullscreenView::SpikeChart;
+                true
+            }
+            KeyCode::Char('i') => {
+                self.recompute_activity_profile();
+                self.fullscreen = FullscreenView::ActivityProfile;
                 true
             }
             KeyCode::Char('j') | KeyCode::Down => self.move_selection_down(),
@@ -1686,7 +1774,12 @@ impl App {
 
         let cache_filter_changed = self.config.timezone != old_config.timezone
             || self.config.providers != old_config.providers
-            || self.no_cost != old_config.no_cost;
+            || self.no_cost != old_config.no_cost
+            || self.config.reparse != old_config.reparse;
+
+        if cache_filter_changed {
+            self.invalidate_visual_bases();
+        }
 
         if allow_io && cache_filter_changed {
             self.dirty |= self.reload_from_cache();
@@ -1698,9 +1791,35 @@ impl App {
             self.recompute_detail();
             self.dirty = true;
         }
-        if allow_io || self.fullscreen != FullscreenView::None {
+        if (allow_io || self.sample_mode) && self.fullscreen != FullscreenView::None {
             self.refresh_active_visual();
         }
+    }
+
+    fn invalidate_visual_bases(&mut self) {
+        self.heatmap_base = None;
+        self.activity_profile_base = None;
+    }
+
+    /// Load a date range from the persistent read-only cache handle, opening or
+    /// reopening once on error, and apply pricing if cost display is enabled.
+    fn load_historical_records(
+        &mut self,
+        since: Option<NaiveDate>,
+        until: Option<NaiveDate>,
+    ) -> crate::error::Result<Vec<Record>> {
+        let pricing = if self.no_cost {
+            None
+        } else {
+            self.pricing.as_ref()
+        };
+        load_cached_range(
+            &mut self.read_cache,
+            pricing,
+            since,
+            until,
+            &self.config.providers,
+        )
     }
 
     /// Load all records older than the in-memory window, apply pricing,
@@ -1708,14 +1827,12 @@ impl App {
     /// Called once at startup.
     fn compute_all_time_base(&mut self) -> crate::error::Result<()> {
         let tz = self.config.timezone;
-        let cutoff = Scope::Month.since_in(tz) - Duration::days(30);
+        let cutoff = in_memory_window_start(tz);
         let Some(cutoff_pred) = cutoff.pred_opt() else {
             return Ok(());
         };
 
-        let cache = cache::Cache::open_read_only_with_busy_timeout(TUI_CACHE_BUSY_TIMEOUT)?;
-        let mut historical =
-            cache.load_entries_filtered(None, Some(cutoff_pred), &self.config.providers)?;
+        let historical = self.load_historical_records(None, Some(cutoff_pred))?;
 
         if historical.is_empty() {
             self.all_time_base_cost = 0.0;
@@ -1726,13 +1843,6 @@ impl App {
             self.all_time_base_weekly.clear();
             self.all_time_base_first_date = None;
             return Ok(());
-        }
-
-        // Apply pricing to historical records.
-        if !self.no_cost {
-            if let Some(engine) = self.pricing.as_ref() {
-                engine.apply_costs(&mut historical);
-            }
         }
 
         let all_time_base_cost = historical.iter().map(|r| r.cost_usd.unwrap_or(0.0)).sum();
@@ -1888,7 +1998,7 @@ impl App {
         self.last_data_version = data_version;
         self.cached_records = records;
 
-        // Snapshot cards before recomputing to detect card-only changes.
+        // Snapshot cards and header pulse metrics before recomputing.
         let prev_cards_tokens: Vec<u64> = self.cards.iter().map(|c| c.tokens).collect();
         #[allow(clippy::cast_possible_truncation)]
         let prev_cards_cost: Vec<i64> = self
@@ -1898,16 +2008,22 @@ impl App {
             .collect();
         let prev_sparklines: Vec<Vec<u64>> =
             self.cards.iter().map(|c| c.sparkline.clone()).collect();
+        let prev_burn_rate = self.burn_rate;
+        let prev_today_active_pace = self.today_active_pace;
+        let prev_active_session_count = self.active_session_count;
 
         self.recompute_cards();
 
-        // Check if any card data changed (cost, tokens, or sparkline).
+        // Check if any card data or header pulse metrics changed.
         #[allow(clippy::cast_possible_truncation)]
         let cards_dirty = self.cards.iter().enumerate().any(|(i, c)| {
             c.tokens != prev_cards_tokens[i]
                 || (c.cost * 10_000.0) as i64 != prev_cards_cost[i]
                 || c.sparkline != prev_sparklines[i]
         });
+        let header_dirty = self.burn_rate != prev_burn_rate
+            || self.today_active_pace != prev_today_active_pace
+            || self.active_session_count != prev_active_session_count;
 
         // Snapshot current models before recomputing for diff
         let prev = std::mem::take(&mut self.prev_models);
@@ -1935,7 +2051,7 @@ impl App {
         // Save current models for next diff
         self.prev_models = self.detail_models.clone();
 
-        has_changes || cards_dirty
+        has_changes || cards_dirty || header_dirty
     }
 
     /// Returns `true` if any per-row highlights are still actively fading.
@@ -2075,6 +2191,7 @@ impl App {
 
         self.burn_rate = pacemaker::compute_burn_rate(&self.cached_records);
         self.today_active_pace = pacemaker::compute_today_active_pace(&self.cached_records, tz);
+        self.active_session_count = count_active_sessions_at(&self.cached_records, Utc::now());
     }
 
     /// Resolve the time-horizon cost scale for `scope`.
@@ -2297,30 +2414,109 @@ impl App {
             FullscreenView::None => {}
             FullscreenView::Heatmap => self.recompute_heatmap(),
             FullscreenView::SpikeChart => self.recompute_spike_chart(),
+            FullscreenView::ActivityProfile => self.recompute_activity_profile(),
         }
         self.dirty |= self.fullscreen != FullscreenView::None;
     }
 
+    fn move_heatmap_cursor(&mut self, delta_days: i64, terminal_area: Rect) -> bool {
+        if self.heatmap_data.is_empty() {
+            return false;
+        }
+        let today = timestamp::today_in(self.config.timezone);
+        let content_area = dashboard::fullscreen_content_area(terminal_area);
+        let (min_date, max_date) = heatmap::grid_bounds(content_area, today);
+        let current = self
+            .heatmap_selected_date
+            .unwrap_or_else(|| heatmap::default_selected_date(&self.heatmap_data, today))
+            .clamp(min_date, max_date);
+        let next = heatmap::move_cursor(current, delta_days, min_date, max_date);
+        if self.heatmap_selected_date == Some(next) {
+            false
+        } else {
+            self.heatmap_selected_date = Some(next);
+            true
+        }
+    }
+
     fn recompute_heatmap(&mut self) {
         let tz = self.config.timezone;
+        let today = timestamp::today_in(tz);
+        let min_date = heatmap::full_year_start(today);
+
         if self.sample_mode {
-            self.heatmap_data = heatmap::build_heatmap_data_in(&self.cached_records, tz);
+            self.heatmap_data =
+                HeatmapBase::default().merge_records_in(&self.cached_records, tz, Some(min_date));
+        } else {
+            if self.heatmap_base.is_none() {
+                let window_start = in_memory_window_start(tz);
+                // Cover the full 53-week Monday start plus ±1 day UTC timezone margin.
+                let query_since = today - Duration::days(372);
+                match self.load_historical_records(Some(query_since), window_start.pred_opt()) {
+                    Ok(records) => {
+                        self.heatmap_base =
+                            Some(HeatmapBase::from_records_in(&records, tz, Some(min_date)));
+                    }
+                    Err(error) => {
+                        self.heatmap_data.clear();
+                        self.heatmap_selected_date = None;
+                        self.set_warning(format!("Contribution history unavailable: {error}"));
+                        return;
+                    }
+                }
+            }
+
+            if let Some(base) = self.heatmap_base.as_ref() {
+                self.heatmap_data = base.merge_records_in(&self.cached_records, tz, Some(min_date));
+            }
+        }
+        if self.heatmap_data.is_empty() {
+            self.heatmap_selected_date = None;
+        } else if let Some(selected) = self.heatmap_selected_date {
+            self.heatmap_selected_date = Some(selected.clamp(min_date, today));
+        } else {
+            self.heatmap_selected_date =
+                Some(heatmap::default_selected_date(&self.heatmap_data, today));
+        }
+    }
+
+    fn recompute_activity_profile(&mut self) {
+        let tz = self.config.timezone;
+        let today = timestamp::today_in(tz);
+        let min_date = today - Duration::days(365);
+
+        if self.sample_mode {
+            self.activity_profile = Some(ActivityProfileBase::default().merge_records_in(
+                &self.cached_records,
+                tz,
+                Some(min_date),
+            ));
             return;
         }
-        let since = timestamp::today_in(tz) - Duration::days(365);
-        match cache::Cache::open_read_only_with_busy_timeout(TUI_CACHE_BUSY_TIMEOUT).and_then(
-            |cache| cache.load_entries_filtered(Some(since), None, &self.config.providers),
-        ) {
-            Ok(records) => {
-                self.heatmap_data = heatmap::build_heatmap_data_in(&records, tz);
+
+        if self.activity_profile_base.is_none() {
+            let window_start = in_memory_window_start(tz);
+            // Apply -1 day margin for UTC+N local timezones, then filter in-memory by date_for.
+            let query_since = min_date - Duration::days(1);
+            match self.load_historical_records(Some(query_since), window_start.pred_opt()) {
+                Ok(records) => {
+                    self.activity_profile_base = Some(ActivityProfileBase::from_records_in(
+                        &records,
+                        tz,
+                        Some(min_date),
+                    ));
+                }
+                Err(error) => {
+                    self.activity_profile = None;
+                    self.set_warning(format!("Activity profile unavailable: {error}"));
+                    return;
+                }
             }
-            Err(error) => {
-                self.heatmap_data.clear();
-                self.last_warning = Some((
-                    format!("Contribution history unavailable: {error}"),
-                    Instant::now(),
-                ));
-            }
+        }
+
+        if let Some(base) = self.activity_profile_base.as_ref() {
+            self.activity_profile =
+                Some(base.merge_records_in(&self.cached_records, tz, Some(min_date)));
         }
     }
 
@@ -2430,6 +2626,29 @@ fn matches_drill_target(record: &Record, target: &DrillTarget) -> bool {
     true
 }
 
+/// Count distinct non-empty session IDs with non-zero activity within the last 10 minutes of `now`.
+#[must_use]
+pub(crate) fn count_active_sessions_at(records: &[Record], now: DateTime<Utc>) -> usize {
+    let start = now - Duration::minutes(ACTIVE_SESSION_WINDOW_MINUTES);
+    let mut sessions = HashSet::new();
+    for record in records {
+        if record.timestamp >= start
+            && record.timestamp <= now
+            && (record.total_tokens() > 0 || record.cost_usd.unwrap_or(0.0) > 0.0)
+        {
+            if let Some(sid) = record
+                .session_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                sessions.insert(sid);
+            }
+        }
+    }
+    sessions.len()
+}
+
 fn matches_model_filter(m: &ModelUsage, filter_lower: &str) -> bool {
     m.model.to_lowercase().contains(filter_lower)
         || m.provider.to_lowercase().contains(filter_lower)
@@ -2532,6 +2751,44 @@ fn sort_models(models: &mut [ModelUsage], order: SortOrder) {
 
 // ── Data loading ──────────────────────────────────────────────────────────
 
+#[must_use]
+fn in_memory_window_start(tz: crate::config::TimezoneMode) -> NaiveDate {
+    Scope::Month.since_in(tz) - Duration::days(30)
+}
+
+fn load_cached_range(
+    read_cache: &mut Option<cache::Cache>,
+    pricing: Option<&cost::PricingEngine>,
+    since: Option<NaiveDate>,
+    until: Option<NaiveDate>,
+    providers: &[String],
+) -> crate::error::Result<Vec<Record>> {
+    if read_cache.is_none() {
+        *read_cache = Some(cache::Cache::open_read_only_with_busy_timeout(
+            TUI_CACHE_BUSY_TIMEOUT,
+        )?);
+    }
+
+    if let Some(c) = read_cache.as_ref() {
+        if let Ok(mut entries) = c.load_entries_filtered(since, until, providers) {
+            if let Some(engine) = pricing {
+                engine.apply_costs(&mut entries);
+            }
+            return Ok(entries);
+        }
+    }
+
+    // Reopen once in case the database file was recreated externally.
+    *read_cache = None;
+    let c = cache::Cache::open_read_only_with_busy_timeout(TUI_CACHE_BUSY_TIMEOUT)?;
+    let mut entries = c.load_entries_filtered(since, until, providers)?;
+    if let Some(engine) = pricing {
+        engine.apply_costs(&mut entries);
+    }
+    *read_cache = Some(c);
+    Ok(entries)
+}
+
 fn load_cached_records(
     read_cache: &mut Option<cache::Cache>,
     pricing: Option<&cost::PricingEngine>,
@@ -2568,7 +2825,7 @@ fn load_records_from_cache(
 ) -> crate::error::Result<Vec<Record>> {
     // Load everything — the TUI filters in memory for card summaries.
     // We load the last ~60 days to keep things bounded.
-    let since = Scope::Month.since_in(tz) - chrono::Duration::days(30);
+    let since = in_memory_window_start(tz);
     let mut entries = c.load_entries_filtered(Some(since), None, providers)?;
 
     // Apply pricing from pre-loaded engine (no disk I/O here).
@@ -2864,10 +3121,7 @@ mod tests {
             session_id: Some("sess-1".to_string()),
         };
 
-        let mut app = App::empty_state(&cfg, Scope::Today, true);
-        app.cached_records = vec![rec];
-        app.initial_load_done = true;
-        app.dirty = false;
+        let mut app = make_test_app(cfg.clone(), vec![rec]);
 
         cfg.today_bucket_mins = 60;
         app.settings_state.draft = cfg;
@@ -2886,6 +3140,272 @@ mod tests {
                 elapsed_days: 1,
                 daily_budget: None,
             }
+        );
+        assert_eq!(app.active_session_count, 1);
+    }
+
+    fn make_test_app(cfg: Config, records: Vec<Record>) -> App {
+        let mut app = App::empty_state(&cfg, Scope::Today, false);
+        app.cached_records = records;
+        app.initial_load_done = true;
+        app.dirty = false;
+        app.read_cache = Some(cache::Cache::open_in_memory());
+        app
+    }
+
+    #[test]
+    fn count_active_sessions_counts_distinct_non_empty_non_zero_within_10_minutes() {
+        let now = Utc::now();
+        let make = |mins_ago: i64, sid: Option<&str>, tokens: u64, cost: Option<f64>| Record {
+            timestamp: now - Duration::minutes(mins_ago),
+            provider: std::borrow::Cow::Borrowed("claude-code"),
+            model: Some("claude-sonnet-4-6".to_string()),
+            input_tokens: tokens,
+            output_tokens: 0,
+            cache_read_tokens: 0,
+            cache_creation_tokens: 0,
+            cache_creation_1h_tokens: 0,
+            thinking_tokens: 0,
+            cost_usd: cost,
+            message_id: None,
+            request_id: None,
+            session_id: sid.map(str::to_string),
+        };
+        let records = vec![
+            make(1, Some("s1"), 15, Some(0.01)),
+            make(3, Some("s1"), 15, Some(0.01)), // duplicate session
+            make(9, Some("s2"), 0, Some(0.02)),  // non-zero cost counts
+            make(2, Some("s-empty"), 0, Some(0.0)), // zero tokens & zero cost ignored
+            make(2, Some("s-none"), 0, None),    // zero tokens & None cost ignored
+            make(11, Some("s-old"), 50, Some(0.05)), // outside 10-minute window
+            make(2, None, 15, Some(0.01)),
+            make(2, Some("   "), 15, Some(0.01)),
+        ];
+        assert_eq!(count_active_sessions_at(&records, now), 2);
+    }
+
+    #[test]
+    fn heatmap_cursor_keys_and_mouse_click_update_selection() {
+        use crossterm::event::KeyModifiers;
+
+        let mut app = make_test_app(Config::default(), Vec::new());
+        let today = timestamp::today_in(app.config.timezone);
+        app.fullscreen = FullscreenView::Heatmap;
+        app.heatmap_data = vec![HeatmapDay {
+            date: today,
+            total_tokens: 1_000,
+            total_cost: 0.25,
+            request_count: 2,
+            dominant_provider: "Anthropic".to_string(),
+        }];
+        app.heatmap_selected_date = Some(today);
+        let term_area = Rect::new(0, 0, 120, 24);
+
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        assert!(app.handle_key_in(key(KeyCode::Char('k')), term_area));
+        assert_eq!(app.heatmap_selected_date, Some(today - Duration::days(1)));
+
+        assert!(app.handle_key_in(key(KeyCode::Char('h')), term_area));
+        assert_eq!(app.heatmap_selected_date, Some(today - Duration::days(8)));
+
+        assert!(app.handle_key_in(key(KeyCode::Right), term_area));
+        assert_eq!(app.heatmap_selected_date, Some(today - Duration::days(1)));
+
+        assert!(app.handle_key_in(key(KeyCode::Down), term_area));
+        assert_eq!(app.heatmap_selected_date, Some(today));
+
+        // Clicking the top-left grid cell selects display_start
+        let content_area = dashboard::fullscreen_content_area(term_area);
+        let grid = heatmap::grid_geometry(content_area, today).expect("grid fits");
+        let click = MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: grid.inner.x + 4,
+            row: grid.inner.y + 1,
+            modifiers: KeyModifiers::NONE,
+        };
+        assert!(app.handle_mouse(click, term_area));
+        assert_eq!(app.heatmap_selected_date, Some(grid.display_start));
+    }
+
+    #[test]
+    fn empty_heatmap_ignores_cursor_keys_and_mouse_clicks() {
+        use crossterm::event::KeyModifiers;
+
+        let mut app = make_test_app(Config::default(), Vec::new());
+        let today = timestamp::today_in(app.config.timezone);
+        app.fullscreen = FullscreenView::Heatmap;
+        let term_area = Rect::new(0, 0, 120, 24);
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+
+        assert!(!app.handle_key_in(key(KeyCode::Char('h')), term_area));
+        assert!(!app.handle_key_in(key(KeyCode::Char('j')), term_area));
+        assert!(!app.handle_key_in(key(KeyCode::Char('k')), term_area));
+        assert!(!app.handle_key_in(key(KeyCode::Char('l')), term_area));
+        assert_eq!(app.heatmap_selected_date, None);
+
+        let content_area = dashboard::fullscreen_content_area(term_area);
+        let grid = heatmap::grid_geometry(content_area, today).expect("grid fits");
+        let click = MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: grid.inner.x + 4,
+            row: grid.inner.y + 1,
+            modifiers: KeyModifiers::NONE,
+        };
+        assert!(!app.handle_mouse(click, term_area));
+        assert_eq!(app.heatmap_selected_date, None);
+    }
+
+    #[test]
+    fn heatmap_loads_week_zero_and_caches_historical_base_across_data_changes() {
+        let tz = crate::config::TimezoneMode::Utc;
+        let cfg = Config {
+            timezone: tz,
+            ..Default::default()
+        };
+        let today = timestamp::today_in(tz);
+        let week0_monday = heatmap::full_year_start(today);
+        let now = Utc::now();
+
+        let historical_rec = Record {
+            timestamp: week0_monday.and_hms_opt(12, 0, 0).unwrap().and_utc(),
+            provider: std::borrow::Cow::Borrowed("claude-code"),
+            model: Some("claude-sonnet-4-6".to_string()),
+            input_tokens: 500,
+            output_tokens: 0,
+            cache_read_tokens: 0,
+            cache_creation_tokens: 0,
+            cache_creation_1h_tokens: 0,
+            thinking_tokens: 0,
+            cost_usd: Some(0.50),
+            message_id: Some("hist-1".to_string()),
+            request_id: None,
+            session_id: Some("hist-sess".to_string()),
+        };
+        let recent_rec = Record {
+            timestamp: now - Duration::minutes(2),
+            provider: std::borrow::Cow::Borrowed("codex"),
+            model: Some("gpt-5".to_string()),
+            input_tokens: 300,
+            output_tokens: 0,
+            cache_read_tokens: 0,
+            cache_creation_tokens: 0,
+            cache_creation_1h_tokens: 0,
+            thinking_tokens: 0,
+            cost_usd: Some(0.30),
+            message_id: Some("rec-1".to_string()),
+            request_id: None,
+            session_id: Some("rec-sess".to_string()),
+        };
+
+        let mut cache = cache::Cache::open_in_memory();
+        cache
+            .write_file_entries(&[(
+                "claude-code",
+                std::path::Path::new("/tmp/hist.jsonl"),
+                1,
+                vec![historical_rec],
+            )])
+            .expect("seed historical record");
+
+        let mut app = make_test_app(cfg, vec![recent_rec]);
+        app.read_cache = Some(cache);
+        app.fullscreen = FullscreenView::Heatmap;
+
+        // First open queries SQLite via self.read_cache and populates heatmap_base
+        app.recompute_heatmap();
+        assert!(app.heatmap_base.is_some());
+        assert!(
+            app.heatmap_data.iter().any(|d| d.date == week0_monday),
+            "week-0 Monday ({week0_monday}) must be included in 53-week heatmap"
+        );
+        assert!(app.heatmap_data.iter().any(|d| d.date == today));
+
+        // Replace read_cache with an EMPTY DB to prove subsequent refreshes reuse cached base!
+        app.read_cache = Some(cache::Cache::open_in_memory());
+        app.cached_records.push(Record {
+            timestamp: now - Duration::minutes(1),
+            provider: std::borrow::Cow::Borrowed("codex"),
+            model: Some("gpt-5".to_string()),
+            input_tokens: 700,
+            output_tokens: 0,
+            cache_read_tokens: 0,
+            cache_creation_tokens: 0,
+            cache_creation_1h_tokens: 0,
+            thinking_tokens: 0,
+            cost_usd: Some(0.70),
+            message_id: Some("rec-2".to_string()),
+            request_id: None,
+            session_id: Some("rec-sess".to_string()),
+        });
+        app.recompute_heatmap();
+
+        // Historical week-0 day is preserved from heatmap_base, and today's tokens merged live!
+        assert!(app.heatmap_data.iter().any(|d| d.date == week0_monday));
+        let today_day = app
+            .heatmap_data
+            .iter()
+            .find(|d| d.date == today)
+            .expect("today day present");
+        assert_eq!(today_day.total_tokens, 1_000);
+
+        // Changing timezone invalidates the cached base
+        let old = app.config.clone();
+        app.settings_state.draft.timezone = crate::config::TimezoneMode::Local;
+        app.apply_saved_config(&old, false);
+        assert!(app.heatmap_base.is_none());
+        assert!(app.activity_profile_base.is_none());
+    }
+
+    #[test]
+    fn reload_from_cache_returns_dirty_when_active_sessions_expire_and_rollover_refreshes_visual() {
+        let mut cache = cache::Cache::open_in_memory();
+        let now = Utc::now();
+        let old_today_rec = Record {
+            timestamp: now - Duration::minutes(15),
+            provider: std::borrow::Cow::Borrowed("claude-code"),
+            model: Some("claude-sonnet-4-6".to_string()),
+            input_tokens: 200,
+            output_tokens: 0,
+            cache_read_tokens: 0,
+            cache_creation_tokens: 0,
+            cache_creation_1h_tokens: 0,
+            thinking_tokens: 0,
+            cost_usd: Some(0.20),
+            message_id: Some("m1".to_string()),
+            request_id: None,
+            session_id: Some("sess-expired".to_string()),
+        };
+        cache
+            .write_file_entries(&[(
+                "claude-code",
+                std::path::Path::new("/tmp/test.jsonl"),
+                1,
+                vec![old_today_rec],
+            )])
+            .expect("seed cache");
+
+        let mut app = make_test_app(Config::default(), Vec::new());
+        app.read_cache = Some(cache);
+        // Seed initial state so cards & models already match, except active_session_count was 1
+        assert!(app.reload_from_cache());
+        app.active_session_count = 1;
+        // Now reload_from_cache sees active_session_count drop 1 -> 0 and MUST return true!
+        assert!(
+            app.reload_from_cache(),
+            "reload_from_cache must return dirty when active_session_count changes"
+        );
+        assert_eq!(app.active_session_count, 0);
+
+        // Midnight rollover must invalidate visual bases and refresh active fullscreen visual
+        app.fullscreen = FullscreenView::ActivityProfile;
+        app.activity_profile_base = Some(ActivityProfileBase::default());
+        app.activity_profile = None;
+        app.last_today = timestamp::today_in(app.config.timezone) - Duration::days(1);
+        app.dirty = false;
+        assert!(app.handle_event(&Event::Tick, Rect::new(0, 0, 100, 24)));
+        assert!(
+            app.activity_profile.is_some(),
+            "active fullscreen visual must refresh on midnight rollover"
         );
     }
 
@@ -3586,5 +4106,137 @@ mod tests {
 
         assert!(app.detail_models.len() > 2);
         assert!(app.detail_total_cost > 0.0);
+    }
+
+    #[test]
+    fn budget_strip_respects_no_cost_and_fallback_period_spend() {
+        let mut cfg = Config::default();
+        cfg.budget.monthly = Some(200.0);
+        let mut app = make_test_app(cfg, Vec::new());
+        app.scope = Scope::Today;
+        app.cards[Scope::Today.card_index()].cost = 5.0;
+        app.cards[Scope::Month.card_index()].cost = 80.0;
+
+        // Today has no daily/weekly budget -> falls back to Monthly budget using Month's spend!
+        let active = budget_bar::active_budget(&app).expect("monthly fallback active");
+        assert_eq!(active.label, "Monthly budget");
+        assert!((active.spent - 80.0).abs() < 1e-9);
+        assert!((active.limit - 200.0).abs() < 1e-9);
+        assert!(budget_bar::has_active_budget(&app));
+
+        // Under --no-cost, active_budget and has_active_budget are both suppressed!
+        app.config.no_cost = true;
+        app.no_cost = true;
+        assert_eq!(budget_bar::active_budget(&app), None);
+        assert!(!budget_bar::has_active_budget(&app));
+    }
+
+    #[test]
+    fn activity_profile_key_toggles_and_esc_closes() {
+        use crossterm::event::KeyModifiers;
+
+        let mut app = make_test_app(Config::default(), Vec::new());
+        let area = Rect::new(0, 0, 100, 30);
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+
+        assert!(app.handle_key_in(key(KeyCode::Char('i')), area));
+        assert_eq!(app.fullscreen, FullscreenView::ActivityProfile);
+
+        // Pressing 'i' again closes it
+        assert!(app.handle_key_in(key(KeyCode::Char('i')), area));
+        assert_eq!(app.fullscreen, FullscreenView::None);
+
+        // Open again and close with Esc
+        assert!(app.handle_key_in(key(KeyCode::Char('i')), area));
+        assert_eq!(app.fullscreen, FullscreenView::ActivityProfile);
+        assert!(app.handle_key_in(key(KeyCode::Esc), area));
+        assert_eq!(app.fullscreen, FullscreenView::None);
+    }
+
+    #[test]
+    fn dashboard_renders_header_active_pulse_budget_strip_and_80x24_views() {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+
+        let mut cfg = Config::default();
+        cfg.budget.daily = Some(20.0);
+        let mut app = make_test_app(cfg, Vec::new());
+        app.cards[0].cost = 10.0;
+        app.active_session_count = 2;
+
+        let backend = TestBackend::new(140, 24);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| dashboard::render(frame, &app))
+            .unwrap();
+
+        let rendered: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(ratatui::buffer::Cell::symbol)
+            .collect();
+        assert!(rendered.contains("● 2 active"));
+        assert!(rendered.contains("Daily budget"));
+        assert!(rendered.contains("50.0%"));
+        assert!(rendered.contains("$10.00 / $20.00"));
+        assert!(rendered.contains("i profile"));
+
+        // Verify heatmap status bar fits comfortably inside 80 cols without redundant `c calendar`
+        app.fullscreen = FullscreenView::Heatmap;
+        let backend_80 = TestBackend::new(80, 24);
+        let mut term_80 = Terminal::new(backend_80).unwrap();
+        term_80
+            .draw(|frame| dashboard::render(frame, &app))
+            .unwrap();
+        let heatmap_80: String = term_80
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(ratatui::buffer::Cell::symbol)
+            .collect();
+        assert!(heatmap_80.contains("h/j/k/l move"));
+        assert!(heatmap_80.contains("click select"));
+        assert!(!heatmap_80.contains("c calendar"));
+        assert!(heatmap_80.contains("? help"));
+        assert!(heatmap_80.contains("q quit"));
+
+        // Verify tight 80-col header falls back to compact `● N` when burn rate text is long
+        app.today_active_pace = pacemaker::BurnRate {
+            cost_per_hour: 12.34,
+            tokens_per_min: 123_400.0,
+            window_tokens: 1_000_000,
+            window_cost: 6.17,
+            active_secs: 1800,
+        };
+        app.fullscreen = FullscreenView::None;
+        term_80
+            .draw(|frame| dashboard::render(frame, &app))
+            .unwrap();
+        let header_row: String = (0..80)
+            .map(|x| term_80.backend().buffer()[(x, 0)].symbol())
+            .collect();
+        assert!(header_row.contains("● 2"), "header_row: {header_row:?}");
+        assert!(
+            !header_row.contains("● 2 active"),
+            "expected compact badge on tight 80-col header: {header_row:?}"
+        );
+
+        // Verify help overlay includes activity profile hint
+        app.fullscreen = FullscreenView::Heatmap;
+        app.show_help = true;
+        terminal
+            .draw(|frame| dashboard::render(frame, &app))
+            .unwrap();
+        let heatmap_rendered: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(ratatui::buffer::Cell::symbol)
+            .collect();
+        assert!(heatmap_rendered.contains("Open 24×7 activity profile"));
     }
 }

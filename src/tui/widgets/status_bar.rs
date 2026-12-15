@@ -105,13 +105,34 @@ fn collect_optional_bindings<'a>(
     group_label: &'a str,
     theme_label: &'a str,
 ) -> Vec<(&'a str, &'a str)> {
-    if app.fullscreen != FullscreenView::None {
-        return vec![
-            ("Esc", "dashboard"),
-            ("c", "calendar"),
-            ("v", "spikes"),
-            ("P", theme_label),
-        ];
+    match app.fullscreen {
+        FullscreenView::Heatmap => {
+            return vec![
+                ("h/j/k/l", "move"),
+                ("click", "select"),
+                ("v", "spikes"),
+                ("i", "profile"),
+                ("Esc", "back"),
+                ("P", theme_label),
+            ];
+        }
+        FullscreenView::SpikeChart => {
+            return vec![
+                ("c", "calendar"),
+                ("i", "profile"),
+                ("Esc", "back"),
+                ("P", theme_label),
+            ];
+        }
+        FullscreenView::ActivityProfile => {
+            return vec![
+                ("c", "calendar"),
+                ("v", "spikes"),
+                ("Esc", "back"),
+                ("P", theme_label),
+            ];
+        }
+        FullscreenView::None => {}
     }
     let mut items = Vec::new();
     if !app.drill_stack.is_empty() {
@@ -127,9 +148,10 @@ fn collect_optional_bindings<'a>(
         ("s", sort_label),
         ("/", "filter"),
         ("g", group_label),
-        ("P", theme_label),
+        ("i", "profile"),
         ("S", "settings"),
         ("x", "export"),
+        ("P", theme_label),
         ("c", "calendar"),
         ("v", "spikes"),
         ("T/W/M/A", "cards"),

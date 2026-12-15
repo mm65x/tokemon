@@ -6,35 +6,49 @@ use ratatui::Frame;
 
 use crate::tui::theme;
 
+/// Return the centered popup rect for the help overlay inside `area`.
+#[cfg(test)]
+#[must_use]
+pub(crate) fn popup_rect(area: ratatui::layout::Rect) -> ratatui::layout::Rect {
+    let popup_width = area.width.min(56);
+    #[allow(clippy::cast_possible_truncation)]
+    let popup_height = area.height.min((HELP_BINDINGS.len() as u16) + 2);
+    let [popup_area] = Layout::horizontal([Constraint::Length(popup_width)])
+        .flex(Flex::Center)
+        .areas(
+            Layout::vertical([Constraint::Length(popup_height)])
+                .flex(Flex::Center)
+                .areas::<1>(area)[0],
+        );
+    popup_area
+}
+
+const HELP_BINDINGS: &[(&str, &str)] = &[
+    ("t / w / m / a", "Switch scope (Today/Week/Month/All)"),
+    ("T / W / M / A", "Toggle matching summary card only"),
+    ("← / →", "Cycle scope left/right"),
+    ("Enter / Esc", "Drill in, back, clear filter, or quit"),
+    ("g", "Cycle group-by (model/client/both)"),
+    ("h / e", "Toggle historical periods / sessions"),
+    ("c / v", "Contribution heatmap / spike chart"),
+    ("i", "Open 24×7 activity profile"),
+    ("h/j/k/l", "Move cursor in heatmap (or click)"),
+    ("s", "Cycle sort (cost/tokens/name/reqs)"),
+    ("/", "Filter by model/provider"),
+    ("j/k / ↑/↓", "Move selection / scroll table"),
+    ("P / x", "Cycle theme / export view to JSON"),
+    ("Mouse", "Click cards/headers/rows, scroll"),
+    ("S", "Open settings editor"),
+    ("? / q", "Toggle this help / quit"),
+    ("", ""),
+    ("", "Data refreshes every tick interval."),
+    ("", "Bar durations configurable via S."),
+];
+
 /// Render the help overlay as a centered popup.
 pub fn render(frame: &mut Frame) {
     let area = frame.area();
-
-    let bindings = vec![
-        ("t / w / m / a", "Switch scope (Today/Week/Month/All)"),
-        ("T / W / M / A", "Toggle matching summary card only"),
-        ("← / →", "Cycle scope left/right"),
-        ("Enter", "Drill into model sessions / period"),
-        ("Esc", "Back, clear filter, or quit"),
-        ("g", "Cycle group-by (model/client/both)"),
-        ("h", "Toggle historical periods"),
-        ("e", "Toggle sessions view"),
-        ("c", "Open contribution heatmap"),
-        ("v", "Open token spike chart"),
-        ("s", "Cycle sort (cost/tokens/name/reqs)"),
-        ("/", "Filter by model/provider"),
-        ("j / ↓", "Move selection down / scroll"),
-        ("k / ↑", "Move selection up / scroll"),
-        ("P", "Cycle theme (Dark/Light/Colorblind)"),
-        ("x", "Export current view to JSON"),
-        ("Mouse", "Click cards/headers/rows, scroll"),
-        ("S", "Open settings editor"),
-        ("?", "Toggle this help"),
-        ("q", "Quit"),
-        ("", ""),
-        ("", "Data refreshes every tick interval."),
-        ("", "Bar durations configurable via S."),
-    ];
+    let bindings = HELP_BINDINGS;
 
     // Size the popup to fit all bindings cleanly (or smaller if terminal is tiny)
     let popup_width = area.width.min(56);

@@ -364,6 +364,36 @@ impl PricingEngine {
         }
     }
 
+    /// Estimate USD saved by prompt cache reads compared to uncached input token pricing.
+    #[must_use]
+    pub fn estimate_cache_savings_refs(&self, entries: &[&Record]) -> f64 {
+        if !self.has_prices() {
+            return 0.0;
+        }
+        let mut pricing_cache: HashMap<&str, Option<&ModelPricing>> = HashMap::new();
+        let mut saved = 0.0;
+        for entry in entries {
+            if entry.cache_read_tokens == 0 {
+                continue;
+            }
+            let Some(model) = entry.model.as_deref().filter(|m| !m.trim().is_empty()) else {
+                continue;
+            };
+            let pricing = pricing_cache
+                .entry(model)
+                .or_insert_with(|| self.find_pricing(model));
+            if let Some(p) = pricing {
+                let input_rate = p.input_cost_per_token.unwrap_or(0.0);
+                let cache_read_rate = p.cache_read_cost.unwrap_or(input_rate);
+                let delta = (input_rate - cache_read_rate).max(0.0);
+                if delta > 0.0 {
+                    saved += (entry.cache_read_tokens as f64) * delta;
+                }
+            }
+        }
+        saved
+    }
+
     /// Resolve model pricing, preferring an explicit Vertex route.
     fn find_pricing(&self, model: &str) -> Option<&ModelPricing> {
         self.find_pricing_resolved(model)

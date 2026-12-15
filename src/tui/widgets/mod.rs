@@ -1,4 +1,5 @@
 pub mod activity_profile;
+pub mod bento;
 pub mod budget_bar;
 pub mod header;
 pub mod heatmap;

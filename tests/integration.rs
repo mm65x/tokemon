@@ -2047,3 +2047,61 @@ fn test_cli_status_format_exit_code_and_write_state() {
         "no-cost TOON should not render unpriced em-dash: {nc_toon_str}"
     );
 }
+
+#[test]
+fn test_cli_tray_once_and_waybar() {
+    use std::fs;
+    use std::process::Command;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let home = tmp.path();
+    let claude_dir = home.join(".claude").join("projects").join("proj-tray");
+    fs::create_dir_all(&claude_dir).expect("create claude dir");
+    let today = chrono::Utc::now().format("%Y-%m-%d").to_string();
+    let line = format!(
+        r#"{{"type":"assistant","timestamp":"{today}T12:00:00Z","sessionId":"tray-sess-1","message":{{"id":"msg-tray-1","model":"claude-sonnet-4-6","usage":{{"input_tokens":5000,"output_tokens":1500,"cache_read_input_tokens":2000,"cache_creation_input_tokens":500}}}}}}"#
+    );
+    fs::write(claude_dir.join("session.jsonl"), format!("{line}\n")).expect("write fixture");
+
+    let bin = env!("CARGO_BIN_EXE_tokemon");
+
+    let once_out = Command::new(bin)
+        .args(["tray", "--once", "--offline", "--no-cost"])
+        .env("TOKEMON_HOME", home)
+        .env_remove("CLAUDE_CONFIG_DIR")
+        .env_remove("TOKEMON_CACHE_DIR")
+        .env_remove("TOKEMON_CONFIG_DIR")
+        .output()
+        .expect("run tokemon tray --once");
+    assert!(
+        once_out.status.success(),
+        "tray --once stderr: {}",
+        String::from_utf8_lossy(&once_out.stderr)
+    );
+    let once_str = String::from_utf8_lossy(&once_out.stdout);
+    assert!(once_str.contains("Tokemon · Today"), "{once_str}");
+    assert!(once_str.contains("9.0K tok"), "{once_str}");
+    assert!(once_str.contains("Top Models:"), "{once_str}");
+
+    let waybar_out = Command::new(bin)
+        .args(["tray", "--waybar", "--offline", "--no-cost"])
+        .env("TOKEMON_HOME", home)
+        .env_remove("CLAUDE_CONFIG_DIR")
+        .env_remove("TOKEMON_CACHE_DIR")
+        .env_remove("TOKEMON_CONFIG_DIR")
+        .output()
+        .expect("run tokemon tray --waybar");
+    assert!(
+        waybar_out.status.success(),
+        "tray --waybar stderr: {}",
+        String::from_utf8_lossy(&waybar_out.stderr)
+    );
+    let parsed: serde_json::Value =
+        serde_json::from_slice(&waybar_out.stdout).expect("valid waybar JSON");
+    assert_eq!(parsed["text"], "9.0K tok");
+    assert_eq!(parsed["class"], "normal");
+    assert!(parsed["tooltip"]
+        .as_str()
+        .unwrap_or("")
+        .contains("Tokemon · Today"));
+}

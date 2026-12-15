@@ -34,6 +34,7 @@ mod render;
 mod rollup;
 mod source;
 mod timestamp;
+mod tray;
 mod tui;
 mod types;
 mod update;
@@ -116,6 +117,33 @@ fn main() -> anyhow::Result<()> {
                 resolve_top_config(&cli, &config, *interval, *sample);
             tui::run(&effective_config, view, tick, offline, *sample)
         }
+        Commands::Tray {
+            scope,
+            metric,
+            style,
+            interval,
+            no_notifications,
+            once,
+            waybar,
+            install_autostart,
+            uninstall_autostart,
+            detach,
+        } => tray::run(
+            &cli,
+            &config,
+            &tray::TrayOptions {
+                scope: *scope,
+                metric: *metric,
+                style: *style,
+                interval: *interval,
+                no_notifications: *no_notifications,
+                once: *once,
+                waybar: *waybar,
+                install_autostart: *install_autostart,
+                uninstall_autostart: *uninstall_autostart,
+                detach: *detach,
+            },
+        ),
     }
 }
 

@@ -267,6 +267,48 @@ pub enum Commands {
         #[arg(long)]
         sample: bool,
     },
+    /// Native Linux & Windows taskbar / system-tray UI (plus Waybar JSON output)
+    Tray {
+        /// Initial reporting window: today, week, month, or all
+        #[arg(long, value_enum)]
+        scope: Option<crate::tray::model::TrayScope>,
+
+        /// Primary metric: both, cost, or tokens
+        #[arg(long, value_enum)]
+        metric: Option<crate::tray::model::TrayMetric>,
+
+        /// Tray icon style: color, monochrome, or traffic-light
+        #[arg(long, value_enum)]
+        style: Option<crate::tray::model::TrayIconStyle>,
+
+        /// Refresh interval in seconds (5..=3600; default from tray.toml or 60s)
+        #[arg(long)]
+        interval: Option<u64>,
+
+        /// Disable budget threshold desktop notifications
+        #[arg(long)]
+        no_notifications: bool,
+
+        /// Print the current tray summary once and exit
+        #[arg(long, conflicts_with = "waybar")]
+        once: bool,
+
+        /// Print Waybar / Polybar custom-module JSON once and exit
+        #[arg(long, conflicts_with = "once")]
+        waybar: bool,
+
+        /// Install a login autostart entry (Linux XDG .desktop / Windows Startup)
+        #[arg(long, conflicts_with = "uninstall_autostart")]
+        install_autostart: bool,
+
+        /// Remove the login autostart entry
+        #[arg(long, conflicts_with = "install_autostart")]
+        uninstall_autostart: bool,
+
+        /// Detach from the console window on Windows
+        #[arg(long)]
+        detach: bool,
+    },
 }
 
 #[derive(Subcommand, Debug, Clone)]
@@ -294,6 +336,48 @@ pub enum SourceCommands {
 mod tests {
     use super::*;
     use crate::config::{Config, DefaultCommand};
+
+    #[test]
+    fn cli_parses_tray_flags_and_rejects_conflicts() {
+        let cli = Cli::try_parse_from([
+            "tokemon",
+            "tray",
+            "--scope",
+            "week",
+            "--metric",
+            "tokens",
+            "--style",
+            "traffic-light",
+            "--interval",
+            "30",
+            "--waybar",
+            "--no-notifications",
+        ])
+        .expect("parse tray cli");
+        assert!(matches!(
+            cli.command,
+            Commands::Tray {
+                scope: Some(crate::tray::model::TrayScope::Week),
+                metric: Some(crate::tray::model::TrayMetric::Tokens),
+                style: Some(crate::tray::model::TrayIconStyle::TrafficLight),
+                interval: Some(30),
+                no_notifications: true,
+                once: false,
+                waybar: true,
+                install_autostart: false,
+                uninstall_autostart: false,
+                detach: false,
+            }
+        ));
+        assert!(Cli::try_parse_from(["tokemon", "tray", "--once", "--waybar"]).is_err());
+        assert!(Cli::try_parse_from([
+            "tokemon",
+            "tray",
+            "--install-autostart",
+            "--uninstall-autostart"
+        ])
+        .is_err());
+    }
 
     #[test]
     fn cli_frequency_falls_back_to_config_default_command() {

@@ -93,6 +93,21 @@ install -m 755 macos/.build/release/TokemonMenuBar "$HOME/.local/bin/TokemonMenu
 "$HOME/.local/bin/TokemonMenuBar" &
 ```
 
+### Linux & Windows taskbar / system-tray UI
+
+`tokemon tray` runs a native system-tray / taskbar icon directly from the main `tokemon` binary with zero extra runtime dependencies:
+
+- **Linux**: Native D-Bus `StatusNotifierItem` + `DBusMenu` tray icon (KDE Plasma, GNOME with AppIndicator, XFCE, Waybar, Hyprland, Sway, Cinnamon, MATE), desktop budget alerts (`org.freedesktop.Notifications`), Waybar/Polybar JSON mode (`tokemon tray --waybar`), and XDG login autostart.
+- **Windows**: Native Win32 Notification Area taskbar icon (`Shell_NotifyIconW`) with dynamic 32×32 PNG icon rendering, live hover tooltip, cascading context menus (Scope, Metric, Icon Style, Top 5 Models, Provider filters, Copy Summary, Open Dashboard), Explorer-restart recovery, budget balloon alerts, `--detach`, and Startup folder autostart.
+
+```bash
+tokemon tray                           # run native system tray on Linux or Windows
+tokemon tray --style traffic-light     # budget-colored status icon (color | monochrome | traffic-light)
+tokemon tray --waybar                  # emit Waybar / Polybar custom-module JSON
+tokemon tray --install-autostart       # enable login autostart (XDG .desktop / Windows Startup)
+tokemon tray --detach                  # hide console window on Windows
+```
+
 Remove the local install with `rm "$HOME/.local/bin/TokemonMenuBar"`. The
 source checkout and Rust CLI are unaffected.
 

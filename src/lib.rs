@@ -35,5 +35,6 @@ pub mod render;
 pub mod rollup;
 pub mod source;
 pub mod timestamp;
+pub mod tray;
 pub mod types;
 pub mod update;

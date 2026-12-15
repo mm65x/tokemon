@@ -14,7 +14,7 @@ use crate::tui::theme;
 /// ```
 pub fn render(frame: &mut Frame, area: Rect, app: &App) {
     let [left, right] =
-        Layout::horizontal([Constraint::Min(20), Constraint::Length(16)]).areas(area);
+        Layout::horizontal([Constraint::Min(20), Constraint::Length(12)]).areas(area);
 
     // Left: branding, version, live/today active burn rate, and live active sessions pulse
     let mut brand_spans = vec![
@@ -36,9 +36,23 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
     brand_spans.push(Span::styled(rate_text, theme::text_dim()));
 
     if app.active_session_count > 0 {
-        brand_spans.push(Span::styled("  ·  ", theme::text_dim()));
+        let used_width: usize = brand_spans
+            .iter()
+            .map(|span| span.content.chars().count())
+            .sum();
+        let full_badge = format!("● {} active", app.active_session_count);
+        let compact_badge = format!("● {}", app.active_session_count);
+        let left_width = usize::from(left.width);
+        let (sep, badge) = if used_width + 5 + full_badge.chars().count() <= left_width {
+            ("  ·  ", full_badge)
+        } else if used_width + 5 + compact_badge.chars().count() <= left_width {
+            ("  ·  ", compact_badge)
+        } else {
+            (" · ", compact_badge)
+        };
+        brand_spans.push(Span::styled(sep, theme::text_dim()));
         brand_spans.push(Span::styled(
-            format!("● {} active", app.active_session_count),
+            badge,
             Style::default()
                 .fg(theme::GREEN)
                 .bg(theme::BG)

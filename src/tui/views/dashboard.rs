@@ -61,6 +61,7 @@ pub fn render(frame: &mut Frame, app: &App) {
                 &app.heatmap_data,
                 crate::timestamp::today_in(app.config.timezone),
                 app.heatmap_selected_date,
+                app.config.no_cost,
             ),
             FullscreenView::SpikeChart => {
                 spike_chart::render_in(
@@ -71,7 +72,12 @@ pub fn render(frame: &mut Frame, app: &App) {
                 );
             }
             FullscreenView::ActivityProfile => {
-                activity_profile::render(frame, layout[1], app.activity_profile.as_ref());
+                activity_profile::render(
+                    frame,
+                    layout[1],
+                    app.activity_profile.as_ref(),
+                    app.config.no_cost,
+                );
             }
             FullscreenView::None => {}
         }
@@ -210,7 +216,7 @@ pub(crate) fn mouse_action(
 #[must_use]
 pub(crate) fn hover_target(area: Rect, app: &App, event: MouseEvent) -> Option<HoverTarget> {
     let cards_visible = app.card_visibility.any_visible();
-    let budget_visible = budget_bar::has_active_budget(&app.config.budget, app.scope);
+    let budget_visible = budget_bar::has_active_budget(app);
     let layout = dashboard_layout(area, cards_visible, budget_visible);
 
     layout

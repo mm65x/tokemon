@@ -71,18 +71,23 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
         FullscreenView::Heatmap => vec![
             ("h/j/k/l", "move"),
             ("click", "select"),
-            ("c", "calendar"),
             ("v", "spikes"),
             ("i", "profile"),
-            ("Esc", "dashboard"),
+            ("Esc", "back"),
             ("?", "help"),
             ("q", "quit"),
         ],
-        FullscreenView::SpikeChart | FullscreenView::ActivityProfile => vec![
+        FullscreenView::SpikeChart => vec![
+            ("c", "calendar"),
+            ("i", "profile"),
+            ("Esc", "back"),
+            ("?", "help"),
+            ("q", "quit"),
+        ],
+        FullscreenView::ActivityProfile => vec![
             ("c", "calendar"),
             ("v", "spikes"),
-            ("i", "profile"),
-            ("Esc", "dashboard"),
+            ("Esc", "back"),
             ("?", "help"),
             ("q", "quit"),
         ],

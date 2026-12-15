@@ -1,14 +1,14 @@
 use std::collections::{BTreeMap, HashMap};
 
-use chrono::Datelike;
+use chrono::{Datelike, NaiveDate};
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph};
 use ratatui::Frame;
 
+use super::{intensity_level, provider_name};
 use crate::config::TimezoneMode;
-use crate::display;
 use crate::render::{format_cost, format_tokens_short};
 use crate::timestamp;
 use crate::tui::theme;
@@ -56,46 +56,71 @@ pub struct ActivityProfileData {
     pub session_shape: SessionShape,
 }
 
-#[derive(Default)]
+#[derive(Debug, Clone, Default)]
 struct ProviderAccum {
     tokens: u64,
     cost: f64,
     requests: u64,
 }
 
-#[derive(Default)]
+#[derive(Debug, Clone, Default)]
 struct SessionAccum {
     requests: u64,
     cost: f64,
     tokens: u64,
 }
 
-impl ActivityProfileData {
-    /// Build a 24×7 activity profile, provider breakdown, and session KPIs from `records` in `tz`.
-    #[must_use]
-    pub fn from_records_in(records: &[Record], tz: TimezoneMode) -> Self {
-        let mut matrix = [[0_u64; 24]; 7];
-        let mut total_tokens = 0_u64;
-        let mut total_cost = 0.0_f64;
-        let mut total_requests = 0_u64;
-        let mut provider_map: BTreeMap<String, ProviderAccum> = BTreeMap::new();
-        let mut session_map: HashMap<&str, SessionAccum> = HashMap::new();
+/// Pre-aggregated historical activity profile state for fast incremental merging
+/// with in-memory recent records.
+#[derive(Debug, Clone, Default)]
+pub struct ActivityProfileBase {
+    matrix: [[u64; 24]; 7],
+    total_tokens: u64,
+    total_cost: f64,
+    total_requests: u64,
+    provider_map: BTreeMap<String, ProviderAccum>,
+    session_map: HashMap<String, SessionAccum>,
+}
 
+impl ActivityProfileBase {
+    /// Aggregate `records` in `tz`, keeping only records whose local date is `>= min_date`
+    /// when `min_date` is `Some`.
+    #[must_use]
+    pub fn from_records_in(
+        records: &[Record],
+        tz: TimezoneMode,
+        min_date: Option<NaiveDate>,
+    ) -> Self {
+        let mut base = Self::default();
+        base.fold_records_in(records, tz, min_date);
+        base
+    }
+
+    fn fold_records_in(
+        &mut self,
+        records: &[Record],
+        tz: TimezoneMode,
+        min_date: Option<NaiveDate>,
+    ) {
         for record in records {
+            let date = timestamp::date_for(record.timestamp, tz);
+            if min_date.is_some_and(|min| date < min) {
+                continue;
+            }
             let tokens = record.total_tokens();
             let cost = record.cost_usd.unwrap_or(0.0);
-            let date = timestamp::date_for(record.timestamp, tz);
             let weekday_idx = date.weekday().num_days_from_monday() as usize;
             let (hour, _) = timestamp::hour_minute_in(record.timestamp, tz);
             let hour_idx = (hour as usize).min(23);
 
-            matrix[weekday_idx][hour_idx] = matrix[weekday_idx][hour_idx].saturating_add(tokens);
-            total_tokens = total_tokens.saturating_add(tokens);
-            total_cost += cost;
-            total_requests = total_requests.saturating_add(1);
+            self.matrix[weekday_idx][hour_idx] =
+                self.matrix[weekday_idx][hour_idx].saturating_add(tokens);
+            self.total_tokens = self.total_tokens.saturating_add(tokens);
+            self.total_cost += cost;
+            self.total_requests = self.total_requests.saturating_add(1);
 
             let provider = provider_name(record);
-            let p_acc = provider_map.entry(provider).or_default();
+            let p_acc = self.provider_map.entry(provider).or_default();
             p_acc.tokens = p_acc.tokens.saturating_add(tokens);
             p_acc.cost += cost;
             p_acc.requests = p_acc.requests.saturating_add(1);
@@ -106,29 +131,55 @@ impl ActivityProfileData {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
-                let s_acc = session_map.entry(sid).or_default();
+                let s_acc = self.session_map.entry(sid.to_string()).or_default();
                 s_acc.requests = s_acc.requests.saturating_add(1);
                 s_acc.cost += cost;
                 s_acc.tokens = s_acc.tokens.saturating_add(tokens);
             }
         }
+    }
 
-        let peak_hour = compute_peak_hour(&matrix);
-        let (weekday_share_pct, weekend_share_pct) = compute_weekday_weekend_share(&matrix);
-        let providers = compute_provider_shares(provider_map, total_cost, total_tokens);
-        let session_shape = compute_session_shape(&session_map);
+    /// Merge `recent` records onto this historical base and compute the final profile.
+    #[must_use]
+    pub fn merge_records_in(
+        &self,
+        recent: &[Record],
+        tz: TimezoneMode,
+        min_date: Option<NaiveDate>,
+    ) -> ActivityProfileData {
+        let mut combined = self.clone();
+        combined.fold_records_in(recent, tz, min_date);
+        combined.finalize()
+    }
 
-        Self {
-            matrix,
+    #[must_use]
+    fn finalize(self) -> ActivityProfileData {
+        let peak_hour = compute_peak_hour(&self.matrix);
+        let (weekday_share_pct, weekend_share_pct) = compute_weekday_weekend_share(&self.matrix);
+        let providers =
+            compute_provider_shares(self.provider_map, self.total_cost, self.total_tokens);
+        let session_shape = compute_session_shape(&self.session_map);
+
+        ActivityProfileData {
+            matrix: self.matrix,
             peak_hour,
             weekday_share_pct,
             weekend_share_pct,
-            total_tokens,
-            total_cost,
-            total_requests,
+            total_tokens: self.total_tokens,
+            total_cost: self.total_cost,
+            total_requests: self.total_requests,
             providers,
             session_shape,
         }
+    }
+}
+
+impl ActivityProfileData {
+    /// Build a 24×7 activity profile, provider breakdown, and session KPIs from `records` in `tz`.
+    #[cfg_attr(not(test), allow(dead_code))]
+    #[must_use]
+    pub fn from_records_in(records: &[Record], tz: TimezoneMode) -> Self {
+        ActivityProfileBase::from_records_in(records, tz, None).finalize()
     }
 }
 
@@ -208,7 +259,7 @@ fn compute_provider_shares(
     providers
 }
 
-fn compute_session_shape(session_map: &HashMap<&str, SessionAccum>) -> SessionShape {
+fn compute_session_shape(session_map: &HashMap<String, SessionAccum>) -> SessionShape {
     let session_count = session_map.len();
     if session_count == 0 {
         return SessionShape::default();
@@ -238,7 +289,7 @@ fn compute_session_shape(session_map: &HashMap<&str, SessionAccum>) -> SessionSh
 /// Linear-interpolation percentile (`p` in `0.0..=100.0`) over a pre-sorted slice.
 #[must_use]
 pub fn percentile_f64(sorted: &[f64], p: f64) -> f64 {
-    if sorted.is_empty() {
+    if sorted.is_empty() || !p.is_finite() {
         return 0.0;
     }
     if sorted.len() == 1 {
@@ -248,25 +299,72 @@ pub fn percentile_f64(sorted: &[f64], p: f64) -> f64 {
     #[allow(clippy::cast_precision_loss)]
     let rank = (clamped / 100.0) * (sorted.len() - 1) as f64;
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let lo = rank.floor() as usize;
+    let lo = (rank.floor() as usize).min(sorted.len() - 1);
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let hi = rank.ceil() as usize;
+    let hi = (rank.ceil() as usize).min(sorted.len() - 1);
     #[allow(clippy::cast_precision_loss)]
     let frac = rank - lo as f64;
     sorted[lo] + frac * (sorted[hi] - sorted[lo])
 }
 
-fn provider_name(record: &Record) -> String {
-    let provider = display::infer_api_provider(record.model.as_deref().unwrap_or(""));
-    if provider.is_empty() {
-        "Other".to_string()
+/// Render the 24×7 Activity Profile & Usage Distribution view.
+pub fn render(frame: &mut Frame, area: Rect, data: Option<&ActivityProfileData>, no_cost: bool) {
+    if area.width < 30 || area.height < 16 {
+        render_placeholder(frame, area, "Terminal too small for activity profile");
+        return;
+    }
+
+    let Some(profile) = data else {
+        render_placeholder(frame, area, "No usage data available for activity profile");
+        return;
+    };
+    if profile.total_requests == 0 {
+        render_placeholder(frame, area, "No usage data available for activity profile");
+        return;
+    }
+
+    let horizontal_bottom = area.width >= 76;
+    let top_height = if horizontal_bottom {
+        if area.height >= 17 {
+            11
+        } else {
+            10
+        }
+    } else if area.height >= 20 {
+        11
     } else {
-        provider.to_string()
+        10
+    };
+
+    let [top_area, bottom_area] =
+        Layout::vertical([Constraint::Length(top_height), Constraint::Min(6)]).areas(area);
+
+    render_matrix_section(frame, top_area, profile);
+
+    if horizontal_bottom {
+        let [left, right] = if area.width < 88 {
+            Layout::horizontal([Constraint::Min(40), Constraint::Length(36)]).areas(bottom_area)
+        } else {
+            Layout::horizontal([Constraint::Percentage(58), Constraint::Percentage(42)])
+                .areas(bottom_area)
+        };
+        render_provider_share(frame, left, profile, no_cost);
+        render_session_shape(frame, right, &profile.session_shape, no_cost);
+    } else if bottom_area.height >= 9 {
+        let [upper, lower] =
+            Layout::vertical([Constraint::Min(3), Constraint::Length(6)]).areas(bottom_area);
+        render_provider_share(frame, upper, profile, no_cost);
+        render_session_shape(frame, lower, &profile.session_shape, no_cost);
+    } else {
+        let [upper, lower] =
+            Layout::vertical([Constraint::Percentage(50), Constraint::Percentage(50)])
+                .areas(bottom_area);
+        render_provider_share(frame, upper, profile, no_cost);
+        render_session_shape(frame, lower, &profile.session_shape, no_cost);
     }
 }
 
-/// Render the 24×7 Activity Profile & Usage Distribution view.
-pub fn render(frame: &mut Frame, area: Rect, data: Option<&ActivityProfileData>) {
+fn render_placeholder(frame: &mut Frame, area: Rect, message: &str) {
     let outer = Block::default()
         .borders(Borders::ALL)
         .border_style(theme::border())
@@ -277,49 +375,7 @@ pub fn render(frame: &mut Frame, area: Rect, data: Option<&ActivityProfileData>)
         .style(theme::text());
     let inner = outer.inner(area);
     frame.render_widget(outer, area);
-
-    if inner.width < 28 || inner.height < 11 {
-        frame.render_widget(
-            Paragraph::new("Terminal too small for activity profile").style(theme::text_dim()),
-            inner,
-        );
-        return;
-    }
-
-    let Some(profile) = data else {
-        frame.render_widget(
-            Paragraph::new("No usage data available for activity profile").style(theme::text_dim()),
-            inner,
-        );
-        return;
-    };
-    if profile.total_requests == 0 {
-        frame.render_widget(
-            Paragraph::new("No usage data available for activity profile").style(theme::text_dim()),
-            inner,
-        );
-        return;
-    }
-
-    let top_height = if inner.height >= 18 { 11 } else { 10 };
-    let [top_area, bottom_area] =
-        Layout::vertical([Constraint::Length(top_height), Constraint::Min(4)]).areas(inner);
-
-    render_matrix_section(frame, top_area, profile);
-
-    if inner.width >= 80 {
-        let [left, right] =
-            Layout::horizontal([Constraint::Percentage(58), Constraint::Percentage(42)])
-                .areas(bottom_area);
-        render_provider_share(frame, left, profile);
-        render_session_shape(frame, right, &profile.session_shape);
-    } else {
-        let [upper, lower] =
-            Layout::vertical([Constraint::Percentage(55), Constraint::Percentage(45)])
-                .areas(bottom_area);
-        render_provider_share(frame, upper, profile);
-        render_session_shape(frame, lower, &profile.session_shape);
-    }
+    frame.render_widget(Paragraph::new(message).style(theme::text_dim()), inner);
 }
 
 fn render_matrix_section(frame: &mut Frame, area: Rect, profile: &ActivityProfileData) {
@@ -372,7 +428,7 @@ fn render_matrix_section(frame: &mut Frame, area: Rect, profile: &ActivityProfil
             },
         ));
         for hour in 0..24 {
-            let level = matrix_level(profile.matrix[day_idx][hour], max_cell);
+            let level = intensity_level(profile.matrix[day_idx][hour], max_cell);
             let (glyph, color) = level_glyph_and_color(level, cell_width);
             spans.push(Span::styled(
                 glyph,
@@ -413,11 +469,22 @@ fn render_matrix_section(frame: &mut Frame, area: Rect, profile: &ActivityProfil
     }
 }
 
-fn render_provider_share(frame: &mut Frame, area: Rect, profile: &ActivityProfileData) {
+#[allow(clippy::too_many_lines)]
+fn render_provider_share(
+    frame: &mut Frame,
+    area: Rect,
+    profile: &ActivityProfileData,
+    no_cost: bool,
+) {
+    let title = if !no_cost && profile.total_cost > 0.0 {
+        " Provider Share (by cost) "
+    } else {
+        " Provider Share (by tokens) "
+    };
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(theme::border())
-        .title(Span::styled(" Provider Share ", theme::header()))
+        .title(Span::styled(title, theme::header()))
         .style(theme::card());
     let inner = block.inner(area);
     frame.render_widget(block, area);
@@ -434,65 +501,112 @@ fn render_provider_share(frame: &mut Frame, area: Rect, profile: &ActivityProfil
         return;
     }
 
-    let name_width = 11_usize;
-    let show_reqs = inner.width >= 54;
-    let show_tokens = inner.width >= 42;
     let max_rows = inner.height as usize;
+    let inner_w = usize::from(inner.width);
+    let name_width = if inner.width < 28 { 8_usize } else { 11_usize };
 
-    for (row_idx, provider) in profile.providers.iter().take(max_rows).enumerate() {
-        let name = truncate_label(&provider.name, name_width);
-        let pct_str = format!("{:5.1}%", provider.share_pct);
-        let cost_str = format_cost(provider.cost);
-        let tok_str = format_tokens_short(provider.tokens);
-        let req_str = format!("{} req", provider.requests);
+    let formatted: Vec<_> = profile
+        .providers
+        .iter()
+        .take(max_rows)
+        .map(|p| {
+            let name = truncate_label(&p.name, name_width);
+            let pct_str = format!("{:5.1}%", p.share_pct);
+            let cost_str = format_cost(p.cost);
+            let tok_str = format_tokens_short(p.tokens);
+            let req_str = format!("{} req", p.requests);
+            (p, name, pct_str, cost_str, tok_str, req_str)
+        })
+        .collect();
 
-        let mut suffix_len = 2 + pct_str.len() + 2 + cost_str.len();
-        if show_tokens {
-            suffix_len += 2 + tok_str.len();
-        }
-        if show_reqs {
-            suffix_len += 2 + req_str.len();
-        }
+    let max_pct_w = formatted
+        .iter()
+        .map(|(_, _, pct, _, _, _)| pct.len())
+        .max()
+        .unwrap_or(6);
+    let max_cost_w = formatted
+        .iter()
+        .map(|(_, _, _, cost, _, _)| cost.len())
+        .max()
+        .unwrap_or(0);
+    let max_tok_w = formatted
+        .iter()
+        .map(|(_, _, _, _, tok, _)| tok.len())
+        .max()
+        .unwrap_or(0);
+    let max_req_w = formatted
+        .iter()
+        .map(|(_, _, _, _, _, req)| req.len())
+        .max()
+        .unwrap_or(0);
 
-        let bar_budget = usize::from(inner.width).saturating_sub(name_width + 2 + suffix_len);
-        let bar_width = bar_budget.clamp(4, 24);
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let filled =
-            ((provider.share_pct.clamp(0.0, 100.0) / 100.0) * bar_width as f64).round() as usize;
-        let filled = filled.min(bar_width);
-        let empty = bar_width.saturating_sub(filled);
+    let show_cost = !no_cost && inner_w >= name_width + 2 + max_pct_w + 2 + max_cost_w;
+    let cost_cols = if show_cost { 2 + max_cost_w } else { 0 };
+    let show_tokens = (no_cost || inner.width >= 42)
+        && inner_w >= name_width + 2 + max_pct_w + cost_cols + 2 + max_tok_w;
+    let tok_cols = if show_tokens { 2 + max_tok_w } else { 0 };
+    let show_reqs = inner.width >= 54
+        && inner_w >= name_width + 2 + max_pct_w + cost_cols + tok_cols + 2 + max_req_w;
+    let req_cols = if show_reqs { 2 + max_req_w } else { 0 };
 
+    let suffix_len = 2 + max_pct_w + cost_cols + tok_cols + req_cols;
+    // Account for the single space between name and bar when a bar is rendered.
+    let bar_budget = inner_w.saturating_sub(name_width + 1 + suffix_len);
+    let bar_width = if bar_budget >= 4 {
+        bar_budget.min(24)
+    } else {
+        0
+    };
+
+    for (row_idx, (provider, name, pct_str, cost_str, tok_str, req_str)) in
+        formatted.into_iter().enumerate()
+    {
         let color = theme::provider_color(&provider.name);
-        let mut spans = vec![
-            Span::styled(
-                format!("{name:<name_width$}"),
-                Style::default()
-                    .fg(color)
-                    .bg(theme::SURFACE)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(" ", theme::card()),
-            Span::styled(
+        let mut spans = vec![Span::styled(
+            format!("{name:<name_width$}"),
+            Style::default()
+                .fg(color)
+                .bg(theme::SURFACE)
+                .add_modifier(Modifier::BOLD),
+        )];
+
+        if bar_width > 0 {
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let filled = ((provider.share_pct.clamp(0.0, 100.0) / 100.0) * bar_width as f64).round()
+                as usize;
+            let filled = filled.min(bar_width);
+            let empty = bar_width.saturating_sub(filled);
+            spans.push(Span::styled(" ", theme::card()));
+            spans.push(Span::styled(
                 "█".repeat(filled),
                 Style::default().fg(color).bg(theme::SURFACE),
-            ),
-            Span::styled(
+            ));
+            spans.push(Span::styled(
                 "░".repeat(empty),
                 Style::default().fg(theme::BORDER).bg(theme::SURFACE),
-            ),
-            Span::styled(format!("  {pct_str}"), theme::card_value()),
-            Span::styled(format!("  {cost_str}"), theme::card()),
-        ];
+            ));
+        }
 
+        spans.push(Span::styled(
+            format!("  {pct_str:>max_pct_w$}"),
+            theme::card_value(),
+        ));
+
+        if show_cost {
+            spans.push(Span::styled(
+                format!("  {cost_str:>max_cost_w$}"),
+                theme::card(),
+            ));
+        }
         if show_tokens {
             spans.push(Span::styled(
-                format!("  {tok_str}"),
+                format!("  {tok_str:>max_tok_w$}"),
                 theme::card_secondary(),
             ));
         }
         if show_reqs {
             spans.push(Span::styled(
-                format!("  {req_str}"),
+                format!("  {req_str:>max_req_w$}"),
                 theme::card_secondary(),
             ));
         }
@@ -509,7 +623,7 @@ fn render_provider_share(frame: &mut Frame, area: Rect, profile: &ActivityProfil
     }
 }
 
-fn render_session_shape(frame: &mut Frame, area: Rect, shape: &SessionShape) {
+fn render_session_shape(frame: &mut Frame, area: Rect, shape: &SessionShape, no_cost: bool) {
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(theme::border())
@@ -530,32 +644,46 @@ fn render_session_shape(frame: &mut Frame, area: Rect, shape: &SessionShape) {
         return;
     }
 
-    let rows = [
+    let label_width = if inner.width < 38 { 12_usize } else { 13_usize };
+    let value_budget = usize::from(inner.width).saturating_sub(label_width);
+    let format_pair = |med: String, p90: String| -> String {
+        let wide = format!("med {med} · p90 {p90}");
+        if wide.chars().count() <= value_budget {
+            wide
+        } else {
+            let tight = format!("med {med}·p90 {p90}");
+            if tight.chars().count() <= value_budget {
+                tight
+            } else {
+                format!("{med} / {p90}")
+            }
+        }
+    };
+
+    let mut rows = vec![
         ("Sessions", format!("{}", shape.session_count)),
         (
             "Reqs / sess",
-            format!(
-                "med {:.1} · p90 {:.1}",
-                shape.median_requests, shape.p90_requests
+            format_pair(
+                format!("{:.1}", shape.median_requests),
+                format!("{:.1}", shape.p90_requests),
             ),
-        ),
-        (
-            "Cost / sess",
-            format!(
-                "med {} · p90 {}",
-                format_cost(shape.median_cost),
-                format_cost(shape.p90_cost)
-            ),
-        ),
-        (
-            "Avg tokens",
-            format!("{} / sess", format_tokens_short(shape.avg_tokens)),
         ),
     ];
+    if !no_cost {
+        rows.push((
+            "Cost / sess",
+            format_pair(format_cost(shape.median_cost), format_cost(shape.p90_cost)),
+        ));
+    }
+    rows.push((
+        "Avg tokens",
+        format!("{} / sess", format_tokens_short(shape.avg_tokens)),
+    ));
 
     for (idx, (label, value)) in rows.iter().take(inner.height as usize).enumerate() {
         let line = Line::from(vec![
-            Span::styled(format!("{label:<13}"), theme::card_label()),
+            Span::styled(format!("{label:<label_width$}"), theme::card_label()),
             Span::styled(value.clone(), theme::card_value()),
         ]);
         frame.render_widget(
@@ -584,15 +712,6 @@ fn build_hour_axis(cell_width: u16) -> String {
         }
     }
     String::from_utf8(buf).unwrap_or_default()
-}
-
-fn matrix_level(tokens: u64, max_tokens: u64) -> u8 {
-    if tokens == 0 || max_tokens == 0 {
-        return 0;
-    }
-    #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
-    let level = ((tokens as f64 / max_tokens as f64).sqrt() * 4.0).ceil() as u8;
-    level.clamp(1, 4)
 }
 
 fn level_color(level: u8) -> Color {
@@ -727,10 +846,218 @@ mod tests {
     }
 
     #[test]
-    fn percentile_handles_empty_single_and_interpolated_slices() {
+    fn percentile_handles_empty_single_interpolated_and_non_finite_p() {
         assert!((percentile_f64(&[], 50.0) - 0.0).abs() < 1e-9);
         assert!((percentile_f64(&[42.0], 90.0) - 42.0).abs() < 1e-9);
         assert!((percentile_f64(&[1.0, 2.0, 3.0, 4.0], 50.0) - 2.5).abs() < 1e-9);
+        assert!((percentile_f64(&[1.0, 2.0, 3.0], f64::NAN) - 0.0).abs() < 1e-9);
+        assert!((percentile_f64(&[1.0, 2.0, 3.0], f64::INFINITY) - 0.0).abs() < 1e-9);
+        assert!((percentile_f64(&[1.0, 2.0, 3.0], f64::NEG_INFINITY) - 0.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn incremental_base_merge_matches_full_aggregation() {
+        let historical = vec![
+            rec(1, 8, "claude-opus-5", 100, 1.0, Some("split-sess")),
+            rec(6, 14, "claude-opus-5", 400, 0.8, Some("split-sess")),
+            rec(7, 9, "gpt-5", 200, 0.3, Some("old-sess")),
+        ];
+        let recent = vec![
+            rec(8, 14, "claude-opus-5", 600, 1.2, Some("split-sess")),
+            rec(11, 20, "gemini-2.5-flash", 300, 0.2, Some("new-sess")),
+        ];
+        let min_date = NaiveDate::from_ymd_opt(2026, 7, 5).unwrap();
+
+        let base =
+            ActivityProfileBase::from_records_in(&historical, TimezoneMode::Utc, Some(min_date));
+        let merged = base.merge_records_in(&recent, TimezoneMode::Utc, Some(min_date));
+
+        let filtered_all: Vec<Record> = historical
+            .into_iter()
+            .chain(recent)
+            .filter(|r| timestamp::date_for(r.timestamp, TimezoneMode::Utc) >= min_date)
+            .collect();
+        let expected = ActivityProfileData::from_records_in(&filtered_all, TimezoneMode::Utc);
+        assert_eq!(merged, expected);
+    }
+
+    fn buffer_text(terminal: &Terminal<TestBackend>) -> String {
+        terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(ratatui::buffer::Cell::symbol)
+            .collect()
+    }
+
+    fn buffer_lines(terminal: &Terminal<TestBackend>) -> Vec<String> {
+        let buf = terminal.backend().buffer();
+        let area = *buf.area();
+        (area.y..area.y + area.height)
+            .map(|y| {
+                (area.x..area.x + area.width)
+                    .map(|x| buf[(x, y)].symbol())
+                    .collect()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn renders_all_four_session_shape_rows_and_matrix_intact_on_80x24() {
+        // Use a realistic 80x22 fullscreen content area (80x24 terminal minus header + status bar).
+        let records = vec![
+            rec(6, 14, "claude-opus-5", 10_000, 12.34, Some("s1")),
+            rec(8, 10, "gpt-5", 5_000, 123.00, Some("s2")),
+            rec(11, 18, "gemini-2.5-flash", 2_000, 1.00, Some("s3")),
+        ];
+        let profile = ActivityProfileData::from_records_in(&records, TimezoneMode::Utc);
+
+        let backend = TestBackend::new(80, 22);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| {
+                let area = frame.area();
+                render(frame, area, Some(&profile), false);
+            })
+            .unwrap();
+
+        let text = buffer_text(&terminal);
+        // 24x7 matrix intact
+        assert!(text.contains("24×7 Activity Matrix"));
+        for day in WEEKDAY_LABELS {
+            assert!(text.contains(day), "missing weekday {day}");
+        }
+        assert!(text.contains("Peak "));
+        // Provider share subtitle
+        assert!(text.contains("Provider Share (by cost)"));
+        // All 4 Session Shape KPI rows intact without clipping
+        assert!(text.contains("Session Shape"));
+        assert!(text.contains("Sessions"));
+        assert!(text.contains("Reqs / sess"));
+        assert!(text.contains("Cost / sess"));
+        assert!(text.contains("Avg tokens"));
+        assert!(text.contains("$12.34"));
+        assert!(text.contains("$100.87") || text.contains("p90"));
+    }
+
+    #[test]
+    fn vertical_stack_renders_all_four_session_shape_rows() {
+        let records = vec![
+            rec(6, 14, "claude-opus-5", 10_000, 1.25, Some("s1")),
+            rec(8, 10, "gpt-5", 5_000, 0.50, Some("s2")),
+        ];
+        let profile = ActivityProfileData::from_records_in(&records, TimezoneMode::Utc);
+
+        let backend = TestBackend::new(64, 22);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| render(frame, frame.area(), Some(&profile), false))
+            .unwrap();
+
+        let text = buffer_text(&terminal);
+        assert!(text.contains("24×7 Activity Matrix"));
+        assert!(text.contains("Sessions"));
+        assert!(text.contains("Reqs / sess"));
+        assert!(text.contains("Cost / sess"));
+        assert!(text.contains("Avg tokens"));
+    }
+
+    #[test]
+    fn tiny_terminals_never_render_blank_matrix_box() {
+        let records = vec![rec(6, 14, "claude-opus-5", 10_000, 1.25, Some("s1"))];
+        let profile = ActivityProfileData::from_records_in(&records, TimezoneMode::Utc);
+
+        for (width, height) in [(29, 20), (30, 13), (31, 14), (31, 15), (80, 15)] {
+            let backend = TestBackend::new(width, height);
+            let mut terminal = Terminal::new(backend).unwrap();
+            terminal
+                .draw(|frame| render(frame, frame.area(), Some(&profile), false))
+                .unwrap();
+
+            let text = buffer_text(&terminal);
+            assert!(
+                !text.contains("24×7 Activity Matrix"),
+                "rendered blank matrix box at {width}x{height}"
+            );
+            assert!(
+                text.contains("Terminal too small"),
+                "expected small-terminal guard at {width}x{height}"
+            );
+        }
+    }
+
+    #[test]
+    fn provider_share_aligns_columns_and_omits_bar_on_narrow_widths() {
+        let records = vec![
+            rec(6, 14, "claude-opus-5", 100_000, 1234.56, Some("s1")),
+            rec(8, 10, "gpt-5", 500, 0.05, Some("s2")),
+        ];
+        let profile = ActivityProfileData::from_records_in(&records, TimezoneMode::Utc);
+
+        // Wide enough for shared bars: both rows must have the exact same percentage column.
+        let backend = TestBackend::new(100, 22);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| render(frame, frame.area(), Some(&profile), false))
+            .unwrap();
+        let lines = buffer_lines(&terminal);
+        let anth = lines
+            .iter()
+            .find(|l| l.contains("Anthropic"))
+            .expect("Anthropic row");
+        let oai = lines
+            .iter()
+            .find(|l| l.contains("OpenAI"))
+            .expect("OpenAI row");
+        assert_eq!(
+            anth.find('%'),
+            oai.find('%'),
+            "percentage columns should align across rows:\n{anth}\n{oai}"
+        );
+
+        // Narrow widths where bar_budget < 4 omit the bar instead of clamping up and overflowing.
+        for width in [18_u16, 30, 32] {
+            let narrow_backend = TestBackend::new(width, 6);
+            let mut narrow_term = Terminal::new(narrow_backend).unwrap();
+            narrow_term
+                .draw(|frame| render_provider_share(frame, frame.area(), &profile, false))
+                .unwrap();
+            let narrow_text = buffer_text(&narrow_term);
+            assert!(
+                !narrow_text.contains('█'),
+                "bar should be omitted when budget < 4 at width {width}: {narrow_text}"
+            );
+            assert!(narrow_text.contains('%'));
+            if width >= 30 {
+                assert!(
+                    narrow_text.contains("$1235") && narrow_text.contains("$0.05"),
+                    "costs should render intact at width {width}: {narrow_text}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn no_cost_mode_omits_dollar_amounts_and_uses_token_subtitle() {
+        let records = vec![
+            rec(6, 14, "claude-opus-5", 10_000, 0.0, Some("s1")),
+            rec(8, 10, "gpt-5", 5_000, 0.0, Some("s2")),
+        ];
+        let profile = ActivityProfileData::from_records_in(&records, TimezoneMode::Utc);
+
+        let backend = TestBackend::new(90, 22);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| render(frame, frame.area(), Some(&profile), true))
+            .unwrap();
+
+        let text = buffer_text(&terminal);
+        assert!(text.contains("Provider Share (by tokens)"));
+        assert!(!text.contains("$0.00"));
+        assert!(!text.contains("Cost / sess"));
+        assert!(text.contains("Sessions"));
+        assert!(text.contains("Avg tokens"));
     }
 
     #[test]
@@ -752,20 +1079,14 @@ mod tests {
             terminal
                 .draw(|frame| {
                     let area = frame.area();
-                    render(frame, area, data);
+                    render(frame, area, data, false);
                 })
                 .unwrap();
 
             if width == 120 {
-                let text: String = terminal
-                    .backend()
-                    .buffer()
-                    .content()
-                    .iter()
-                    .map(ratatui::buffer::Cell::symbol)
-                    .collect();
+                let text = buffer_text(&terminal);
                 assert!(text.contains("24×7 Activity Matrix"));
-                assert!(text.contains("Provider Share"));
+                assert!(text.contains("Provider Share (by cost)"));
                 assert!(text.contains("Session Shape"));
                 assert!(text.contains("Anthropic"));
                 assert!(text.contains("14:00"));

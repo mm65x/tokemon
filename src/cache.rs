@@ -45,6 +45,18 @@ impl Cache {
         Self::open_read_only_path(&Self::db_path(), busy_timeout)
     }
 
+    /// Open an isolated in-memory SQLite cache with the full schema for unit tests.
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn open_in_memory() -> Self {
+        let conn = Connection::open_in_memory().expect("in-memory sqlite");
+        conn.busy_timeout(Duration::from_secs(5))
+            .expect("busy timeout");
+        let cache = Self { conn };
+        cache.init_schema().expect("init schema");
+        cache
+    }
+
     fn open_writable_path(db_path: &Path, busy_timeout: Duration) -> crate::error::Result<Self> {
         let already_initialized = INITIALIZED_PATHS
             .get_or_init(|| Mutex::new(HashSet::new()))

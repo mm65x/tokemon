@@ -48,32 +48,59 @@ pub fn gauge_color(pct: f64) -> Color {
     }
 }
 
-/// Resolve the configured limit matching `scope` (falling back to daily on `AllTime`).
+/// Resolve the configured budget scope, label, and limit for `scope`,
+/// falling back to the next configured budget period when `scope` has none.
+///
+/// Fallback chains:
+/// - `Today` -> daily -> weekly -> monthly
+/// - `Week` -> weekly -> monthly -> daily
+/// - `Month` -> monthly -> weekly -> daily
+/// - `AllTime` -> monthly -> weekly -> daily
 #[must_use]
-pub fn limit_for_scope(budget: &BudgetConfig, scope: Scope) -> Option<(&'static str, f64)> {
-    let candidate = match scope {
-        Scope::Today | Scope::AllTime => budget.daily.map(|limit| ("Daily budget", limit)),
-        Scope::Week => budget.weekly.map(|limit| ("Weekly budget", limit)),
-        Scope::Month => budget.monthly.map(|limit| ("Monthly budget", limit)),
+pub fn resolve_budget_for_scope(
+    budget: &BudgetConfig,
+    scope: Scope,
+) -> Option<(Scope, &'static str, f64)> {
+    let order = match scope {
+        Scope::Today => [Scope::Today, Scope::Week, Scope::Month],
+        Scope::Week => [Scope::Week, Scope::Month, Scope::Today],
+        Scope::Month | Scope::AllTime => [Scope::Month, Scope::Week, Scope::Today],
     };
-    candidate.filter(|(_, limit)| limit.is_finite() && *limit > 0.0)
+
+    order.into_iter().find_map(|candidate_scope| {
+        let (label, limit) = match candidate_scope {
+            Scope::Today => ("Daily budget", budget.daily?),
+            Scope::Week => ("Weekly budget", budget.weekly?),
+            Scope::Month => ("Monthly budget", budget.monthly?),
+            Scope::AllTime => return None,
+        };
+        (limit.is_finite() && limit > 0.0).then_some((candidate_scope, label, limit))
+    })
 }
 
-/// Return whether a valid budget limit is configured for `scope`.
+/// Resolve the configured budget label and limit for `scope` (with fallback).
+#[cfg_attr(not(test), allow(dead_code))]
 #[must_use]
-pub fn has_active_budget(budget: &BudgetConfig, scope: Scope) -> bool {
-    limit_for_scope(budget, scope).is_some()
+pub fn limit_for_scope(budget: &BudgetConfig, scope: Scope) -> Option<(&'static str, f64)> {
+    resolve_budget_for_scope(budget, scope).map(|(_, label, limit)| (label, limit))
+}
+
+/// Return whether a valid budget strip should be shown for `app`.
+#[must_use]
+pub fn has_active_budget(app: &App) -> bool {
+    active_budget(app).is_some()
 }
 
 /// Resolve the active budget label, current spend, and limit for `app`.
+///
+/// Returns `None` when `--no-cost` is enabled or no positive finite budget is configured.
 #[must_use]
 pub fn active_budget(app: &App) -> Option<ActiveBudget> {
-    let (label, limit) = limit_for_scope(&app.config.budget, app.scope)?;
-    let spent = match app.scope {
-        Scope::Today | Scope::AllTime => app.cards[Scope::Today.card_index()].cost,
-        Scope::Week => app.cards[Scope::Week.card_index()].cost,
-        Scope::Month => app.cards[Scope::Month.card_index()].cost,
-    };
+    if app.config.no_cost {
+        return None;
+    }
+    let (budget_scope, label, limit) = resolve_budget_for_scope(&app.config.budget, app.scope)?;
+    let spent = app.cards[budget_scope.card_index()].cost;
     Some(ActiveBudget {
         label,
         spent,
@@ -171,35 +198,62 @@ mod tests {
     }
 
     #[test]
-    fn limit_resolution_matches_scope_and_alltime_fallback() {
-        let cfg = BudgetConfig {
+    fn limit_resolution_matches_scope_and_fallback_chains() {
+        let daily_and_weekly = BudgetConfig {
             daily: Some(15.0),
             weekly: Some(75.0),
             monthly: None,
         };
         assert_eq!(
-            limit_for_scope(&cfg, Scope::Today),
-            Some(("Daily budget", 15.0))
+            resolve_budget_for_scope(&daily_and_weekly, Scope::Today),
+            Some((Scope::Today, "Daily budget", 15.0))
         );
         assert_eq!(
-            limit_for_scope(&cfg, Scope::Week),
-            Some(("Weekly budget", 75.0))
+            resolve_budget_for_scope(&daily_and_weekly, Scope::Week),
+            Some((Scope::Week, "Weekly budget", 75.0))
         );
-        assert_eq!(limit_for_scope(&cfg, Scope::Month), None);
+        // Month & AllTime fall back: monthly -> weekly -> daily
         assert_eq!(
-            limit_for_scope(&cfg, Scope::AllTime),
-            Some(("Daily budget", 15.0))
+            resolve_budget_for_scope(&daily_and_weekly, Scope::Month),
+            Some((Scope::Week, "Weekly budget", 75.0))
         );
-        assert!(has_active_budget(&cfg, Scope::AllTime));
-        assert!(!has_active_budget(&cfg, Scope::Month));
+        assert_eq!(
+            resolve_budget_for_scope(&daily_and_weekly, Scope::AllTime),
+            Some((Scope::Week, "Weekly budget", 75.0))
+        );
+
+        let monthly_only = BudgetConfig {
+            daily: None,
+            weekly: None,
+            monthly: Some(250.0),
+        };
+        for scope in Scope::ALL {
+            assert_eq!(
+                resolve_budget_for_scope(&monthly_only, scope),
+                Some((Scope::Month, "Monthly budget", 250.0))
+            );
+        }
+
+        let daily_only = BudgetConfig {
+            daily: Some(10.0),
+            weekly: None,
+            monthly: None,
+        };
+        for scope in Scope::ALL {
+            assert_eq!(
+                limit_for_scope(&daily_only, scope),
+                Some(("Daily budget", 10.0))
+            );
+        }
 
         let non_positive = BudgetConfig {
             daily: Some(0.0),
             weekly: Some(-5.0),
-            monthly: None,
+            monthly: Some(f64::NAN),
         };
-        assert!(!has_active_budget(&non_positive, Scope::Today));
-        assert!(!has_active_budget(&non_positive, Scope::Week));
+        for scope in Scope::ALL {
+            assert_eq!(resolve_budget_for_scope(&non_positive, scope), None);
+        }
     }
 
     #[test]

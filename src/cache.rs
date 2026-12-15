@@ -26,6 +26,15 @@ impl Cache {
         Self::open_with_busy_timeout(DEFAULT_BUSY_TIMEOUT)
     }
 
+    #[cfg(test)]
+    pub(crate) fn open_in_memory_for_test() -> Self {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.busy_timeout(Duration::from_secs(5)).unwrap();
+        let cache = Self { conn };
+        cache.init_schema().unwrap();
+        cache
+    }
+
     /// Open the writable cache with a caller-selected lock wait.
     ///
     /// Interactive callers use a short timeout so a cache lock cannot freeze

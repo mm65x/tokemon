@@ -394,6 +394,8 @@ where
                 total_cost,
                 total_requests,
                 unpriced_requests,
+                total_cache_creation_override: None,
+                total_cache_read_override: None,
             }
         })
         .collect()
@@ -401,12 +403,25 @@ where
 
 /// Recompute a `PeriodSummary`'s aggregate totals from its `models` slice.
 pub fn recompute_summary_totals(summary: &mut PeriodSummary) {
+    summary.total_cache_creation_override = None;
+    summary.total_cache_read_override = None;
     summary.total_input = summary.models.iter().map(|m| m.input_tokens).sum();
     summary.total_output = summary.models.iter().map(|m| m.output_tokens).sum();
     summary.total_thinking = summary.models.iter().map(|m| m.thinking_tokens).sum();
     summary.total_cost = summary.models.iter().map(|m| m.cost_usd).sum();
     summary.total_requests = summary.models.iter().map(|m| m.request_count).sum();
     summary.unpriced_requests = summary.models.iter().map(|m| m.unpriced_requests).sum();
+}
+
+/// Zero all `unpriced_requests` counters across summaries and their model rows.
+/// Used when cost calculation is intentionally disabled (`--no-cost`).
+pub fn clear_unpriced_counts(summaries: &mut [PeriodSummary]) {
+    for summary in summaries {
+        summary.unpriced_requests = 0;
+        for mu in &mut summary.models {
+            mu.unpriced_requests = 0;
+        }
+    }
 }
 
 /// Compute `(unpriced_requests, unpriced_models, priced_coverage_pct)` across summaries.
@@ -577,6 +592,8 @@ mod tests {
             total_cost: 0.0,
             total_requests: 3,
             unpriced_requests: 0,
+            total_cache_creation_override: None,
+            total_cache_read_override: None,
         };
         let summaries = vec![summary];
 

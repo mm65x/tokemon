@@ -37,6 +37,9 @@ pub fn print_table(report: &Report, breakdown: bool, col_cfg: &crate::config::Co
         print_compact_table(report, col_cfg);
     }
 
+    if let Some(ref note) = report.truncation_note {
+        println!("Note: {note}");
+    }
     if let Some(note) = format_unpriced_footer(report) {
         println!("{note}");
     }
@@ -671,7 +674,9 @@ pub fn print_markdown(report: &Report, breakdown: bool, col_cfg: &crate::config:
 }
 
 fn md_cell(s: &str) -> String {
-    s.replace('|', "\\|")
+    s.replace("\r\n", " ")
+        .replace(['\r', '\n'], " ")
+        .replace('|', "\\|")
 }
 
 fn md_row(cells: &[String]) -> String {
@@ -843,6 +848,10 @@ pub fn render_markdown(
     cols.push_grand_total_cols(&mut total_row, report);
     lines.push(md_row(&total_row));
 
+    if let Some(ref note) = report.truncation_note {
+        lines.push(String::new());
+        lines.push(format!("Note: {note}"));
+    }
     if let Some(note) = format_unpriced_footer(report) {
         lines.push(String::new());
         lines.push(note);
@@ -853,6 +862,7 @@ pub fn render_markdown(
 
 pub fn print_statusline(
     total_cost: f64,
+    unpriced_requests: u64,
     total_tokens: u64,
     provider_count: usize,
     period_label: &str,
@@ -867,7 +877,7 @@ pub fn print_statusline(
 
     println!(
         "{} | {} | {} | {}",
-        format_cost_styled_for(total_cost, cost_scale, color),
+        format_cost_or_unpriced_styled(total_cost, unpriced_requests, cost_scale, color),
         format_tokens_short(total_tokens),
         provider_str,
         period_label
@@ -901,7 +911,7 @@ pub(crate) fn render_budget(status: &crate::pacemaker::BudgetStatus) -> String {
                 0.0
             };
             let bar = progress_bar(pct, 10);
-            let status_flag = if pct > 100.0 {
+            let status_flag = if limit > 0.0 && spent >= limit {
                 "OVER"
             } else if pct > 90.0 {
                 "!!"
@@ -1065,12 +1075,15 @@ mod tests {
                 total_cost: 1.25,
                 total_requests: 1,
                 unpriced_requests: 0,
+                total_cache_creation_override: None,
+                total_cache_read_override: None,
             }],
             total_cost: 1.25,
             total_tokens: 150,
             unpriced_requests: 0,
             unpriced_models: Vec::new(),
             priced_coverage_pct: None,
+            truncation_note: None,
         };
 
         let cfg = ColumnConfig {
@@ -1133,12 +1146,15 @@ mod tests {
                 total_cost: 1.99,
                 total_requests: 1,
                 unpriced_requests: 0,
+                total_cache_creation_override: None,
+                total_cache_read_override: None,
             }],
             total_cost: 1.99,
             total_tokens: 465,
             unpriced_requests: 0,
             unpriced_models: Vec::new(),
             priced_coverage_pct: None,
+            truncation_note: None,
         };
 
         let parse_rows = |rendered: &str| -> Vec<Vec<String>> {
@@ -1268,12 +1284,15 @@ mod tests {
                 total_cost: 0.0,
                 total_requests: 2,
                 unpriced_requests: 2,
+                total_cache_creation_override: None,
+                total_cache_read_override: None,
             }],
             total_cost: 0.0,
             total_tokens: 150,
             unpriced_requests: 2,
             unpriced_models: vec!["unknown-local-model".to_string()],
             priced_coverage_pct: Some(0.0),
+            truncation_note: None,
         };
 
         let cols = BreakdownCols {
@@ -1341,5 +1360,23 @@ mod tests {
         assert!(rendered.contains("Weekly:"));
         assert!(rendered.contains("[ahead]"));
         assert!(rendered.contains("proj $120.00"));
+
+        // Exact 100% spend must be flagged OVER consistently with exit codes & MCP
+        let at_limit = BudgetStatus {
+            daily: Some(BudgetPeriod {
+                spent: 50.0,
+                limit: 50.0,
+                projected_spend: Some(100.0),
+                pace_status: PaceStatus::Ahead,
+            }),
+            weekly: None,
+            monthly: None,
+        };
+        assert!(super::render_budget(&at_limit).contains("OVER"));
+    }
+
+    #[test]
+    fn md_cell_escapes_pipes_and_replaces_newlines() {
+        assert_eq!(super::md_cell("a|b\nc\r\nd\re"), "a\\|b c d e");
     }
 }

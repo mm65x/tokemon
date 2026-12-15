@@ -51,10 +51,6 @@ impl Fnv1aHasher {
         self.write_bytes(&v.to_le_bytes());
     }
 
-    fn write_u32(&mut self, v: u32) {
-        self.write_bytes(&v.to_le_bytes());
-    }
-
     fn write_str(&mut self, s: &str) {
         self.write_u64(s.len() as u64);
         self.write_bytes(s.as_bytes());
@@ -100,6 +96,13 @@ impl Record {
             + self.thinking_tokens
     }
 
+    #[must_use]
+    fn dedup_timestamp_key(&self) -> i64 {
+        self.timestamp
+            .timestamp_nanos_opt()
+            .unwrap_or_else(|| self.timestamp.timestamp_millis())
+    }
+
     /// Generate a deterministic 64-bit FNV-1a dedup hash from available identity fields.
     /// Uses `message_id` + `request_id` when available, and falls back to a
     /// content-based hash including all token counters so streaming/partial
@@ -127,8 +130,7 @@ impl Record {
             _ => {
                 // Content-based dedup for records without message_id
                 hasher.write_bytes(&[3]);
-                hasher.write_i64(self.timestamp.timestamp());
-                hasher.write_u32(self.timestamp.timestamp_subsec_nanos());
+                hasher.write_i64(self.dedup_timestamp_key());
                 hasher.write_str(&self.provider);
                 hasher.write_str(self.model.as_deref().unwrap_or("unknown"));
                 hasher.write_u64(self.input_tokens);
@@ -140,6 +142,42 @@ impl Record {
             }
         }
         hasher.finish()
+    }
+
+    /// Exact identity comparison matching [`Self::dedup_hash`], used to guard
+    /// against 64-bit hash collisions during deduplication.
+    #[must_use]
+    pub fn same_dedup_identity(&self, other: &Self) -> bool {
+        match (
+            (&self.message_id, &self.request_id),
+            (&other.message_id, &other.request_id),
+        ) {
+            ((Some(m1), Some(r1)), (Some(m2), Some(r2))) => m1 == m2 && r1 == r2,
+            ((Some(m1), None), (Some(m2), None)) => {
+                m1 == m2
+                    && self.model.as_deref().unwrap_or("unknown")
+                        == other.model.as_deref().unwrap_or("unknown")
+                    && self.input_tokens == other.input_tokens
+                    && self.output_tokens == other.output_tokens
+                    && self.cache_read_tokens == other.cache_read_tokens
+                    && self.cache_creation_tokens == other.cache_creation_tokens
+                    && self.cache_creation_1h_tokens == other.cache_creation_1h_tokens
+                    && self.thinking_tokens == other.thinking_tokens
+            }
+            ((None, _), (None, _)) => {
+                self.dedup_timestamp_key() == other.dedup_timestamp_key()
+                    && self.provider == other.provider
+                    && self.model.as_deref().unwrap_or("unknown")
+                        == other.model.as_deref().unwrap_or("unknown")
+                    && self.input_tokens == other.input_tokens
+                    && self.output_tokens == other.output_tokens
+                    && self.cache_read_tokens == other.cache_read_tokens
+                    && self.cache_creation_tokens == other.cache_creation_tokens
+                    && self.cache_creation_1h_tokens == other.cache_creation_1h_tokens
+                    && self.thinking_tokens == other.thinking_tokens
+            }
+            _ => false,
+        }
     }
 
     /// Generate a string dedup key for cache storage.
@@ -166,7 +204,7 @@ impl Record {
                 let model = self.model.as_deref().unwrap_or("unknown");
                 format!(
                     "{}\0{}\0{}\0{}\0{}\0{}\0{}\0{}\0{}",
-                    self.timestamp.timestamp_millis(),
+                    self.dedup_timestamp_key(),
                     self.provider,
                     model,
                     self.input_tokens,
@@ -253,22 +291,36 @@ pub struct PeriodSummary {
     pub total_requests: u64,
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub unpriced_requests: u64,
+    /// Optional preserved cache-creation total when `models` is truncated for display (e.g. `--top`).
+    #[serde(skip)]
+    pub total_cache_creation_override: Option<u64>,
+    /// Optional preserved cache-read total when `models` is truncated for display (e.g. `--top`).
+    #[serde(skip)]
+    pub total_cache_read_override: Option<u64>,
 }
 
 impl PeriodSummary {
     #[must_use]
     pub fn total_cache_creation(&self) -> u64 {
-        self.models.iter().map(|m| m.cache_creation_tokens).sum()
+        self.total_cache_creation_override
+            .unwrap_or_else(|| self.models.iter().map(|m| m.cache_creation_tokens).sum())
     }
 
     #[must_use]
     pub fn total_cache_read(&self) -> u64 {
-        self.models.iter().map(|m| m.cache_read_tokens).sum()
+        self.total_cache_read_override
+            .unwrap_or_else(|| self.models.iter().map(|m| m.cache_read_tokens).sum())
     }
 
     #[must_use]
     pub fn total_cache(&self) -> u64 {
         self.total_cache_creation() + self.total_cache_read()
+    }
+
+    /// Snapshot current cache totals before truncating `self.models` for display.
+    pub fn preserve_cache_totals(&mut self) {
+        self.total_cache_creation_override = Some(self.total_cache_creation());
+        self.total_cache_read_override = Some(self.total_cache_read());
     }
 }
 
@@ -287,6 +339,8 @@ pub struct Report {
     pub unpriced_models: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub priced_coverage_pct: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub truncation_note: Option<String>,
 }
 
 /// Stable machine-readable status document for lightweight clients.
@@ -487,6 +541,20 @@ mod tests {
         r2.cache_creation_tokens = 4;
         assert_ne!(r1.dedup_hash(), r2.dedup_hash());
         assert_ne!(r1.dedup_key(), r2.dedup_key());
+        assert!(!r1.same_dedup_identity(&r2));
+        r2.cache_creation_tokens = 0;
+
+        // Sub-millisecond timestamps must stay consistent across dedup_hash, dedup_key, and identity
+        r1.timestamp = Utc.timestamp_opt(1000, 123_456_789).unwrap();
+        r2.timestamp = Utc.timestamp_opt(1000, 123_456_790).unwrap();
+        assert_ne!(r1.dedup_hash(), r2.dedup_hash());
+        assert_ne!(r1.dedup_key(), r2.dedup_key());
+        assert!(!r1.same_dedup_identity(&r2));
+
+        r2.timestamp = r1.timestamp;
+        assert_eq!(r1.dedup_hash(), r2.dedup_hash());
+        assert_eq!(r1.dedup_key(), r2.dedup_key());
+        assert!(r1.same_dedup_identity(&r2));
     }
 
     #[test]

@@ -2,18 +2,80 @@ use std::collections::HashMap;
 
 use crate::types::Record;
 
+enum HashBucket {
+    Single(usize),
+    Multi(Vec<usize>),
+}
+
+impl HashBucket {
+    fn find_match(&self, result: &[Record], entry: &Record) -> Option<usize> {
+        match self {
+            Self::Single(idx) => result[*idx].same_dedup_identity(entry).then_some(*idx),
+            Self::Multi(indices) => indices
+                .iter()
+                .copied()
+                .find(|&idx| result[idx].same_dedup_identity(entry)),
+        }
+    }
+
+    fn push(&mut self, new_idx: usize) {
+        match self {
+            Self::Single(existing) => {
+                let first = *existing;
+                *self = Self::Multi(vec![first, new_idx]);
+            }
+            Self::Multi(indices) => indices.push(new_idx),
+        }
+    }
+}
+
+fn has_positive_cost(record: &Record) -> bool {
+    record.cost_usd.is_some_and(|c| c > 0.0)
+}
+
 fn is_more_complete(candidate: &Record, existing: &Record) -> bool {
     (
         candidate.output_tokens,
         candidate.total_tokens(),
+        has_positive_cost(candidate),
         candidate.cost_usd.is_some(),
         candidate.cache_creation_1h_tokens,
     ) > (
         existing.output_tokens,
         existing.total_tokens(),
+        has_positive_cost(existing),
         existing.cost_usd.is_some(),
         existing.cache_creation_1h_tokens,
     )
+}
+
+fn merge_missing_metadata(winner: &mut Record, loser: &Record) {
+    if (!has_positive_cost(winner) && has_positive_cost(loser))
+        || (winner.cost_usd.is_none() && loser.cost_usd.is_some())
+    {
+        winner.cost_usd = loser.cost_usd;
+    }
+
+    let winner_model_missing = winner.model.as_deref().is_none_or(|m| m.trim().is_empty());
+    if winner_model_missing {
+        if let Some(ref model) = loser.model {
+            if !model.trim().is_empty() {
+                winner.model = Some(model.clone());
+            }
+        }
+    }
+
+    let winner_session_missing = winner
+        .session_id
+        .as_deref()
+        .is_none_or(|s| s.trim().is_empty());
+    if winner_session_missing {
+        if let Some(ref session_id) = loser.session_id {
+            if !session_id.trim().is_empty() {
+                winner.session_id = Some(session_id.clone());
+            }
+        }
+    }
 }
 
 #[must_use]
@@ -26,18 +88,34 @@ pub fn deduplicate(entries: Vec<Record>) -> Vec<Record> {
 /// complete. Returns `(deduplicated, dropped_count)`.
 #[must_use]
 pub fn deduplicate_with_stats(entries: Vec<Record>) -> (Vec<Record>, usize) {
-    let original_len = entries.len();
-    let mut seen: HashMap<u64, usize> = HashMap::with_capacity(original_len);
-    let mut result = Vec::with_capacity(original_len);
+    deduplicate_with_hash_fn(entries, Record::dedup_hash)
+}
 
-    for entry in entries {
-        let hash = entry.dedup_hash();
-        if let Some(idx) = seen.get(&hash).copied() {
-            if is_more_complete(&entry, &result[idx]) {
-                result[idx] = entry;
+fn deduplicate_with_hash_fn<F>(entries: Vec<Record>, mut hash_fn: F) -> (Vec<Record>, usize)
+where
+    F: FnMut(&Record) -> u64,
+{
+    let original_len = entries.len();
+    let mut seen: HashMap<u64, HashBucket> = HashMap::with_capacity(original_len);
+    let mut result: Vec<Record> = Vec::with_capacity(original_len);
+
+    for mut entry in entries {
+        let hash = hash_fn(&entry);
+        if let Some(bucket) = seen.get_mut(&hash) {
+            if let Some(idx) = bucket.find_match(&result, &entry) {
+                if is_more_complete(&entry, &result[idx]) {
+                    merge_missing_metadata(&mut entry, &result[idx]);
+                    result[idx] = entry;
+                } else {
+                    merge_missing_metadata(&mut result[idx], &entry);
+                }
+            } else {
+                let new_idx = result.len();
+                bucket.push(new_idx);
+                result.push(entry);
             }
         } else {
-            seen.insert(hash, result.len());
+            seen.insert(hash, HashBucket::Single(result.len()));
             result.push(entry);
         }
     }
@@ -139,5 +217,45 @@ mod tests {
         let out = deduplicate(vec![r_flat, r_split]);
         assert_eq!(out[0].cache_creation_1h_tokens, 600);
         assert_eq!(out[0].cache_creation_tokens, 400);
+    }
+
+    #[test]
+    fn positive_cost_outranks_zero_cost_and_merges_missing_metadata() {
+        // Positive cost beats Some(0.0) when tokens tie
+        let r_zero_cost = make_streaming_record("m1", "r1", 100, 50, Some(0.0), 0);
+        let r_pos_cost = make_streaming_record("m1", "r1", 100, 50, Some(0.04), 0);
+        let out = deduplicate(vec![r_zero_cost, r_pos_cost]);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].cost_usd, Some(0.04));
+
+        // When a later chunk with higher output_tokens replaces an earlier chunk
+        // that carried positive cost, model, and session_id, preserve those fields.
+        let earlier = make_streaming_record("m2", "r2", 100, 20, Some(0.07), 0);
+        let mut later = make_streaming_record("m2", "r2", 100, 200, Some(0.0), 0);
+        later.model = None;
+        later.session_id = None;
+
+        let out = deduplicate(vec![earlier, later]);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].output_tokens, 200);
+        assert_eq!(out[0].cost_usd, Some(0.07));
+        assert_eq!(out[0].model.as_deref(), Some("claude-sonnet-4-6"));
+        assert_eq!(out[0].session_id.as_deref(), Some("sess-1"));
+    }
+
+    #[test]
+    fn hash_collision_never_drops_distinct_records() {
+        let a = make_streaming_record("m1", "r1", 100, 50, Some(0.01), 0);
+        let b = make_streaming_record("m2", "r2", 200, 75, Some(0.02), 0);
+        let a_dup = make_streaming_record("m1", "r1", 100, 120, Some(0.03), 0);
+
+        // Force every record into the same 64-bit hash bucket
+        let (deduped, dropped) = deduplicate_with_hash_fn(vec![a, b, a_dup], |_| 0xDEAD_BEEF);
+        assert_eq!(dropped, 1);
+        assert_eq!(deduped.len(), 2);
+        assert_eq!(deduped[0].message_id.as_deref(), Some("m1"));
+        assert_eq!(deduped[0].output_tokens, 120);
+        assert_eq!(deduped[1].message_id.as_deref(), Some("m2"));
+        assert_eq!(deduped[1].output_tokens, 75);
     }
 }

@@ -4,8 +4,21 @@ use crate::display;
 use crate::types::Report;
 
 fn toon_scalar(s: &str) -> String {
-    if s.contains([',', '\n', '\r', '"']) {
-        format!("\"{}\"", s.replace('"', "\"\""))
+    if s.contains([',', '\n', '\r', '\t', '"', '\\']) {
+        let mut escaped = String::with_capacity(s.len() + 2);
+        escaped.push('"');
+        for ch in s.chars() {
+            match ch {
+                '\\' => escaped.push_str("\\\\"),
+                '"' => escaped.push_str("\\\""),
+                '\n' => escaped.push_str("\\n"),
+                '\r' => escaped.push_str("\\r"),
+                '\t' => escaped.push_str("\\t"),
+                other => escaped.push(other),
+            }
+        }
+        escaped.push('"');
+        escaped
     } else {
         s.to_string()
     }
@@ -63,6 +76,9 @@ pub fn render_toon(report: &Report, breakdown: bool) -> String {
     }
     if let Some(cov) = report.priced_coverage_pct {
         let _ = writeln!(out, "priced_coverage_pct: {cov:.1}");
+    }
+    if let Some(ref note) = report.truncation_note {
+        let _ = writeln!(out, "note: {}", toon_scalar(note));
     }
 
     if report.summaries.is_empty() {
@@ -162,12 +178,15 @@ mod tests {
                 total_cost: 0.25,
                 total_requests: 1,
                 unpriced_requests: 0,
+                total_cache_creation_override: None,
+                total_cache_read_override: None,
             }],
             total_cost: 0.25,
             total_tokens: 185,
             unpriced_requests: 0,
             unpriced_models: Vec::new(),
             priced_coverage_pct: Some(100.0),
+            truncation_note: None,
         };
 
         let compact = render_toon(&report, false);
@@ -184,5 +203,14 @@ mod tests {
         ));
         assert!(breakdown
             .contains("  2026-04-01,opus-4-6,Anthropic,Claude Code,100,50,10,20,5,185,0.2500"));
+    }
+
+    #[test]
+    fn toon_scalar_escapes_backslashes_quotes_and_control_chars() {
+        assert_eq!(toon_scalar("plain-text"), "plain-text");
+        assert_eq!(
+            toon_scalar("a\\b\"c\nd\re\tf,g"),
+            "\"a\\\\b\\\"c\\nd\\re\\tf,g\""
+        );
     }
 }

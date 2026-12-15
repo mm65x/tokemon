@@ -286,16 +286,31 @@ pub fn evaluate_in_at(
     }
 }
 
+fn day_start_with_resolver<F>(date: NaiveDate, mut resolve: F) -> DateTime<Utc>
+where
+    F: FnMut(chrono::NaiveDateTime) -> Option<DateTime<Utc>>,
+{
+    for hour in 0..=2 {
+        if let Some(naive) = date.and_hms_opt(hour, 0, 0) {
+            if let Some(dt) = resolve(naive) {
+                return dt;
+            }
+        }
+    }
+    date.and_hms_opt(0, 0, 0).unwrap_or_default().and_utc()
+}
+
 fn day_start_utc(date: NaiveDate, tz: TimezoneMode) -> DateTime<Utc> {
-    let naive = date.and_hms_opt(0, 0, 0).unwrap_or_default();
     match tz {
-        TimezoneMode::Utc => naive.and_utc(),
+        TimezoneMode::Utc => date.and_hms_opt(0, 0, 0).unwrap_or_default().and_utc(),
         TimezoneMode::Local => {
             use chrono::{Local, TimeZone};
-            Local
-                .from_local_datetime(&naive)
-                .earliest()
-                .map_or_else(|| naive.and_utc(), |dt| dt.to_utc())
+            day_start_with_resolver(date, |naive| {
+                Local
+                    .from_local_datetime(&naive)
+                    .earliest()
+                    .map(|dt| dt.to_utc())
+            })
         }
     }
 }
@@ -604,5 +619,31 @@ mod tests {
         let behind = evaluate_in_at(&[rec_behind], &budget, TimezoneMode::Utc, noon);
         assert_eq!(behind.daily.unwrap().pace_status, PaceStatus::Behind);
         assert!((behind.daily.unwrap().projected_spend.unwrap() - 80.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn day_start_steps_forward_across_dst_spring_forward_midnight_gap() {
+        use chrono::Timelike;
+
+        let date = NaiveDate::from_ymd_opt(2026, 10, 18).unwrap();
+        let expected_0100 = date.and_hms_opt(4, 0, 0).unwrap().and_utc(); // e.g. 01:00 UTC-3
+        let resolved_1h = day_start_with_resolver(date, |naive| {
+            if naive.hour() == 0 {
+                None // spring-forward gap at 00:00
+            } else {
+                Some(expected_0100)
+            }
+        });
+        assert_eq!(resolved_1h, expected_0100);
+
+        let expected_0200 = date.and_hms_opt(5, 0, 0).unwrap().and_utc();
+        let resolved_2h = day_start_with_resolver(date, |naive| {
+            if naive.hour() < 2 {
+                None
+            } else {
+                Some(expected_0200)
+            }
+        });
+        assert_eq!(resolved_2h, expected_0200);
     }
 }

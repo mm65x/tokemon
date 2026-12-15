@@ -32,7 +32,6 @@ const FUZZY_BLOCKLIST: &[&str] = &[
     "default",
 ];
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CostStatus {
@@ -43,7 +42,6 @@ pub enum CostStatus {
     Unpriced,
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PricingProvenance {
     pub source: String,
@@ -178,7 +176,6 @@ impl PricingEngine {
     }
 
     /// Explain how `model` would be priced by this engine without mutating records.
-    #[allow(dead_code)]
     #[must_use]
     pub fn explain_pricing(&self, model: &str) -> (CostStatus, PricingProvenance) {
         if model.trim().is_empty() {
@@ -227,7 +224,6 @@ impl PricingEngine {
     }
 
     /// Explain the effective cost status & provenance of a `Record`.
-    #[allow(dead_code)]
     #[must_use]
     pub fn explain_record(&self, record: &Record) -> (CostStatus, PricingProvenance) {
         if record.cost_usd.is_some_and(|c| c > 0.0) {
@@ -701,7 +697,6 @@ impl ModelPricing {
             || self.cache_creation_1h_cost_above_200k.is_some()
     }
 
-    #[allow(dead_code)]
     #[must_use]
     pub fn is_explicit_zero(&self) -> bool {
         self.has_any_rate()

@@ -9,12 +9,20 @@ fn csv_quote(s: &str) -> String {
     }
 }
 
+fn format_csv_cost(cost: f64, request_count: u64, unpriced_requests: u64) -> String {
+    if request_count > 0 && unpriced_requests == request_count && cost == 0.0 {
+        String::new()
+    } else {
+        format!("{cost:.2}")
+    }
+}
+
 pub fn print_csv_compact(report: &Report) {
     println!("date,input,output,cache_write,cache_read,thinking,total_tokens,cost");
     for s in &report.summaries {
         let total = s.total_input + s.total_output + s.total_cache() + s.total_thinking;
         println!(
-            "{},{},{},{},{},{},{},{:.2}",
+            "{},{},{},{},{},{},{},{}",
             csv_quote(&s.label),
             s.total_input,
             s.total_output,
@@ -22,7 +30,7 @@ pub fn print_csv_compact(report: &Report) {
             s.total_cache_read(),
             s.total_thinking,
             total,
-            s.total_cost
+            format_csv_cost(s.total_cost, s.total_requests, s.unpriced_requests)
         );
     }
 }
@@ -33,7 +41,7 @@ pub fn print_csv_breakdown(report: &Report) {
         for m in &s.models {
             let model_total = m.total_tokens();
             println!(
-                "{},{},{},{},{},{},{},{},{},{},{:.2}",
+                "{},{},{},{},{},{},{},{},{},{},{}",
                 csv_quote(&s.label),
                 csv_quote(&display::display_model(&m.model)),
                 csv_quote(display::infer_api_provider(m.effective_raw_model())),
@@ -44,7 +52,7 @@ pub fn print_csv_breakdown(report: &Report) {
                 m.cache_read_tokens,
                 m.thinking_tokens,
                 model_total,
-                m.cost_usd
+                format_csv_cost(m.cost_usd, m.request_count, m.unpriced_requests)
             );
         }
     }
@@ -105,5 +113,14 @@ mod tests {
     #[test]
     fn test_csv_quote_empty() {
         assert_eq!(csv_quote(""), "");
+    }
+
+    #[test]
+    fn test_format_csv_cost_blank_when_all_unpriced() {
+        assert_eq!(format_csv_cost(0.0, 3, 3), "");
+        assert_eq!(format_csv_cost(0.0, 3, 1), "0.00");
+        assert_eq!(format_csv_cost(0.0, 3, 0), "0.00");
+        assert_eq!(format_csv_cost(1.25, 3, 3), "1.25");
+        assert_eq!(format_csv_cost(0.0, 0, 0), "0.00");
     }
 }

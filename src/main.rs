@@ -240,11 +240,20 @@ fn resolve_top_config(cli: &Cli, config: &Config, interval: u64) -> (Config, u64
     (effective_config, tick, offline)
 }
 
-/// Merge two optional dates, taking the later of the two.
+/// Merge two optional start dates, taking the later of the two.
 #[must_use]
 fn merge_since(a: Option<NaiveDate>, b: Option<NaiveDate>) -> Option<NaiveDate> {
     match (a, b) {
         (Some(x), Some(y)) => Some(x.max(y)),
+        (x, y) => x.or(y),
+    }
+}
+
+/// Merge two optional end dates, taking the earlier of the two.
+#[must_use]
+fn merge_until(a: Option<NaiveDate>, b: Option<NaiveDate>) -> Option<NaiveDate> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(x.min(y)),
         (x, y) => x.or(y),
     }
 }
@@ -276,7 +285,15 @@ fn resolve_last_spec(
                 if days < 1 {
                     anyhow::bail!("--last duration must be at least 1d (got '{spec}')");
                 }
-                let since = today - Duration::days(days - 1);
+                let offset = days
+                    .checked_sub(1)
+                    .and_then(Duration::try_days)
+                    .ok_or_else(|| {
+                        anyhow::anyhow!("--last duration '{spec}' is out of supported date range")
+                    })?;
+                let since = today.checked_sub_signed(offset).ok_or_else(|| {
+                    anyhow::anyhow!("--last duration '{spec}' is out of supported date range")
+                })?;
                 Ok((since, None))
             } else {
                 anyhow::bail!(
@@ -292,7 +309,7 @@ fn filter_report_summaries(
     breakdown: bool,
     hide_zero: bool,
     top: Option<usize>,
-) -> Vec<PeriodSummary> {
+) -> (Vec<PeriodSummary>, Option<String>) {
     if hide_zero {
         for summary in &mut summaries {
             summary
@@ -306,8 +323,10 @@ fn filter_report_summaries(
         });
     }
 
+    let mut truncation_note = None;
     if let Some(limit) = top {
         if breakdown {
+            let mut omitted_models = 0usize;
             for summary in &mut summaries {
                 summary.models.sort_by(|a, b| {
                     b.cost_usd
@@ -315,10 +334,18 @@ fn filter_report_summaries(
                         .then_with(|| b.total_tokens().cmp(&a.total_tokens()))
                         .then_with(|| a.model.cmp(&b.model))
                 });
-                summary.models.truncate(limit);
-                rollup::recompute_summary_totals(summary);
+                if summary.models.len() > limit {
+                    omitted_models += summary.models.len() - limit;
+                    summary.preserve_cache_totals();
+                    summary.models.truncate(limit);
+                }
             }
             summaries.retain(|s| !s.models.is_empty());
+            if omitted_models > 0 {
+                truncation_note = Some(format!(
+                    "Showing top {limit} model(s) per period ({omitted_models} omitted); period and grand totals include all models."
+                ));
+            }
         } else {
             summaries.sort_by(|a, b| {
                 let a_tokens = a.total_input + a.total_output + a.total_cache() + a.total_thinking;
@@ -332,7 +359,7 @@ fn filter_report_summaries(
         }
     }
 
-    summaries
+    (summaries, truncation_note)
 }
 
 // --- Command handlers ---
@@ -360,10 +387,8 @@ fn cmd_report(
     if let Some(spec) = last {
         let (preset_since, preset_until) =
             resolve_last_spec(spec, timestamp::today_in(config.timezone))?;
-        pipeline_opts.since = Some(preset_since);
-        if pipeline_opts.until.is_none() {
-            pipeline_opts.until = preset_until;
-        }
+        pipeline_opts.since = merge_since(pipeline_opts.since, Some(preset_since));
+        pipeline_opts.until = merge_until(pipeline_opts.until, preset_until);
     }
 
     let entries = load_and_price(&pipeline_opts, false)?;
@@ -382,33 +407,23 @@ fn cmd_report(
         summaries.reverse();
     }
 
-    summaries = filter_report_summaries(summaries, breakdown, hide_zero, top);
+    let no_cost = cli.no_cost || config.no_cost;
+    let report = build_report(period, summaries, breakdown, hide_zero, top, no_cost);
 
-    if summaries.is_empty() {
-        let empty_report = Report {
-            period: period.to_string(),
-            generated_at: Utc::now(),
-            providers_found: Vec::new(),
-            summaries: Vec::new(),
-            total_cost: 0.0,
-            total_tokens: 0,
-            unpriced_requests: 0,
-            unpriced_models: Vec::new(),
-            priced_coverage_pct: None,
-        };
+    if report.summaries.is_empty() {
         match output_format {
-            OutputFormat::Json => render::print_json(&empty_report),
+            OutputFormat::Json => render::print_json(&report),
             OutputFormat::Csv => {
                 if breakdown {
-                    render::print_csv_breakdown(&empty_report);
+                    render::print_csv_breakdown(&report);
                 } else {
-                    render::print_csv_compact(&empty_report);
+                    render::print_csv_compact(&report);
                 }
             }
             OutputFormat::Markdown => {
-                render::print_markdown(&empty_report, breakdown, &config.columns);
+                render::print_markdown(&report, breakdown, &config.columns);
             }
-            OutputFormat::Toon => render::print_toon(&empty_report, breakdown),
+            OutputFormat::Toon => render::print_toon(&report, breakdown),
             OutputFormat::Table => {
                 println!("No usage data found.");
                 if pipeline_opts.providers.is_empty() {
@@ -418,37 +433,6 @@ fn cmd_report(
         }
         return Ok(());
     }
-
-    let providers_found: Vec<String> = summaries
-        .iter()
-        .flat_map(|s| s.models.iter().map(|m| m.provider.clone()))
-        .collect::<std::collections::BTreeSet<_>>()
-        .into_iter()
-        .collect();
-
-    let total_cost: f64 = summaries.iter().map(|s| s.total_cost).sum();
-    let total_tokens: u64 = summaries
-        .iter()
-        .map(|s| s.total_input + s.total_output + s.total_cache() + s.total_thinking)
-        .sum();
-    let (unpriced_requests, mut unpriced_models, mut priced_coverage_pct) =
-        rollup::summarize_unpriced(&summaries);
-    if cli.no_cost || config.no_cost {
-        unpriced_models.clear();
-        priced_coverage_pct = None;
-    }
-
-    let report = Report {
-        period: period.to_string(),
-        generated_at: Utc::now(),
-        providers_found,
-        summaries,
-        total_cost,
-        total_tokens,
-        unpriced_requests,
-        unpriced_models,
-        priced_coverage_pct,
-    };
 
     match output_format {
         OutputFormat::Json => render::print_json(&report),
@@ -465,6 +449,95 @@ fn cmd_report(
     }
 
     Ok(())
+}
+
+fn build_report(
+    period: &str,
+    summaries: Vec<PeriodSummary>,
+    breakdown: bool,
+    hide_zero: bool,
+    top: Option<usize>,
+    no_cost: bool,
+) -> Report {
+    // Apply hide_zero and (for compact mode) --top before collecting providers/unpriced metadata,
+    // then apply breakdown --top model truncation without rewriting period/grand totals.
+    let (pre_trunc, _) = filter_report_summaries(
+        summaries,
+        breakdown,
+        hide_zero,
+        if breakdown { None } else { top },
+    );
+
+    if pre_trunc.is_empty() {
+        return Report {
+            period: period.to_string(),
+            generated_at: Utc::now(),
+            providers_found: Vec::new(),
+            summaries: Vec::new(),
+            total_cost: 0.0,
+            total_tokens: 0,
+            unpriced_requests: 0,
+            unpriced_models: Vec::new(),
+            priced_coverage_pct: None,
+            truncation_note: None,
+        };
+    }
+
+    let providers_found: Vec<String> = pre_trunc
+        .iter()
+        .flat_map(|s| s.models.iter().map(|m| m.provider.clone()))
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+
+    let (mut unpriced_requests, mut unpriced_models, mut priced_coverage_pct) =
+        rollup::summarize_unpriced(&pre_trunc);
+
+    let (mut summaries, truncation_note) = if breakdown && top.is_some() {
+        filter_report_summaries(pre_trunc, true, false, top)
+    } else {
+        (pre_trunc, None)
+    };
+
+    if summaries.is_empty() {
+        return Report {
+            period: period.to_string(),
+            generated_at: Utc::now(),
+            providers_found: Vec::new(),
+            summaries: Vec::new(),
+            total_cost: 0.0,
+            total_tokens: 0,
+            unpriced_requests: 0,
+            unpriced_models: Vec::new(),
+            priced_coverage_pct: None,
+            truncation_note: None,
+        };
+    }
+
+    let total_cost: f64 = summaries.iter().map(|s| s.total_cost).sum();
+    let total_tokens: u64 = summaries
+        .iter()
+        .map(|s| s.total_input + s.total_output + s.total_cache() + s.total_thinking)
+        .sum();
+    if no_cost {
+        rollup::clear_unpriced_counts(&mut summaries);
+        unpriced_requests = 0;
+        unpriced_models.clear();
+        priced_coverage_pct = None;
+    }
+
+    Report {
+        period: period.to_string(),
+        generated_at: Utc::now(),
+        providers_found,
+        summaries,
+        total_cost,
+        total_tokens,
+        unpriced_requests,
+        unpriced_models,
+        priced_coverage_pct,
+        truncation_note,
+    }
 }
 
 struct StatusTemplateVars {
@@ -488,9 +561,6 @@ fn format_status_template(template: &str, vars: &StatusTemplateVars) -> String {
 
 #[must_use]
 fn compute_status_exit_code(is_empty: bool, budget: Option<&pacemaker::BudgetStatus>) -> i32 {
-    if is_empty {
-        return 20;
-    }
     if let Some(status) = budget {
         let max_ratio = [status.daily, status.weekly, status.monthly]
             .into_iter()
@@ -505,7 +575,54 @@ fn compute_status_exit_code(is_empty: bool, budget: Option<&pacemaker::BudgetSta
             return 10;
         }
     }
+    if is_empty {
+        return 20;
+    }
     0
+}
+
+#[must_use]
+fn budget_window_since(budget: &config::BudgetConfig, tz: TimezoneMode) -> Option<NaiveDate> {
+    let mut bound: Option<NaiveDate> = None;
+    if budget.daily.is_some() {
+        let d = timestamp::today_in(tz);
+        bound = Some(bound.map_or(d, |b| b.min(d)));
+    }
+    if budget.weekly.is_some() {
+        let d = timestamp::start_of_week_in(tz);
+        bound = Some(bound.map_or(d, |b| b.min(d)));
+    }
+    if budget.monthly.is_some() {
+        let d = timestamp::start_of_month_in(tz);
+        bound = Some(bound.map_or(d, |b| b.min(d)));
+    }
+    bound
+}
+
+/// Compute `(load_since, load_until)` for status commands so budget evaluation
+/// and live burn-rate windows are never truncated by display `--since`/`--until`.
+#[must_use]
+fn resolve_status_load_bounds(
+    display_since: Option<NaiveDate>,
+    display_until: Option<NaiveDate>,
+    budget_since: Option<NaiveDate>,
+    want_burn: bool,
+) -> (Option<NaiveDate>, Option<NaiveDate>) {
+    let base_since = match (display_since, budget_since) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    };
+    let load_since = if want_burn {
+        base_since.and_then(|d| d.pred_opt()).or(base_since)
+    } else {
+        base_since
+    };
+    let load_until = if budget_since.is_some() || want_burn {
+        None
+    } else {
+        display_until
+    };
+    (load_since, load_until)
 }
 
 fn write_status_state_atomic(path: &Path, status: &StatusReport) -> anyhow::Result<()> {
@@ -531,7 +648,12 @@ fn write_status_state_atomic(path: &Path, status: &StatusReport) -> anyhow::Resu
 
     match fs::rename(&tmp_path, path) {
         Ok(()) => Ok(()),
-        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+        Err(err)
+            if matches!(
+                err.kind(),
+                std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::PermissionDenied
+            ) && path.exists() =>
+        {
             fs::remove_file(path)?;
             if let Err(rename_err) = fs::rename(&tmp_path, path) {
                 let _ = fs::remove_file(&tmp_path);
@@ -571,9 +693,11 @@ fn build_status_report(
     let total_cost = summaries.iter().map(|summary| summary.total_cost).sum();
     let total_tokens = entries.iter().map(|e| e.total_tokens()).sum();
     let total_requests = summaries.iter().map(|summary| summary.total_requests).sum();
-    let (unpriced_requests, mut unpriced_models, mut priced_coverage_pct) =
+    let (mut unpriced_requests, mut unpriced_models, mut priced_coverage_pct) =
         rollup::summarize_unpriced(&summaries);
     if no_cost {
+        rollup::clear_unpriced_counts(&mut summaries);
+        unpriced_requests = 0;
         unpriced_models.clear();
         priced_coverage_pct = None;
     }
@@ -639,21 +763,38 @@ fn cmd_status_json(
     write_state: Option<&Path>,
 ) -> anyhow::Result<()> {
     let freq = cli.frequency(config);
+    let budget_since = exit_code
+        .then(|| budget_window_since(&config.budget, config.timezone))
+        .flatten();
+    let (load_since, load_until) =
+        resolve_status_load_bounds(cli.since, cli.until, budget_since, false);
+
     let pipeline::LoadedEntries {
         entries,
         pricing_available,
         ..
     } = pipeline::load_and_price_with_status(
-        &pipeline::PipelineOptions::from_cli_config(cli, config),
+        &pipeline::PipelineOptions {
+            since: load_since,
+            until: load_until,
+            ..pipeline::PipelineOptions::from_cli_config(cli, config)
+        },
         false,
     )?;
 
-    let refs: Vec<&types::Record> = entries.iter().collect();
+    let scoped_entries: Vec<&types::Record> = entries
+        .iter()
+        .filter(|e| {
+            let d = timestamp::date_for(e.timestamp, config.timezone);
+            cli.since.is_none_or(|s| d >= s) && cli.until.is_none_or(|u| d <= u)
+        })
+        .collect();
+
     let status = build_status_report(
         freq,
         cli.since,
         cli.until,
-        &refs,
+        &scoped_entries,
         pricing_available,
         cli.no_cost || config.no_cost,
         config.timezone,
@@ -666,12 +807,10 @@ fn cmd_status_json(
     render::print_status_json(&status);
 
     if exit_code {
-        let has_budget = config.budget.daily.is_some()
-            || config.budget.weekly.is_some()
-            || config.budget.monthly.is_some();
-        let budget_status =
-            has_budget.then(|| pacemaker::evaluate_in(&entries, &config.budget, config.timezone));
-        let code = compute_status_exit_code(entries.is_empty(), budget_status.as_ref());
+        let budget_status = budget_since
+            .is_some()
+            .then(|| pacemaker::evaluate_in(&entries, &config.budget, config.timezone));
+        let code = compute_status_exit_code(scoped_entries.is_empty(), budget_status.as_ref());
         if code != 0 {
             let _ = std::io::stdout().flush();
             std::process::exit(code);
@@ -706,30 +845,15 @@ fn cmd_status_line(
     let freq = cli.frequency(config);
     let since = frequency_since(freq, config.timezone);
     let effective_since = merge_since(cli.since, Some(since));
-    let has_budget = config.budget.daily.is_some()
-        || config.budget.weekly.is_some()
-        || config.budget.monthly.is_some();
-    let mut budget_since = since;
-    if config.budget.weekly.is_some() {
-        budget_since = budget_since.min(timestamp::start_of_week_in(config.timezone));
-    }
-    if config.budget.monthly.is_some() {
-        budget_since = budget_since.min(timestamp::start_of_month_in(config.timezone));
-    }
-    let base_since = if has_budget {
-        effective_since.map_or(Some(budget_since), |e| Some(e.min(budget_since)))
-    } else {
-        effective_since
-    };
+    let budget_since = budget_window_since(&config.budget, config.timezone);
+    let has_budget = budget_since.is_some();
     let want_burn = show_burn_rate || format_tpl.is_some_and(|tpl| tpl.contains("{burn}"));
-    let load_since = if want_burn {
-        base_since.and_then(|d| d.pred_opt()).or(base_since)
-    } else {
-        base_since
-    };
+    let (load_since, load_until) =
+        resolve_status_load_bounds(effective_since, cli.until, budget_since, want_burn);
     let loaded = pipeline::load_and_price_with_status(
         &pipeline::PipelineOptions {
             since: load_since,
+            until: load_until,
             ..pipeline::PipelineOptions::from_cli_config(cli, config)
         },
         true,
@@ -749,6 +873,7 @@ fn cmd_status_line(
         })
         .collect();
 
+    let no_cost = cli.no_cost || config.no_cost;
     if let Some(path) = write_state {
         let state_report = build_status_report(
             freq,
@@ -756,19 +881,24 @@ fn cmd_status_line(
             cli.until,
             &scoped_entries,
             loaded.pricing_available,
-            cli.no_cost || config.no_cost,
+            no_cost,
             config.timezone,
         );
         write_status_state_atomic(path, &state_report)?;
     }
 
     let mut providers_seen = std::collections::HashSet::new();
-    let (total_cost, total_tokens) =
+    let (total_cost, total_tokens, unpriced_requests) =
         scoped_entries
             .iter()
-            .fold((0.0f64, 0u64), |(cost, tokens), e| {
+            .fold((0.0f64, 0u64, 0u64), |(cost, tokens, unpriced), e| {
                 providers_seen.insert(&*e.provider);
-                (cost + e.cost_usd.unwrap_or(0.0), tokens + e.total_tokens())
+                let add_unpriced = u64::from(!no_cost && e.cost_usd.is_none());
+                (
+                    cost + e.cost_usd.unwrap_or(0.0),
+                    tokens + e.total_tokens(),
+                    unpriced + add_unpriced,
+                )
             });
     let provider_count = providers_seen.len();
 
@@ -786,10 +916,15 @@ fn cmd_status_line(
         want_burn.then(|| pacemaker::format_burn_rate(&pacemaker::compute_burn_rate(&entries)));
 
     if let Some(tpl) = format_tpl {
+        let cost_str = if unpriced_requests > 0 && total_cost == 0.0 {
+            "—".to_string()
+        } else {
+            render::format_cost(total_cost)
+        };
         let rendered = format_status_template(
             tpl,
             &StatusTemplateVars {
-                cost: render::format_cost(total_cost),
+                cost: cost_str,
                 tokens: render::format_tokens_short(total_tokens),
                 providers: format_provider_count(provider_count),
                 period: period_label.to_string(),
@@ -805,6 +940,7 @@ fn cmd_status_line(
         if budget_str.is_none() && burn_suffix.is_none() {
             render::print_statusline(
                 total_cost,
+                unpriced_requests,
                 total_tokens,
                 provider_count,
                 period_label,
@@ -812,9 +948,14 @@ fn cmd_status_line(
                 use_color,
             );
         } else {
+            let cost_display = if unpriced_requests > 0 && total_cost == 0.0 {
+                render::helpers::dim("—", use_color)
+            } else {
+                render::format_cost_styled_for(total_cost, cost_scale, use_color)
+            };
             let mut line = format!(
                 "{} | {} | {} | {}",
-                render::format_cost_styled_for(total_cost, cost_scale, use_color),
+                cost_display,
                 render::format_tokens_short(total_tokens),
                 format_provider_count(provider_count),
                 period_label,
@@ -915,7 +1056,7 @@ fn format_budget_short(spent: f64, limit: f64) -> String {
     } else {
         0.0
     };
-    if pct > 100.0 {
+    if limit > 0.0 && spent >= limit {
         format!("OVER ${limit:.0} limit")
     } else {
         format!("{pct:.0}%")
@@ -1012,6 +1153,14 @@ mod tests {
         );
         assert!(resolve_last_spec("0d", today).is_err());
         assert!(resolve_last_spec("bogus", today).is_err());
+        // Huge --last values must return an Err instead of panicking
+        assert!(resolve_last_spec("999999999d", today).is_err());
+        assert!(resolve_last_spec("9223372036854775807d", today).is_err());
+
+        // --last yesterday intersected with a later --until respects yesterday
+        let (_, preset_until) = resolve_last_spec("yesterday", today).unwrap();
+        let explicit_until = NaiveDate::from_ymd_opt(2026, 12, 31);
+        assert_eq!(merge_until(explicit_until, preset_until), preset_until);
     }
 
     #[test]
@@ -1031,6 +1180,7 @@ mod tests {
                     model: "cheap".to_string(),
                     provider: "p".to_string(),
                     input_tokens: 100,
+                    cache_read_tokens: 40,
                     cost_usd: 0.1,
                     request_count: 1,
                     ..Default::default()
@@ -1039,6 +1189,7 @@ mod tests {
                     model: "expensive".to_string(),
                     provider: "p".to_string(),
                     input_tokens: 500,
+                    cache_read_tokens: 100,
                     cost_usd: 2.0,
                     request_count: 1,
                     ..Default::default()
@@ -1050,6 +1201,8 @@ mod tests {
             total_cost: 2.1,
             total_requests: 2,
             unpriced_requests: 0,
+            total_cache_creation_override: None,
+            total_cache_read_override: None,
         };
         let s2 = PeriodSummary {
             date: NaiveDate::from_ymd_opt(2026, 6, 2).unwrap(),
@@ -1065,13 +1218,19 @@ mod tests {
             total_cost: 0.0,
             total_requests: 1,
             unpriced_requests: 1,
+            total_cache_creation_override: None,
+            total_cache_read_override: None,
         };
 
-        let hidden = filter_report_summaries(vec![s1.clone(), s2], true, true, Some(1));
+        // Breakdown --top 1 keeps top model row while preserving true period totals & note
+        let (hidden, note) = filter_report_summaries(vec![s1.clone(), s2], true, true, Some(1));
         assert_eq!(hidden.len(), 1);
         assert_eq!(hidden[0].models.len(), 1);
         assert_eq!(hidden[0].models[0].model, "expensive");
-        assert!((hidden[0].total_cost - 2.0).abs() < 1e-9);
+        assert!((hidden[0].total_cost - 2.1).abs() < 1e-9);
+        assert_eq!(hidden[0].total_input, 600);
+        assert_eq!(hidden[0].total_cache_read(), 140);
+        assert!(note.as_deref().is_some_and(|n| n.contains("1 omitted")));
 
         // Compact --top 1 keeps highest-cost period
         let s3 = PeriodSummary {
@@ -1091,10 +1250,89 @@ mod tests {
             total_cost: 10.0,
             total_requests: 1,
             unpriced_requests: 0,
+            total_cache_creation_override: None,
+            total_cache_read_override: None,
         };
-        let top_compact = filter_report_summaries(vec![s1, s3], false, false, Some(1));
+        let (top_compact, compact_note) =
+            filter_report_summaries(vec![s1, s3], false, false, Some(1));
         assert_eq!(top_compact.len(), 1);
         assert_eq!(top_compact[0].label, "2026-06-03");
+        assert!(compact_note.is_none());
+    }
+
+    #[test]
+    fn no_cost_zeroes_unpriced_requests_in_report_json_toon_and_status() {
+        use crate::types::{ModelUsage, Record};
+        use std::borrow::Cow;
+
+        let summary = PeriodSummary {
+            date: NaiveDate::from_ymd_opt(2026, 6, 1).unwrap(),
+            label: "2026-06-01".to_string(),
+            models: vec![ModelUsage {
+                model: "custom-local".to_string(),
+                raw_model: "custom-local".to_string(),
+                provider: "custom".to_string(),
+                input_tokens: 100,
+                output_tokens: 50,
+                cost_usd: 0.0,
+                request_count: 2,
+                unpriced_requests: 2,
+                ..Default::default()
+            }],
+            total_input: 100,
+            total_output: 50,
+            total_thinking: 0,
+            total_cost: 0.0,
+            total_requests: 2,
+            unpriced_requests: 2,
+            total_cache_creation_override: None,
+            total_cache_read_override: None,
+        };
+
+        let report = build_report("daily", vec![summary], true, false, None, true);
+        assert_eq!(report.unpriced_requests, 0);
+        assert!(report.unpriced_models.is_empty());
+        assert_eq!(report.priced_coverage_pct, None);
+        assert_eq!(report.summaries[0].unpriced_requests, 0);
+        assert_eq!(report.summaries[0].models[0].unpriced_requests, 0);
+
+        let json_str = serde_json::to_string(&report).unwrap();
+        assert!(!json_str.contains("unpriced_requests"));
+        assert!(!json_str.contains("unpriced_models"));
+
+        let toon = render::toon::render_toon(&report, true);
+        assert!(!toon.contains("unpriced_requests"));
+        assert!(!toon.contains("—"));
+
+        let rec = Record {
+            timestamp: Utc::now(),
+            provider: Cow::Borrowed("custom"),
+            model: Some("custom-local".to_string()),
+            input_tokens: 100,
+            output_tokens: 50,
+            cache_read_tokens: 0,
+            cache_creation_tokens: 0,
+            cache_creation_1h_tokens: 0,
+            thinking_tokens: 0,
+            cost_usd: None,
+            message_id: None,
+            request_id: None,
+            session_id: None,
+        };
+        let status = build_status_report(
+            Frequency::Daily,
+            None,
+            None,
+            &[&rec],
+            false,
+            true,
+            TimezoneMode::Utc,
+        );
+        assert_eq!(status.unpriced_requests, 0);
+        assert_eq!(status.summaries[0].unpriced_requests, 0);
+        assert_eq!(status.summaries[0].models[0].unpriced_requests, 0);
+        let status_json = serde_json::to_string(&status).unwrap();
+        assert!(!status_json.contains("unpriced_requests"));
     }
 
     #[test]
@@ -1158,6 +1396,22 @@ mod tests {
             monthly: None,
         };
         assert_eq!(compute_status_exit_code(false, Some(&over_budget)), 11);
+        // Budget breaches take precedence over empty today (20)
+        assert_eq!(compute_status_exit_code(true, Some(&over_budget)), 11);
+        assert_eq!(compute_status_exit_code(true, Some(&near_budget)), 10);
+        assert_eq!(compute_status_exit_code(true, Some(&ok_budget)), 20);
+
+        // Budget >= 100% boundary consistency
+        assert_eq!(format_budget_short(50.0, 50.0), "OVER $50 limit");
+        assert_eq!(format_budget_short(49.5, 50.0), "99%");
+
+        // Status load bounds widen since to cover budget window and clear until
+        let today = NaiveDate::from_ymd_opt(2026, 6, 17).unwrap();
+        let week_start = NaiveDate::from_ymd_opt(2026, 6, 15).unwrap();
+        let (ls, lu) =
+            resolve_status_load_bounds(Some(today), Some(today), Some(week_start), false);
+        assert_eq!(ls, Some(week_start));
+        assert_eq!(lu, None);
 
         let dir = tempfile::tempdir().unwrap();
         let state_path = dir.path().join("nested/state.json");

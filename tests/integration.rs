@@ -1935,7 +1935,10 @@ fn test_cli_status_format_exit_code_and_write_state() {
         formatted.contains("$10.00|1.0K|1 provider|today|"),
         "unexpected formatted output: {formatted}"
     );
-    assert!(formatted.contains("100%"), "formatted: {formatted}");
+    assert!(
+        formatted.contains("OVER $10 limit"),
+        "formatted: {formatted}"
+    );
     assert!(state_path.is_file(), "status state file must exist");
     let state_json: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(&state_path).expect("read state"))
@@ -1981,4 +1984,66 @@ fn test_cli_status_format_exit_code_and_write_state() {
     let budget_text = String::from_utf8_lossy(&budget_out.stdout);
     assert!(budget_text.contains("Daily:"), "budget text: {budget_text}");
     assert!(budget_text.contains("proj "), "budget text: {budget_text}");
+
+    // 6. Status --json --exit-code --since/--until still exits 11 on breached budget even when scoped slice is empty
+    let tomorrow = (chrono::Utc::now().date_naive() + chrono::Duration::days(1))
+        .format("%Y-%m-%d")
+        .to_string();
+    fs::write(config_dir.join("config.toml"), "[budget]\ndaily = 10.0\n").expect("write budget=10");
+    let json_exit_out = Command::new(bin)
+        .args([
+            "status",
+            "--json",
+            "--offline",
+            "--exit-code",
+            "--since",
+            &tomorrow,
+            "--until",
+            &tomorrow,
+        ])
+        .env("TOKEMON_HOME", home)
+        .env_remove("CLAUDE_CONFIG_DIR")
+        .env_remove("TOKEMON_CACHE_DIR")
+        .env_remove("TOKEMON_CONFIG_DIR")
+        .output()
+        .expect("run status --json --exit-code with empty display slice");
+    assert_eq!(json_exit_out.status.code(), Some(11));
+    let json_val: serde_json::Value =
+        serde_json::from_slice(&json_exit_out.stdout).expect("parse status json");
+    assert_eq!(json_val["state"], "empty");
+
+    // 7. Report --no-cost --json and --toon emit 0 / omit unpriced_requests
+    let no_cost_json_out = Command::new(bin)
+        .args(["report", "--no-cost", "--offline", "--json"])
+        .env("TOKEMON_HOME", home)
+        .env_remove("CLAUDE_CONFIG_DIR")
+        .env_remove("TOKEMON_CACHE_DIR")
+        .env_remove("TOKEMON_CONFIG_DIR")
+        .output()
+        .expect("run report --no-cost --json");
+    assert!(no_cost_json_out.status.success());
+    let nc_json_str = String::from_utf8_lossy(&no_cost_json_out.stdout);
+    assert!(
+        !nc_json_str.contains("unpriced_requests"),
+        "no-cost JSON should omit unpriced_requests: {nc_json_str}"
+    );
+
+    let no_cost_toon_out = Command::new(bin)
+        .args(["report", "--no-cost", "--offline", "--toon"])
+        .env("TOKEMON_HOME", home)
+        .env_remove("CLAUDE_CONFIG_DIR")
+        .env_remove("TOKEMON_CACHE_DIR")
+        .env_remove("TOKEMON_CONFIG_DIR")
+        .output()
+        .expect("run report --no-cost --toon");
+    assert!(no_cost_toon_out.status.success());
+    let nc_toon_str = String::from_utf8_lossy(&no_cost_toon_out.stdout);
+    assert!(
+        !nc_toon_str.contains("unpriced_requests"),
+        "no-cost TOON should omit unpriced_requests: {nc_toon_str}"
+    );
+    assert!(
+        !nc_toon_str.contains('—'),
+        "no-cost TOON should not render unpriced em-dash: {nc_toon_str}"
+    );
 }

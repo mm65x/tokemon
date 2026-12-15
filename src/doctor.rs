@@ -1,4 +1,5 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -9,11 +10,12 @@ use tabled::settings::Style;
 
 use crate::cache::{self, Cache};
 use crate::config::TimezoneMode;
-use crate::cost::PricingEngine;
+use crate::cost::{CostStatus, PricingEngine, PricingProvenance};
 use crate::paths;
 use crate::pipeline::{self, PipelineOptions};
+use crate::render::helpers::{display_width, terminal_width};
 use crate::rollup;
-use crate::source::SourceSet;
+use crate::source::{self, claude_code, SourceSet};
 use crate::types::Record;
 
 const STALE_PRICING_WARN_DAYS: u64 = 90;
@@ -63,6 +65,14 @@ pub struct DoctorEnvOverride {
     pub value: Option<String>,
 }
 
+/// Pricing provenance for an active model observed in loaded records.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DoctorModelPricing {
+    pub model: String,
+    pub status: CostStatus,
+    pub provenance: PricingProvenance,
+}
+
 /// Pricing catalog health and unpriced model diagnostics.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DoctorPricing {
@@ -76,6 +86,8 @@ pub struct DoctorPricing {
     pub snapshot_age_days: Option<u64>,
     pub stale_warning: bool,
     pub unpriced_models: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub active_model_provenance: Vec<DoctorModelPricing>,
 }
 
 /// Claude Code transcript retention check (`cleanupPeriodDays`).
@@ -112,17 +124,35 @@ pub fn build_report(
     tz: TimezoneMode,
 ) -> crate::error::Result<DoctorReport> {
     let mut warnings = Vec::new();
-    let environment = collect_environment();
-    let providers = collect_provider_diagnostics(opts);
+    let registry = SourceSet::new();
+    let (providers, prediscovered) = collect_provider_diagnostics(&registry, opts);
 
     let pricing_engine = PricingEngine::load(opts.offline).ok();
     let mut load_opts = opts.clone();
-    load_opts.no_cost = false;
-    let loaded = pipeline::load_with_pricing(&load_opts, pricing_engine.as_ref())?;
+    load_opts.no_cost = true;
+    let mut loaded =
+        pipeline::load_with_registry_discovered(&registry, &load_opts, None, Some(prediscovered))?;
+
+    // Check cache_db_exists AFTER pipeline load so first-run cache creation is accurately reported.
+    let environment = collect_environment();
+
+    // Explain pricing provenance BEFORE apply_costs mutates record.cost_usd,
+    // so provider-reported costs remain distinguishable from catalog/override pricing.
+    let active_model_provenance = pricing_engine.as_ref().map_or_else(Vec::new, |engine| {
+        collect_active_model_provenance(&loaded.entries, engine)
+    });
+
+    if let Some(ref engine) = pricing_engine {
+        engine.apply_costs(&mut loaded.entries);
+    }
 
     let unpriced_models = collect_unpriced_models(&loaded.entries);
-    let pricing =
-        build_pricing_diagnostics(pricing_engine.as_ref(), unpriced_models, &mut warnings);
+    let pricing = build_pricing_diagnostics(
+        pricing_engine.as_ref(),
+        unpriced_models,
+        active_model_provenance,
+        &mut warnings,
+    );
 
     let reconciliation = compute_reconciliation(&loaded.entries, loaded.dedup_dropped, tz);
     if !pricing.unpriced_models.is_empty() {
@@ -142,10 +172,18 @@ pub fn build_report(
         ));
     }
 
-    let claude_cleanup = check_claude_cleanup(
-        env_non_empty("CLAUDE_CONFIG_DIR").as_deref(),
-        &paths::home_dir(),
-    );
+    let claude_config_dir = env_non_empty("CLAUDE_CONFIG_DIR");
+    let home = paths::home_dir();
+    let claude_included =
+        opts.providers.is_empty() || opts.providers.iter().any(|p| p == "claude-code");
+    let claude_available = providers
+        .iter()
+        .any(|p| p.name == "claude-code" && p.available);
+    let claude_detected = claude_included
+        && (claude_available || claude_config_dir_exists(claude_config_dir.as_deref(), &home));
+
+    let claude_cleanup =
+        check_claude_cleanup_gated(claude_config_dir.as_deref(), &home, claude_detected);
     if let Some(ref w) = claude_cleanup.warning {
         warnings.push(w.clone());
     }
@@ -174,9 +212,12 @@ fn collect_environment() -> DoctorEnvironment {
     }
 }
 
-fn collect_provider_diagnostics(opts: &PipelineOptions) -> Vec<DoctorProvider> {
-    let registry = SourceSet::new();
+fn collect_provider_diagnostics<'a>(
+    registry: &'a SourceSet,
+    opts: &PipelineOptions,
+) -> (Vec<DoctorProvider>, Vec<(&'a dyn source::Source, PathBuf)>) {
     let mut providers = Vec::new();
+    let mut all_discovered = Vec::new();
     for src in registry.all() {
         if !opts.providers.is_empty() && !opts.providers.iter().any(|p| p == src.name()) {
             continue;
@@ -210,13 +251,49 @@ fn collect_provider_diagnostics(opts: &PipelineOptions) -> Vec<DoctorProvider> {
             file_count: files.len(),
             newest_mtime,
         });
+        all_discovered.extend(files.into_iter().map(|file| (src, file)));
     }
-    providers
+    (providers, all_discovered)
+}
+
+fn collect_active_model_provenance(
+    raw_entries: &[Record],
+    engine: &PricingEngine,
+) -> Vec<DoctorModelPricing> {
+    let mut per_model: BTreeMap<String, (CostStatus, PricingProvenance)> = BTreeMap::new();
+    for entry in raw_entries {
+        let model_key = entry
+            .model
+            .as_deref()
+            .filter(|m| !m.trim().is_empty())
+            .unwrap_or("unknown")
+            .to_string();
+        let explained = engine.explain_record(entry);
+        match per_model.get(&model_key) {
+            Some((existing_status, _)) if *existing_status == CostStatus::Reported => {}
+            Some(_) if explained.0 == CostStatus::Reported => {
+                per_model.insert(model_key, explained);
+            }
+            Some(_) => {}
+            None => {
+                per_model.insert(model_key, explained);
+            }
+        }
+    }
+    per_model
+        .into_iter()
+        .map(|(model, (status, provenance))| DoctorModelPricing {
+            model,
+            status,
+            provenance,
+        })
+        .collect()
 }
 
 fn build_pricing_diagnostics(
     pricing_engine: Option<&PricingEngine>,
     unpriced_models: Vec<String>,
+    active_model_provenance: Vec<DoctorModelPricing>,
     warnings: &mut Vec<String>,
 ) -> DoctorPricing {
     let cache_path = PricingEngine::cache_file_path();
@@ -256,48 +333,76 @@ fn build_pricing_diagnostics(
         snapshot_age_days,
         stale_warning,
         unpriced_models,
+        active_model_provenance,
     }
+}
+
+fn claude_config_dirs(claude_config_dir: Option<&str>, home: &Path) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    let mut seen_canonical: HashSet<PathBuf> = HashSet::new();
+    let mut push_dir = |dir: PathBuf| {
+        let key = claude_code::canonical_or_original(&dir);
+        if seen_canonical.insert(key) {
+            dirs.push(dir);
+        }
+    };
+
+    if let Some(raw) = claude_config_dir {
+        for dir in claude_code::split_claude_config_dirs(OsStr::new(raw)) {
+            push_dir(dir);
+        }
+    }
+    push_dir(home.join(".claude"));
+    push_dir(home.join(".config/claude"));
+    dirs
+}
+
+fn claude_config_dir_exists(claude_config_dir: Option<&str>, home: &Path) -> bool {
+    claude_config_dirs(claude_config_dir, home)
+        .iter()
+        .any(|dir| dir.is_dir())
+}
+
+fn check_claude_cleanup_gated(
+    claude_config_dir: Option<&str>,
+    home: &Path,
+    claude_detected: bool,
+) -> DoctorClaudeCleanup {
+    let mut report = check_claude_cleanup(claude_config_dir, home);
+    if !claude_detected {
+        report.ok = true;
+        report.warning = None;
+    }
+    report
 }
 
 /// Inspect Claude Code `settings.json` for `cleanupPeriodDays`.
 #[must_use]
 pub fn check_claude_cleanup(claude_config_dir: Option<&str>, home: &Path) -> DoctorClaudeCleanup {
-    let mut candidates: Vec<PathBuf> = Vec::new();
-    if let Some(raw) = claude_config_dir {
-        for dir in std::env::split_paths(raw) {
-            if !dir.as_os_str().is_empty() {
-                let p = dir.join("settings.json");
-                if !candidates.contains(&p) {
-                    candidates.push(p);
-                }
-            }
-        }
-    }
-    for default_rel in [".claude/settings.json", ".config/claude/settings.json"] {
-        let p = home.join(default_rel);
-        if !candidates.contains(&p) {
-            candidates.push(p);
-        }
-    }
+    let candidates: Vec<PathBuf> = claude_config_dirs(claude_config_dir, home)
+        .into_iter()
+        .map(|dir| dir.join("settings.json"))
+        .collect();
 
     let checked_paths: Vec<String> = candidates.iter().map(|p| p.display().to_string()).collect();
     let target = candidates
         .iter()
         .find(|p| p.is_file())
         .cloned()
+        .or_else(|| candidates.first().cloned())
         .unwrap_or_else(|| home.join(".claude/settings.json"));
     let settings_path = target.display().to_string();
 
     if !target.is_file() {
         return DoctorClaudeCleanup {
-            settings_path,
-            checked_paths,
+            settings_path: settings_path.clone(),
+            checked_paths: checked_paths.clone(),
             exists: false,
             cleanup_period_days: None,
             ok: false,
             warning: Some(format!(
-                "Claude Code settings.json not found (checked {}); cleanupPeriodDays defaults to 30 days and will delete transcripts older than 30 days. Set \"cleanupPeriodDays\": 99999 in ~/.claude/settings.json.",
-                home.join(".claude/settings.json").display()
+                "Claude Code settings.json not found (checked {}); cleanupPeriodDays defaults to 30 days and will delete transcripts older than 30 days. Set \"cleanupPeriodDays\": 99999 in {settings_path}.",
+                checked_paths.join(", ")
             )),
         };
     }
@@ -375,7 +480,8 @@ pub fn compute_reconciliation(
     let summed_daily_cost: f64 = daily.iter().map(|s| s.total_cost).sum();
     let direct_record_cost: f64 = entries.iter().filter_map(|r| r.cost_usd).sum();
     let cost_delta = (summed_daily_cost - direct_record_cost).abs();
-    let cost_match = cost_delta < 1e-6;
+    let cost_tolerance = 1e-6_f64.max(direct_record_cost.abs() * 1e-9);
+    let cost_match = cost_delta <= cost_tolerance;
 
     let summed_daily_tokens: u64 = daily
         .iter()
@@ -438,70 +544,184 @@ fn env_non_empty(name: &str) -> Option<String> {
         .filter(|v| !v.is_empty())
 }
 
-fn format_provider_table(providers: &[DoctorProvider]) -> String {
-    let mut builder = Builder::default();
-    builder.push_record([
-        "Provider",
-        "Status",
-        "Files",
-        "Newest File (UTC)",
-        "Probed Paths",
-        "Env Overrides",
-    ]);
-    for p in providers {
-        let env_str = if p.env_overrides.is_empty() {
-            "—".to_string()
-        } else {
-            p.env_overrides
-                .iter()
-                .map(|e| {
-                    if let Some(ref val) = e.value {
-                        format!("{}={val}", e.name)
-                    } else {
-                        format!("{}=unset", e.name)
-                    }
-                })
-                .collect::<Vec<_>>()
-                .join(", ")
-        };
-        builder.push_record([
-            format!("{} ({})", p.display_name, p.name),
-            if p.available { "Found" } else { "None" }.to_string(),
-            p.file_count.to_string(),
-            p.newest_mtime.map_or_else(
-                || "—".to_string(),
-                |dt| dt.format("%Y-%m-%d %H:%M").to_string(),
-            ),
-            p.probed_paths.join(", "),
-            env_str,
-        ]);
+fn abbreviate_home_with(path: &str, home: &str) -> String {
+    if home.is_empty() || home == "/" {
+        return path.to_string();
     }
-    builder.build().with(Style::rounded()).to_string()
+    let home_trimmed = home.trim_end_matches(['/', '\\']);
+    if path == home_trimmed {
+        "~".to_string()
+    } else if let Some(rest) = path.strip_prefix(home_trimmed) {
+        if rest.starts_with('/') || rest.starts_with('\\') {
+            format!("~{rest}")
+        } else {
+            path.to_string()
+        }
+    } else {
+        path.to_string()
+    }
+}
+
+fn truncate_cell(s: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let count = s.chars().count();
+    if count <= max_chars {
+        return s.to_string();
+    }
+    if max_chars == 1 {
+        return "…".to_string();
+    }
+    let mut out: String = s.chars().take(max_chars - 1).collect();
+    out.push('…');
+    out
+}
+
+fn format_provider_table_for_width(
+    providers: &[DoctorProvider],
+    home: &str,
+    max_width: usize,
+) -> String {
+    let build_with_caps = |path_cap: Option<usize>, env_cap: Option<usize>| {
+        let mut builder = Builder::default();
+        builder.push_record([
+            "Provider",
+            "Status",
+            "Files",
+            "Newest File (UTC)",
+            "Probed Paths",
+            "Env Overrides",
+        ]);
+        for p in providers {
+            let env_raw = if p.env_overrides.is_empty() {
+                "—".to_string()
+            } else {
+                p.env_overrides
+                    .iter()
+                    .map(|e| {
+                        if let Some(ref val) = e.value {
+                            format!("{}={}", e.name, abbreviate_home_with(val, home))
+                        } else {
+                            format!("{}=unset", e.name)
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            let paths_raw = p
+                .probed_paths
+                .iter()
+                .map(|path| abbreviate_home_with(path, home))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let paths_cell = path_cap.map_or(paths_raw.clone(), |c| truncate_cell(&paths_raw, c));
+            let env_cell = env_cap.map_or(env_raw.clone(), |c| truncate_cell(&env_raw, c));
+
+            builder.push_record([
+                format!("{} ({})", p.display_name, p.name),
+                if p.available { "Found" } else { "None" }.to_string(),
+                p.file_count.to_string(),
+                p.newest_mtime.map_or_else(
+                    || "—".to_string(),
+                    |dt| dt.format("%Y-%m-%d %H:%M").to_string(),
+                ),
+                paths_cell,
+                env_cell,
+            ]);
+        }
+        builder.build().with(Style::rounded()).to_string()
+    };
+
+    let full = build_with_caps(None, None);
+    let full_width = full.lines().next().map_or(0, display_width);
+    if full_width <= max_width {
+        return full;
+    }
+
+    // Header widths for Probed Paths (12) and Env Overrides (13) are the floor;
+    // distribute any remaining terminal width beyond that floor proportionally.
+    let min_path_cap = 12;
+    let min_env_cap = 13;
+    let min_table = build_with_caps(Some(min_path_cap), Some(min_env_cap));
+    let min_width = min_table.lines().next().map_or(0, display_width);
+    if max_width <= min_width {
+        return min_table;
+    }
+
+    let extra = max_width - min_width;
+    let path_extra = extra * 2 / 3;
+    let env_extra = extra - path_extra;
+    build_with_caps(
+        Some(min_path_cap + path_extra),
+        Some(min_env_cap + env_extra),
+    )
+}
+
+fn format_provider_table(providers: &[DoctorProvider], home: &str) -> String {
+    format_provider_table_for_width(providers, home, terminal_width())
+}
+
+fn format_provenance_summary(entries: &[DoctorModelPricing]) -> Option<String> {
+    if entries.is_empty() {
+        return None;
+    }
+    let mut by_source: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut by_kind: BTreeMap<&str, usize> = BTreeMap::new();
+    for item in entries {
+        *by_source
+            .entry(item.provenance.source.as_str())
+            .or_default() += 1;
+        *by_kind
+            .entry(item.provenance.match_kind.as_str())
+            .or_default() += 1;
+    }
+    let sources: Vec<String> = by_source
+        .into_iter()
+        .map(|(src, n)| format!("{n} {src}"))
+        .collect();
+    let kinds: Vec<String> = by_kind
+        .into_iter()
+        .map(|(k, n)| format!("{n} {k}"))
+        .collect();
+    Some(format!(
+        "{} active model(s): {} [match kinds: {}]",
+        entries.len(),
+        sources.join(", "),
+        kinds.join(", ")
+    ))
 }
 
 /// Format the doctor diagnostics as human-readable text & tables.
 #[must_use]
 pub fn format_doctor_text(report: &DoctorReport) -> String {
+    let home = paths::home_dir().display().to_string();
     let mut out = vec![
         "Tokemon Doctor".to_string(),
         "==============".to_string(),
         format!(
             "Cache DB:   {} ({})",
-            report.environment.cache_db_path,
+            abbreviate_home_with(&report.environment.cache_db_path, &home),
             if report.environment.cache_db_exists {
                 "exists"
             } else {
                 "not created"
             }
         ),
-        format!("Config Dir: {}", report.environment.resolved_config_dir),
+        format!(
+            "Config Dir: {}",
+            abbreviate_home_with(&report.environment.resolved_config_dir, &home)
+        ),
     ];
-    if let Some(ref home) = report.environment.tokemon_home {
-        out.push(format!("TOKEMON_HOME={home}"));
+    if let Some(ref thome) = report.environment.tokemon_home {
+        out.push(format!(
+            "TOKEMON_HOME={}",
+            abbreviate_home_with(thome, &home)
+        ));
     }
 
     out.push(String::new());
-    out.push(format_provider_table(&report.providers));
+    out.push(format_provider_table(&report.providers, &home));
 
     out.push(String::new());
     out.push(format!(
@@ -518,6 +738,9 @@ pub fn format_doctor_text(report: &DoctorReport) -> String {
             .snapshot_age_days
             .map_or_else(|| "unknown".to_string(), |d| format!("{d}d"))
     ));
+    if let Some(summary) = format_provenance_summary(&report.pricing.active_model_provenance) {
+        out.push(format!("Pricing Provenance: {summary}"));
+    }
     if !report.pricing.unpriced_models.is_empty() {
         out.push(format!(
             "Unpriced Models: {}",
@@ -525,18 +748,23 @@ pub fn format_doctor_text(report: &DoctorReport) -> String {
         ));
     }
 
-    out.push(format!(
-        "Claude Retention: {} (cleanupPeriodDays={})",
-        if report.claude_cleanup.ok {
-            "ok"
-        } else {
-            "WARN"
-        },
-        report
-            .claude_cleanup
-            .cleanup_period_days
-            .map_or_else(|| "unset".to_string(), |d| d.to_string())
-    ));
+    let retention_line = if !report.claude_cleanup.exists && report.claude_cleanup.ok {
+        "Claude Retention: n/a (Claude Code not detected)".to_string()
+    } else {
+        format!(
+            "Claude Retention: {} (cleanupPeriodDays={})",
+            if report.claude_cleanup.ok {
+                "ok"
+            } else {
+                "WARN"
+            },
+            report
+                .claude_cleanup
+                .cleanup_period_days
+                .map_or_else(|| "unset".to_string(), |d| d.to_string())
+        )
+    };
+    out.push(retention_line);
 
     out.push(format!(
         "Reconciliation: {} (records={}, dedup_dropped={}, unpriced_requests={}, cost_delta={:.6}, tokens={}/{})",
@@ -659,5 +887,97 @@ mod tests {
         assert_eq!(rec.summed_daily_tokens, 550);
         assert_eq!(rec.direct_record_tokens, 550);
         assert!((rec.summed_daily_cost - 1.25).abs() < 1e-9);
+    }
+
+    #[test]
+    fn claude_cleanup_gates_warning_and_lists_all_checked_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let custom_a = home.join("claude-a");
+        let custom_b = home.join("claude-b");
+        let raw_env = format!("{},{}", custom_a.display(), custom_b.display());
+
+        // When Claude Code is NOT detected, missing settings.json does not warn
+        let gated = check_claude_cleanup_gated(Some(&raw_env), home, false);
+        assert!(gated.ok);
+        assert!(gated.warning.is_none());
+
+        // When Claude Code IS detected, warning prints all checked paths
+        let missing = check_claude_cleanup_gated(Some(&raw_env), home, true);
+        assert!(!missing.ok);
+        let warning = missing.warning.expect("missing warning");
+        assert!(warning.contains(&custom_a.join("settings.json").display().to_string()));
+        assert!(warning.contains(&custom_b.join("settings.json").display().to_string()));
+        assert!(warning.contains(&home.join(".claude/settings.json").display().to_string()));
+    }
+
+    #[test]
+    fn provider_table_abbreviates_home_and_caps_width() {
+        let home = "/Users/example";
+        let providers = vec![DoctorProvider {
+            name: "claude-code".to_string(),
+            display_name: "Claude Code".to_string(),
+            available: true,
+            probed_paths: vec![
+                "/Users/example/.claude/projects".to_string(),
+                "/Users/example/.config/claude/projects".to_string(),
+                "/Users/example/very/deeply/nested/custom/claude/config/directory/projects"
+                    .to_string(),
+            ],
+            env_overrides: vec![DoctorEnvOverride {
+                name: "CLAUDE_CONFIG_DIR".to_string(),
+                is_set: true,
+                value: Some("/Users/example/very/deeply/nested/custom/claude/config".to_string()),
+            }],
+            file_count: 12,
+            newest_mtime: None,
+        }];
+
+        let rendered = format_provider_table_for_width(&providers, home, 120);
+        assert!(rendered.contains("~/.claude/projects"), "{rendered}");
+        assert!(!rendered.contains("/Users/example/.claude/projects"));
+        let first_line_width = rendered.lines().next().map_or(0, display_width);
+        assert!(
+            first_line_width <= 120,
+            "expected width <= 120, got {first_line_width}"
+        );
+
+        let narrow = format_provider_table_for_width(&providers, home, 100);
+        let narrow_width = narrow.lines().next().map_or(0, display_width);
+        assert!(
+            narrow_width <= 100,
+            "expected width <= 100, got {narrow_width}"
+        );
+    }
+
+    #[test]
+    fn provenance_summary_formats_sources_and_match_kinds() {
+        let items = vec![
+            DoctorModelPricing {
+                model: "claude-opus-4-6".to_string(),
+                status: CostStatus::CatalogPriced,
+                provenance: PricingProvenance {
+                    source: "catalog".to_string(),
+                    matched_key: Some("claude-opus-4-6".to_string()),
+                    match_kind: "exact".to_string(),
+                    snapshot_age_days: Some(1),
+                },
+            },
+            DoctorModelPricing {
+                model: "custom-unpriced".to_string(),
+                status: CostStatus::Unpriced,
+                provenance: PricingProvenance {
+                    source: "unpriced".to_string(),
+                    matched_key: None,
+                    match_kind: "none".to_string(),
+                    snapshot_age_days: Some(1),
+                },
+            },
+        ];
+        let summary = format_provenance_summary(&items).expect("summary");
+        assert!(summary.contains("2 active model(s)"));
+        assert!(summary.contains("1 catalog"));
+        assert!(summary.contains("1 unpriced"));
+        assert!(summary.contains("1 exact"));
     }
 }

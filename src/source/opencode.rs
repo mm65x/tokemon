@@ -154,11 +154,44 @@ fn query_structured_session_message_table(
     Ok(collect_opencode_rows(&mut stmt))
 }
 
+fn value_ref_to_string(val: rusqlite::types::ValueRef<'_>) -> Option<String> {
+    match val {
+        rusqlite::types::ValueRef::Text(bytes) => std::str::from_utf8(bytes)
+            .ok()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
+        rusqlite::types::ValueRef::Integer(i) => Some(i.to_string()),
+        rusqlite::types::ValueRef::Real(f) if f.is_finite() => Some(f.to_string()),
+        rusqlite::types::ValueRef::Null
+        | rusqlite::types::ValueRef::Blob(_)
+        | rusqlite::types::ValueRef::Real(_) => None,
+    }
+}
+
+fn value_ref_to_timestamp(
+    val: rusqlite::types::ValueRef<'_>,
+) -> Option<chrono::DateTime<chrono::Utc>> {
+    match val {
+        rusqlite::types::ValueRef::Integer(n) => timestamp::parse_timestamp_numeric(n),
+        rusqlite::types::ValueRef::Real(f) => timestamp::parse_timestamp_f64(f),
+        rusqlite::types::ValueRef::Text(bytes) => {
+            let s = std::str::from_utf8(bytes).ok()?.trim();
+            timestamp::parse_timestamp(s).or_else(|| {
+                s.parse::<f64>()
+                    .ok()
+                    .and_then(timestamp::parse_timestamp_f64)
+            })
+        }
+        rusqlite::types::ValueRef::Null | rusqlite::types::ValueRef::Blob(_) => None,
+    }
+}
+
 fn collect_opencode_rows(stmt: &mut rusqlite::Statement<'_>) -> Vec<Record> {
     stmt.query_map([], |row| {
-        let msg_id: String = row.get(0)?;
-        let session_id: String = row.get(1)?;
-        let time_created: i64 = row.get(2)?;
+        let msg_id = value_ref_to_string(row.get_ref(0)?);
+        let session_id = value_ref_to_string(row.get_ref(1)?);
+        let ts = value_ref_to_timestamp(row.get_ref(2)?);
         let model_id: Option<String> = row.get(3)?;
         let provider_id: Option<String> = row.get(4)?;
         let cost: Option<f64> = row.get(5)?;
@@ -170,7 +203,7 @@ fn collect_opencode_rows(stmt: &mut rusqlite::Statement<'_>) -> Vec<Record> {
         Ok((
             msg_id,
             session_id,
-            time_created,
+            ts,
             model_id,
             provider_id,
             cost,
@@ -188,7 +221,7 @@ fn collect_opencode_rows(stmt: &mut rusqlite::Statement<'_>) -> Vec<Record> {
         let (
             msg_id,
             session_id,
-            time_created,
+            ts,
             model_id,
             provider_id,
             cost,
@@ -199,7 +232,8 @@ fn collect_opencode_rows(stmt: &mut rusqlite::Statement<'_>) -> Vec<Record> {
             cache_write,
         ) = row.ok()?;
 
-        let ts = timestamp::parse_timestamp_numeric(time_created)?;
+        let ts = ts?;
+        let msg_id = msg_id?;
 
         // Strip @... suffix (e.g. "claude-opus-4-6@default" → "claude-opus-4-6")
         let model_raw = model_id.as_deref().unwrap_or("unknown");
@@ -226,7 +260,7 @@ fn collect_opencode_rows(stmt: &mut rusqlite::Statement<'_>) -> Vec<Record> {
             cost_usd: cost,
             message_id: Some(msg_id),
             request_id: None,
-            session_id: Some(session_id),
+            session_id,
         })
     })
     .collect()
@@ -288,22 +322,29 @@ impl super::Source for OpenCodeSource {
         let mut seen_ids = HashSet::new();
 
         if table_exists(&conn, "session_message") {
-            let cols = table_columns(&conn, "session_message")?;
-            let sm_records = if cols.contains("data") {
-                let ts_col = if cols.contains("time_created") {
-                    "time_created"
+            let sm_result = table_columns(&conn, "session_message").and_then(|cols| {
+                if cols.contains("data") {
+                    let ts_col = pick_col(&cols, &["time_created", "created_at", "timestamp"], "0");
+                    query_json_message_table(&conn, "session_message", ts_col)
                 } else {
-                    "created_at"
-                };
-                query_json_message_table(&conn, "session_message", ts_col)?
-            } else {
-                query_structured_session_message_table(&conn, &cols)?
-            };
-            for rec in sm_records {
-                if let Some(ref id) = rec.message_id {
-                    seen_ids.insert(id.clone());
+                    query_structured_session_message_table(&conn, &cols)
                 }
-                entries.push(rec);
+            });
+            match sm_result {
+                Ok(sm_records) => {
+                    for rec in sm_records {
+                        if let Some(ref id) = rec.message_id {
+                            seen_ids.insert(id.clone());
+                        }
+                        entries.push(rec);
+                    }
+                }
+                Err(e) => {
+                    eprintln!(
+                        "[tokemon] Warning: failed to query OpenCode session_message in {}: {e}",
+                        path.display()
+                    );
+                }
             }
         }
 
@@ -446,5 +487,66 @@ mod tests {
         assert_eq!(records[0].thinking_tokens, 20);
         assert_eq!(records[0].cache_read_tokens, 50);
         assert_eq!(records[0].cache_creation_tokens, 10);
+    }
+
+    #[test]
+    fn parses_text_timestamps_integer_ids_and_falls_back_on_session_message_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("opencode-v2-text.db");
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE session_message (
+                id INTEGER PRIMARY KEY,
+                session_id INTEGER,
+                timestamp TEXT,
+                role TEXT,
+                model_id TEXT,
+                provider_id TEXT,
+                cost REAL,
+                input_tokens INTEGER,
+                output_tokens INTEGER,
+                reasoning_tokens INTEGER,
+                cache_read_tokens INTEGER,
+                cache_write_tokens INTEGER
+            );
+            INSERT INTO session_message VALUES (
+                42, 7, '2026-04-05T12:30:00Z', 'assistant',
+                'claude-sonnet-4-6', 'anthropic', 0.04, 120, 80, 10, 30, 5
+            );",
+        )
+        .unwrap();
+        drop(conn);
+
+        let src = OpenCodeSource {
+            data_dir: dir.path().to_path_buf(),
+        };
+        let records = src.parse_file(&db_path).unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].message_id.as_deref(), Some("42"));
+        assert_eq!(records[0].session_id.as_deref(), Some("7"));
+        assert_eq!(
+            records[0].timestamp.to_rfc3339(),
+            "2026-04-05T12:30:00+00:00"
+        );
+        assert_eq!(records[0].input_tokens, 120);
+
+        // Fallback test: incompatible session_message schema still reads 1.x message table
+        let fallback_db = dir.path().join("opencode-fallback.db");
+        let conn2 = rusqlite::Connection::open(&fallback_db).unwrap();
+        conn2
+            .execute_batch(
+                "CREATE TABLE session_message (broken_col TEXT, data TEXT);
+                 CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, data TEXT);
+                 INSERT INTO message VALUES (
+                     'legacy-1', 'sess-legacy', 1770000300,
+                     '{\"role\":\"assistant\",\"modelID\":\"claude-opus-4-6\",\"providerID\":\"anthropic\",\"cost\":0.05,\"tokens\":{\"input\":50,\"output\":25,\"reasoning\":0,\"cache\":{\"read\":0,\"write\":0}}}'
+                 );",
+            )
+            .unwrap();
+        drop(conn2);
+
+        let fallback_records = src.parse_file(&fallback_db).unwrap();
+        assert_eq!(fallback_records.len(), 1);
+        assert_eq!(fallback_records[0].message_id.as_deref(), Some("legacy-1"));
     }
 }

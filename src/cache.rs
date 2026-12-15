@@ -912,15 +912,7 @@ mod tests {
 
     /// Create an in-memory cache for testing.
     fn test_cache() -> Cache {
-        let conn = Connection::open_in_memory().unwrap();
-        conn.busy_timeout(Duration::from_secs(5)).unwrap();
-        conn.pragma_update(None, "journal_mode", "wal")
-            .unwrap_or_else(|_| {
-                // In-memory databases don't support WAL — that's expected
-            });
-        let cache = Cache { conn };
-        cache.init_schema().unwrap();
-        cache
+        Cache::open_in_memory_for_test()
     }
 
     #[test]

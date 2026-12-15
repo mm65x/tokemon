@@ -5,7 +5,7 @@ use ratatui::Frame;
 
 use crate::tui::app::{App, FullscreenView, HoverTarget};
 use crate::tui::theme;
-use crate::tui::views::{help, settings};
+use crate::tui::views::{date_range, help, provider_filter, settings};
 use crate::tui::widgets::{
     activity_profile, budget_bar, header, heatmap, spike_chart, status_bar, summary_cards,
     usage_table,
@@ -121,6 +121,12 @@ pub fn render(frame: &mut Frame, app: &App) {
     status_bar::render(frame, layout.status_bar, app);
 
     // Overlays (rendered on top of everything)
+    if app.show_provider_filter {
+        provider_filter::render(frame, app);
+    }
+    if app.show_date_range {
+        date_range::render(frame, app);
+    }
     if app.show_help {
         help::render(frame);
     }

@@ -28,12 +28,14 @@ const HELP_BINDINGS: &[(&str, &str)] = &[
     ("T / W / M / A", "Toggle matching summary card only"),
     ("← / →", "Cycle scope left/right"),
     ("Enter / Esc", "Drill in, back, clear filter, or quit"),
-    ("g", "Cycle group-by (model/client/both)"),
+    ("d", "Open custom date range picker"),
+    ("D", "Toggle period-over-period compare"),
+    ("p", "Filter providers (multi-select)"),
+    ("g / s", "Cycle group-by / sort order"),
     ("h / e", "Toggle historical periods / sessions"),
     ("c / v", "Contribution heatmap / spike chart"),
     ("i", "Open 24×7 activity profile"),
     ("h/j/k/l", "Move cursor in heatmap (or click)"),
-    ("s", "Cycle sort (cost/tokens/name/reqs)"),
     ("/", "Filter by model/provider"),
     ("j/k / ↑/↓", "Move selection / scroll table"),
     ("P / x", "Cycle theme / export view to JSON"),
@@ -41,8 +43,8 @@ const HELP_BINDINGS: &[(&str, &str)] = &[
     ("S", "Open settings editor"),
     ("? / q", "Toggle this help / quit"),
     ("", ""),
-    ("", "Data refreshes every tick interval."),
-    ("", "Bar durations configurable via S."),
+    ("", "  Data refreshes every tick interval."),
+    ("", "  Bar durations configurable via S."),
 ];
 
 /// Render the help overlay as a centered popup.
@@ -50,10 +52,10 @@ pub fn render(frame: &mut Frame) {
     let area = frame.area();
     let bindings = HELP_BINDINGS;
 
-    // Size the popup to fit all bindings cleanly (or smaller if terminal is tiny)
+    // Size the popup so all lines fit inside a standard 80x24 terminal (inner.height <= 22).
     let popup_width = area.width.min(56);
-    #[allow(clippy::cast_possible_truncation)]
-    let popup_height = area.height.min((bindings.len() as u16) + 2);
+    let desired_height = u16::try_from(bindings.len() + 2).unwrap_or(24);
+    let popup_height = area.height.min(desired_height);
 
     let [popup_area] = Layout::horizontal([Constraint::Length(popup_width)])
         .flex(Flex::Center)

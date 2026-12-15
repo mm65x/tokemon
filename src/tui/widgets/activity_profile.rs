@@ -459,10 +459,7 @@ fn render_matrix_section(frame: &mut Frame, area: Rect, profile: &ActivityProfil
             Span::styled("  ·  Weekend ", theme::text_dim()),
             Span::styled(format!("{:.1}%", profile.weekend_share_pct), theme::text()),
             Span::styled("  ·  ", theme::text_dim()),
-            Span::styled(
-                "·",
-                Style::default().fg(level_color(0)).bg(theme::bg()),
-            ),
+            Span::styled("·", Style::default().fg(level_color(0)).bg(theme::bg())),
             Span::styled("░", Style::default().fg(level_color(1)).bg(theme::bg())),
             Span::styled("▒", Style::default().fg(level_color(2)).bg(theme::bg())),
             Span::styled("▓", Style::default().fg(level_color(3)).bg(theme::bg())),

@@ -55,30 +55,26 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
         return;
     }
 
-    let mut spans: Vec<Span> = Vec::new();
     let max_width = usize::from(area.width);
-    let mut used_width = 0usize;
-
-    // Show active filter if any
-    if !app.applied_filter.is_empty() {
-        let prefix_spans = [
-            Span::styled("filter:", theme::status_key()),
-            Span::styled(
-                format!("{} ", app.applied_filter),
-                Style::default().fg(theme::yellow()).bg(theme::surface()),
-            ),
-            Span::styled(" │ ", theme::status_bar()),
-        ];
-        for s in prefix_spans {
-            used_width = used_width.saturating_add(s.width());
-            spans.push(s);
-        }
+    let mut spans: Vec<Span> = Vec::new();
+    let (mut used_width, has_badge) = push_leading_badges(&mut spans, app, max_width);
+    let sep = " │ ";
+    let sep_width = sep.chars().count();
+    if has_badge && used_width + sep_width <= max_width {
+        spans.push(Span::styled(sep, theme::status_bar()));
+        used_width += sep_width;
     }
 
     let sort_label = format!("sort:{}", app.sort_order.label());
     let group_label = format!("group:{}", app.group_by.label());
     let theme_label = format!("theme:{}", app.config.theme.label());
-    let optional_bindings = collect_optional_bindings(app, &sort_label, &group_label, &theme_label);
+    let compare_label = if app.show_compare {
+        "compare:on"
+    } else {
+        "compare"
+    };
+    let optional_bindings =
+        collect_optional_bindings(app, &sort_label, &group_label, &theme_label, compare_label);
 
     let pinned: &[(&str, &str)] = &[("?", "help"), ("q", "quit")];
     let fitted = budget_bindings(
@@ -99,11 +95,56 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
     frame.render_widget(line, area);
 }
 
+fn push_leading_badges(spans: &mut Vec<Span<'_>>, app: &App, max_width: usize) -> (usize, bool) {
+    let mut used = 0usize;
+    let mut has_badge = false;
+    let mut push = |text: String, style: Style| {
+        let gap = usize::from(has_badge);
+        let len = text.chars().count();
+        if used + gap + len > max_width {
+            return;
+        }
+        if has_badge {
+            spans.push(Span::styled(" ", theme::status_bar()));
+            used += 1;
+        }
+        spans.push(Span::styled(text, style));
+        used += len;
+        has_badge = true;
+    };
+
+    let bold_badge = |fg| {
+        Style::default()
+            .fg(fg)
+            .bg(theme::surface())
+            .add_modifier(Modifier::BOLD)
+    };
+
+    if !app.applied_filter.is_empty() {
+        push(
+            format!("filter:{}", app.applied_filter),
+            bold_badge(theme::yellow()),
+        );
+    }
+    if let Some(badge) = app.provider_filter_badge() {
+        push(badge, bold_badge(theme::yellow()));
+    }
+    if app.show_compare {
+        push("cmp".to_string(), bold_badge(theme::green()));
+    }
+    if let Some(ref range) = app.custom_range {
+        push(range.compact_badge(), bold_badge(theme::cyan()));
+    }
+
+    (used, has_badge)
+}
+
 fn collect_optional_bindings<'a>(
     app: &App,
     sort_label: &'a str,
     group_label: &'a str,
     theme_label: &'a str,
+    compare_label: &'a str,
 ) -> Vec<(&'a str, &'a str)> {
     match app.fullscreen {
         FullscreenView::Heatmap => {
@@ -143,14 +184,17 @@ fn collect_optional_bindings<'a>(
         items.push(("Enter", "drill"));
     }
     items.extend([
+        ("d", "dates"),
+        ("D", compare_label),
+        ("p", "providers"),
         ("h", "history"),
         ("e", "sessions"),
         ("s", sort_label),
         ("/", "filter"),
-        ("g", group_label),
         ("i", "profile"),
         ("S", "settings"),
         ("x", "export"),
+        ("g", group_label),
         ("P", theme_label),
         ("c", "calendar"),
         ("v", "spikes"),

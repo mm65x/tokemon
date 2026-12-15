@@ -118,8 +118,33 @@ pub fn compute_burn_rate(entries: &[Record]) -> BurnRate {
     )
 }
 
+/// Compute the live burn rate over the default rolling 60-minute window ending now
+/// from an iterator of record references without cloning records.
+pub fn compute_burn_rate_refs<'a, I>(entries: I) -> BurnRate
+where
+    I: IntoIterator<Item = &'a Record>,
+{
+    compute_burn_rate_refs_at(
+        entries,
+        Utc::now(),
+        Duration::minutes(BURN_RATE_WINDOW_MINUTES),
+    )
+}
+
 /// Compute the active-time burn rate over `window` ending at `now`.
 pub fn compute_burn_rate_at(entries: &[Record], now: DateTime<Utc>, window: Duration) -> BurnRate {
+    compute_burn_rate_refs_at(entries.iter(), now, window)
+}
+
+/// Compute the active-time burn rate over `window` ending at `now` from record references.
+pub fn compute_burn_rate_refs_at<'a, I>(
+    entries: I,
+    now: DateTime<Utc>,
+    window: Duration,
+) -> BurnRate
+where
+    I: IntoIterator<Item = &'a Record>,
+{
     let secs = window.num_seconds();
     if secs <= 0 {
         return BurnRate::default();
@@ -152,12 +177,32 @@ pub fn compute_today_active_pace(entries: &[Record], tz: TimezoneMode) -> BurnRa
     compute_active_pace_for_date(entries, timestamp::today_in(tz), tz)
 }
 
+/// Compute today's gap-trimmed active pace in `tz` from record references without cloning.
+pub fn compute_today_active_pace_refs<'a, I>(entries: I, tz: TimezoneMode) -> BurnRate
+where
+    I: IntoIterator<Item = &'a Record>,
+{
+    compute_active_pace_for_date_refs(entries, timestamp::today_in(tz), tz)
+}
+
 /// Compute the gap-trimmed active pace across all requests on `date` in `tz`.
 pub fn compute_active_pace_for_date(
     entries: &[Record],
     date: NaiveDate,
     tz: TimezoneMode,
 ) -> BurnRate {
+    compute_active_pace_for_date_refs(entries.iter(), date, tz)
+}
+
+/// Compute the gap-trimmed active pace across all requests on `date` in `tz` from record references.
+pub fn compute_active_pace_for_date_refs<'a, I>(
+    entries: I,
+    date: NaiveDate,
+    tz: TimezoneMode,
+) -> BurnRate
+where
+    I: IntoIterator<Item = &'a Record>,
+{
     let mut day_tokens = 0u64;
     let mut day_cost = 0.0f64;
     let mut timestamps = Vec::new();

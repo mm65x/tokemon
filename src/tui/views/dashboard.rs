@@ -7,17 +7,26 @@ use crate::tui::app::{App, FullscreenView, HoverTarget};
 use crate::tui::theme;
 use crate::tui::views::{date_range, help, provider_filter, settings};
 use crate::tui::widgets::{
-    activity_profile, budget_bar, header, heatmap, spike_chart, status_bar, summary_cards,
-    usage_table,
+    activity_profile,
+    bento::{self, BentoClick, BentoTileId},
+    budget_bar, header, heatmap, spike_chart, status_bar, summary_cards,
+    usage_table::{self, TableTab},
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+const BENTO_SIDEBAR_MIN_WIDTH: u16 = 110;
+const BENTO_SIDEBAR_MIN_HEIGHT: u16 = 12;
+const BENTO_DECK_MIN_WIDTH: u16 = 96;
+const BENTO_DECK_MIN_BODY_HEIGHT: u16 = 22;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum MouseAction {
     SelectScope(crate::tui::app::Scope),
+    SwitchTableTab(TableTab),
     ClickTableHeader,
     SelectRow(usize),
     ScrollUp,
     ScrollDown,
+    Bento(BentoClick),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -26,6 +35,11 @@ pub(crate) struct DashboardLayout {
     summary_cards: Option<Rect>,
     pub budget_bar: Option<Rect>,
     pub usage_table: Rect,
+    pub bento_cache_mix: Option<Rect>,
+    pub bento_breakdown: Option<Rect>,
+    pub bento_pace: Option<Rect>,
+    pub bento_velocity: Option<Rect>,
+    pub bento_bottom_right: Option<Rect>,
     status_bar: Rect,
 }
 
@@ -95,10 +109,11 @@ pub fn render(frame: &mut Frame, app: &App) {
     }
 
     let active_budget = budget_bar::active_budget(app);
-    let layout = dashboard_layout(
+    let layout = dashboard_layout_with_bento(
         area,
         app.card_visibility.any_visible(),
         active_budget.is_some(),
+        app.bento_enabled,
     );
 
     // Header
@@ -116,6 +131,9 @@ pub fn render(frame: &mut Frame, app: &App) {
 
     // Usage table
     usage_table::render(frame, layout.usage_table, app);
+
+    // Adaptive multi-tile Bento panes (rendered automatically when window space permits)
+    render_bento_tiles(frame, &layout, app);
 
     // Status bar
     status_bar::render(frame, layout.status_bar, app);
@@ -148,12 +166,55 @@ const fn summary_card_height(terminal_height: u16, has_visible_cards: bool) -> u
     }
 }
 
-/// Calculate the dashboard regions used by both rendering and mouse hit-testing.
+fn render_bento_tiles(frame: &mut Frame, layout: &DashboardLayout, app: &App) {
+    if let Some(tile_area) = layout.bento_cache_mix {
+        let hovered = matches!(app.hovered, Some(HoverTarget::Tile(BentoTileId::CacheMix)));
+        bento::render_cache_mix(frame, tile_area, app, hovered);
+    }
+    if let Some(tile_area) = layout.bento_breakdown {
+        let hovered = matches!(app.hovered, Some(HoverTarget::Tile(BentoTileId::Breakdown)));
+        bento::render_breakdown(frame, tile_area, app, hovered);
+    }
+    if let Some(tile_area) = layout.bento_pace {
+        let hovered = matches!(
+            app.hovered,
+            Some(HoverTarget::Tile(BentoTileId::PaceForecast))
+        );
+        bento::render_pace_forecast(frame, tile_area, app, hovered);
+    }
+    if let Some(tile_area) = layout.bento_velocity {
+        let hovered = matches!(app.hovered, Some(HoverTarget::Tile(BentoTileId::Velocity)));
+        bento::render_velocity(frame, tile_area, app, hovered);
+    }
+    if let Some(tile_area) = layout.bento_bottom_right {
+        let hovered = matches!(
+            app.hovered,
+            Some(HoverTarget::Tile(BentoTileId::BottomRight))
+        );
+        bento::render_bottom_right(frame, tile_area, app, hovered);
+    }
+}
+
+/// Calculate the dashboard regions used by both rendering and mouse hit-testing
+/// (with adaptive multi-tile bento enabled by default).
+#[cfg(test)]
 #[must_use]
 pub(crate) fn dashboard_layout(
     area: Rect,
     cards_visible: bool,
     budget_visible: bool,
+) -> DashboardLayout {
+    dashboard_layout_with_bento(area, cards_visible, budget_visible, true)
+}
+
+/// Calculate dashboard regions, optionally enabling adaptive multi-tile Bento panes
+/// whenever the terminal has sufficient width and/or height.
+#[must_use]
+pub(crate) fn dashboard_layout_with_bento(
+    area: Rect,
+    cards_visible: bool,
+    budget_visible: bool,
+    bento_enabled: bool,
 ) -> DashboardLayout {
     let card_height = summary_card_height(area.height, cards_visible);
     let show_budget = budget_visible && area.height >= budget_bar::MIN_TERMINAL_HEIGHT;
@@ -186,12 +247,65 @@ pub(crate) fn dashboard_layout(
         None
     };
 
+    let body = areas[index];
+    let status_bar = areas[index + 1];
+
+    // Optional bottom analytics deck when vertical room is plentiful.
+    let (main_band, bento_velocity, bento_bottom_right) = if bento_enabled
+        && body.width >= BENTO_DECK_MIN_WIDTH
+        && body.height >= BENTO_DECK_MIN_BODY_HEIGHT
+    {
+        let deck_h = if body.height >= 26 { 10 } else { 9 };
+        let [top_band, deck_band] =
+            Layout::vertical([Constraint::Min(13), Constraint::Length(deck_h)]).areas(body);
+        let [vel_area, br_area] =
+            Layout::horizontal([Constraint::Percentage(50), Constraint::Percentage(50)])
+                .areas(deck_band);
+        (top_band, Some(vel_area), Some(br_area))
+    } else {
+        (body, None, None)
+    };
+
+    // Optional right insights sidebar when horizontal room is plentiful.
+    let (usage_table, bento_cache_mix, bento_breakdown, bento_pace) = if bento_enabled
+        && main_band.width >= BENTO_SIDEBAR_MIN_WIDTH
+        && main_band.height >= BENTO_SIDEBAR_MIN_HEIGHT
+    {
+        let sidebar_w = ((u32::from(main_band.width) * 34) / 100).clamp(38, 52) as u16;
+        let [left_table, right_sidebar] =
+            Layout::horizontal([Constraint::Min(68), Constraint::Length(sidebar_w)])
+                .areas(main_band);
+
+        if right_sidebar.height >= 20 {
+            let [mix_area, brk_area, pace_area] = Layout::vertical([
+                Constraint::Length(6),
+                Constraint::Min(7),
+                Constraint::Length(6),
+            ])
+            .areas(right_sidebar);
+            (left_table, Some(mix_area), Some(brk_area), Some(pace_area))
+        } else if right_sidebar.height >= 13 {
+            let [mix_area, brk_area] =
+                Layout::vertical([Constraint::Length(6), Constraint::Min(7)]).areas(right_sidebar);
+            (left_table, Some(mix_area), Some(brk_area), None)
+        } else {
+            (left_table, Some(right_sidebar), None, None)
+        }
+    } else {
+        (main_band, None, None, None)
+    };
+
     DashboardLayout {
         header,
         summary_cards,
         budget_bar: budget_bar_area,
-        usage_table: areas[index],
-        status_bar: areas[index + 1],
+        usage_table,
+        bento_cache_mix,
+        bento_breakdown,
+        bento_pace,
+        bento_velocity,
+        bento_bottom_right,
+        status_bar,
     }
 }
 
@@ -202,7 +316,12 @@ pub(crate) fn mouse_action(area: Rect, app: &App, event: MouseEvent) -> Option<M
         return None;
     }
     let budget_visible = budget_bar::has_active_budget(app);
-    let layout = dashboard_layout(area, app.card_visibility.any_visible(), budget_visible);
+    let layout = dashboard_layout_with_bento(
+        area,
+        app.card_visibility.any_visible(),
+        budget_visible,
+        app.bento_enabled,
+    );
 
     match event.kind {
         MouseEventKind::Down(MouseButton::Left) => layout
@@ -212,12 +331,34 @@ pub(crate) fn mouse_action(area: Rect, app: &App, event: MouseEvent) -> Option<M
             })
             .map(MouseAction::SelectScope)
             .or_else(|| {
+                usage_table::view_tab_at(layout.usage_table, app, event.column, event.row)
+                    .map(MouseAction::SwitchTableTab)
+            })
+            .or_else(|| {
                 usage_table::is_header_at(layout.usage_table, app, event.column, event.row)
                     .then_some(MouseAction::ClickTableHeader)
             })
             .or_else(|| {
                 usage_table::data_row_at(layout.usage_table, app, event.column, event.row)
                     .map(MouseAction::SelectRow)
+            })
+            .or_else(|| {
+                layout
+                    .bento_breakdown
+                    .and_then(|rect| bento::breakdown_hit(rect, app, event.column, event.row))
+                    .map(MouseAction::Bento)
+            })
+            .or_else(|| {
+                layout
+                    .bento_velocity
+                    .and_then(|rect| bento::velocity_hit(rect, event.column, event.row))
+                    .map(MouseAction::Bento)
+            })
+            .or_else(|| {
+                layout
+                    .bento_bottom_right
+                    .and_then(|rect| bento::bottom_right_hit(rect, app, event.column, event.row))
+                    .map(MouseAction::Bento)
             }),
         MouseEventKind::ScrollUp if contains(layout.usage_table, event.column, event.row) => {
             Some(MouseAction::ScrollUp)
@@ -234,7 +375,8 @@ pub(crate) fn mouse_action(area: Rect, app: &App, event: MouseEvent) -> Option<M
 pub(crate) fn hover_target(area: Rect, app: &App, event: MouseEvent) -> Option<HoverTarget> {
     let cards_visible = app.card_visibility.any_visible();
     let budget_visible = budget_bar::has_active_budget(app);
-    let layout = dashboard_layout(area, cards_visible, budget_visible);
+    let layout =
+        dashboard_layout_with_bento(area, cards_visible, budget_visible, app.bento_enabled);
 
     layout
         .summary_cards
@@ -243,8 +385,25 @@ pub(crate) fn hover_target(area: Rect, app: &App, event: MouseEvent) -> Option<H
         })
         .map(HoverTarget::Card)
         .or_else(|| {
+            usage_table::view_tab_at(layout.usage_table, app, event.column, event.row)
+                .map(HoverTarget::TableTab)
+        })
+        .or_else(|| {
             usage_table::row_at(layout.usage_table, app, event.column, event.row)
                 .map(HoverTarget::TableRow)
+        })
+        .or_else(|| {
+            let tiles = [
+                (layout.bento_cache_mix, BentoTileId::CacheMix),
+                (layout.bento_breakdown, BentoTileId::Breakdown),
+                (layout.bento_pace, BentoTileId::PaceForecast),
+                (layout.bento_velocity, BentoTileId::Velocity),
+                (layout.bento_bottom_right, BentoTileId::BottomRight),
+            ];
+            tiles.into_iter().find_map(|(rect, id)| {
+                rect.filter(|r| contains(*r, event.column, event.row))
+                    .map(|_| HoverTarget::Tile(id))
+            })
         })
 }
 
@@ -564,5 +723,117 @@ mod tests {
         }
 
         crate::tui::theme::set_theme(crate::config::TuiTheme::Dark);
+    }
+
+    #[test]
+    fn adaptive_bento_layout_activates_sidebar_and_bottom_deck_when_space_permits() {
+        let compact =
+            super::dashboard_layout_with_bento(Rect::new(0, 0, 80, 30), true, false, true);
+        assert!(compact.bento_cache_mix.is_none());
+        assert!(compact.bento_breakdown.is_none());
+        assert!(compact.bento_velocity.is_none());
+        assert!(compact.bento_bottom_right.is_none());
+
+        let wide = super::dashboard_layout_with_bento(Rect::new(0, 0, 128, 30), true, false, true);
+        assert!(wide.bento_cache_mix.is_some());
+        assert!(wide.bento_breakdown.is_some());
+        assert!(wide.bento_velocity.is_none());
+        assert!(wide.usage_table.width >= 68);
+
+        let full = super::dashboard_layout_with_bento(Rect::new(0, 0, 150, 44), true, true, true);
+        assert!(full.bento_cache_mix.is_some());
+        assert!(full.bento_breakdown.is_some());
+        assert!(full.bento_pace.is_some());
+        assert!(full.bento_velocity.is_some());
+        assert!(full.bento_bottom_right.is_some());
+
+        // Zen mode disables all bento panes even on large terminals.
+        let zen = super::dashboard_layout_with_bento(Rect::new(0, 0, 150, 44), true, true, false);
+        assert!(zen.bento_cache_mix.is_none());
+        assert!(zen.bento_velocity.is_none());
+        assert_eq!(zen.usage_table.width, 150);
+    }
+
+    #[test]
+    fn full_bento_dashboard_renders_and_handles_mouse_clicks_across_tiles_and_tabs() {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+
+        let _guard = crate::tui::theme::TEST_THEME_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut cfg = Config::default();
+        cfg.budget.monthly = Some(500.0);
+        let area = Rect::new(0, 0, 150, 44);
+        let layout = super::dashboard_layout_with_bento(area, true, true, true);
+
+        for theme in [
+            crate::config::TuiTheme::Dark,
+            crate::config::TuiTheme::Light,
+            crate::config::TuiTheme::Colorblind,
+        ] {
+            cfg.theme = theme;
+            let app = App::new_sample(&cfg, Scope::Month);
+            let mut terminal = Terminal::new(TestBackend::new(150, 44)).unwrap();
+            terminal.draw(|frame| super::render(frame, &app)).unwrap();
+        }
+        crate::tui::theme::set_theme(crate::config::TuiTheme::Dark);
+
+        let app = App::new_sample(&cfg, Scope::Month);
+        // Clicking the top-right table view tabs switches views.
+        let tab_y = layout.usage_table.y;
+        let right_end = layout.usage_table.x + layout.usage_table.width - 1;
+        let start = right_end - 29;
+        assert_eq!(
+            mouse_action(
+                area,
+                &app,
+                mouse(MouseEventKind::Down(MouseButton::Left), start + 12, tab_y)
+            ),
+            Some(MouseAction::SwitchTableTab(super::TableTab::History))
+        );
+        assert_eq!(
+            mouse_action(
+                area,
+                &app,
+                mouse(MouseEventKind::Down(MouseButton::Left), start + 22, tab_y)
+            ),
+            Some(MouseAction::SwitchTableTab(super::TableTab::Sessions))
+        );
+
+        // Clicking a tile's header & body dispatches Bento actions.
+        let brk = layout.bento_breakdown.expect("breakdown tile");
+        assert_eq!(
+            mouse_action(
+                area,
+                &app,
+                mouse(MouseEventKind::Down(MouseButton::Left), brk.x + 13, brk.y)
+            ),
+            Some(MouseAction::Bento(super::BentoClick::SetBreakdownMode(
+                crate::tui::widgets::bento::BreakdownMode::ApiProviders
+            )))
+        );
+        let vel = layout.bento_velocity.expect("velocity tile");
+        assert_eq!(
+            mouse_action(
+                area,
+                &app,
+                mouse(MouseEventKind::Down(MouseButton::Left), vel.x + 12, vel.y)
+            ),
+            Some(MouseAction::Bento(super::BentoClick::SetVelocityMode(
+                crate::tui::widgets::bento::VelocityMode::Daily14d
+            )))
+        );
+        let br = layout.bento_bottom_right.expect("bottom-right tile");
+        assert_eq!(
+            mouse_action(
+                area,
+                &app,
+                mouse(MouseEventKind::Down(MouseButton::Left), br.x + 15, br.y)
+            ),
+            Some(MouseAction::Bento(super::BentoClick::SetBottomRightMode(
+                crate::tui::widgets::bento::BottomRightMode::Heatmap
+            )))
+        );
     }
 }

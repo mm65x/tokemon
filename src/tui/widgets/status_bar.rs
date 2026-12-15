@@ -194,6 +194,7 @@ fn collect_optional_bindings<'a>(
         ("i", "profile"),
         ("S", "settings"),
         ("x", "export"),
+        ("z", if app.bento_enabled { "zen" } else { "tiles" }),
         ("g", group_label),
         ("P", theme_label),
         ("c", "calendar"),

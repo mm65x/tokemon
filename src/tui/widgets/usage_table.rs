@@ -1,6 +1,6 @@
 use ratatui::layout::{Constraint, Rect};
 use ratatui::style::{Color, Modifier, Style};
-use ratatui::text::Span;
+use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Cell, Row, Table, TableState};
 use ratatui::Frame;
 
@@ -12,6 +12,17 @@ use crate::tui::app::{
 };
 use crate::tui::diff::RowKey;
 use crate::tui::theme;
+
+/// Clickable view tabs rendered on the top-right border of the usage table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TableTab {
+    Models,
+    History,
+    Sessions,
+}
+
+const VIEW_TABS_WIDTH: u16 = 29; // " Models │ History │ Sessions "
+const MIN_WIDTH_FOR_VIEW_TABS: u16 = 54;
 
 /// Render the main usage detail table.
 pub fn render(frame: &mut Frame, area: Rect, app: &App) {
@@ -30,11 +41,15 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
     } else {
         format!(" {scope_label} ")
     };
-    let block = Block::default()
+    let mut block = Block::default()
         .borders(Borders::ALL)
         .border_style(theme::border())
         .title(Span::styled(title, theme::header()))
         .style(theme::text());
+
+    if app.drill_breadcrumb.is_none() && area.width >= MIN_WIDTH_FOR_VIEW_TABS {
+        block = block.title_top(build_view_tabs_line(app));
+    }
 
     let inner = block.inner(area);
     frame.render_widget(block, area);
@@ -121,6 +136,42 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
     frame.render_stateful_widget(table, inner, &mut table_state);
 }
 
+fn build_view_tabs_line(app: &App) -> Line<'static> {
+    let active_tab = if app.show_sessions {
+        TableTab::Sessions
+    } else if app.show_history {
+        TableTab::History
+    } else {
+        TableTab::Models
+    };
+    let tab_style = |tab: TableTab| {
+        let hovered = matches!(app.hovered, Some(HoverTarget::TableTab(h)) if h == tab);
+        if tab == active_tab {
+            Style::default()
+                .fg(theme::accent())
+                .bg(theme::bg())
+                .add_modifier(Modifier::BOLD)
+        } else if hovered {
+            Style::default()
+                .fg(theme::fg_bright())
+                .bg(theme::bg())
+                .add_modifier(Modifier::BOLD)
+        } else {
+            theme::text_dim()
+        }
+    };
+    Line::from(vec![
+        Span::styled(" ", theme::text_dim()),
+        Span::styled("Models", tab_style(TableTab::Models)),
+        Span::styled(" │ ", theme::text_dim()),
+        Span::styled("History", tab_style(TableTab::History)),
+        Span::styled(" │ ", theme::text_dim()),
+        Span::styled("Sessions", tab_style(TableTab::Sessions)),
+        Span::styled(" ", theme::text_dim()),
+    ])
+    .right_aligned()
+}
+
 fn build_total_row_spec(app: &App, show_delta: bool) -> TableRowSpec {
     let total_delta = show_delta.then(|| {
         if app.no_cost {
@@ -163,6 +214,31 @@ pub(crate) fn is_table_empty(app: &App) -> bool {
         app.history_summaries.is_empty()
     } else {
         app.detail_models.is_empty()
+    }
+}
+
+/// Resolve a pointer coordinate on the usage table's top-right view tabs (`Models │ History │ Sessions`).
+#[must_use]
+pub(crate) fn view_tab_at(area: Rect, app: &App, column: u16, row: u16) -> Option<TableTab> {
+    if app.drill_breadcrumb.is_some() || area.width < MIN_WIDTH_FOR_VIEW_TABS || row != area.y {
+        return None;
+    }
+    let right_end = area.x.saturating_add(area.width).saturating_sub(1);
+    let start = right_end.saturating_sub(VIEW_TABS_WIDTH);
+    if column < start || column >= right_end {
+        return None;
+    }
+    let rel = column - start;
+    // " Models │ History │ Sessions "
+    //  01234567890123456789012345678
+    if (1..=6).contains(&rel) {
+        Some(TableTab::Models)
+    } else if (10..=16).contains(&rel) {
+        Some(TableTab::History)
+    } else if (20..=27).contains(&rel) {
+        Some(TableTab::Sessions)
+    } else {
+        None
     }
 }
 

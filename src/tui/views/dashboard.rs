@@ -835,5 +835,26 @@ mod tests {
                 crate::tui::widgets::bento::BottomRightMode::Heatmap
             )))
         );
+
+        // Clicking a client row in the Breakdown tile under default GroupBy::Model solo-filters
+        // without emptying the table, and clicking the same row again restores all clients.
+        let mut interactive = App::new_sample(&cfg, Scope::Month);
+        let all_models_count = interactive.detail_models.len();
+        assert!(interactive.bento.clients.len() >= 2);
+        let top_client_id = interactive.bento.clients[0].filter_query.clone();
+        let click_row0 = mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            brk.x + 4,
+            brk.y + 1,
+        );
+        assert!(interactive.handle_event(&crate::tui::event::Event::Mouse(click_row0), area));
+        assert!(interactive.provider_enabled(&top_client_id));
+        assert!(!interactive.disabled_providers.is_empty());
+        assert!(!interactive.detail_models.is_empty());
+        assert!(interactive.detail_models.len() <= all_models_count);
+        // Clicking the same row again restores all clients.
+        assert!(interactive.handle_event(&crate::tui::event::Event::Mouse(click_row0), area));
+        assert!(interactive.disabled_providers.is_empty());
+        assert_eq!(interactive.detail_models.len(), all_models_count);
     }
 }

@@ -69,7 +69,7 @@ Repository automation may merge pull requests into `develop` when they have been
 ## CI / Release
 
 - **CI** (`.github/workflows/ci.yml`): Runs on push/PR to `master` and `develop`. Checks fmt, clippy, Rust tests on Linux/macOS/Windows, and macOS menu-bar Swift tests.
-- **Release** (`.github/workflows/release.yml`): Triggers automatically on pushes to `master` (whenever `Cargo.toml` contains an untagged `X.Y.Z` version) as well as on `v*` tags. Runs a `verify` gate (tag/version check, fmt, clippy, tests, `cargo publish --dry-run`) before building binaries for 5 targets, creating the `vX.Y.Z` tag and GitHub release, publishing to crates.io, and updating `mm65x/homebrew-tap` (using `HOMEBREW_TAP_TOKEN`).
+- **Release** (`.github/workflows/release.yml`): Triggers automatically on pushes to `master` (whenever `Cargo.toml` contains an untagged `X.Y.Z` version), on `v*` tags, or via `workflow_dispatch`. Runs a `verify` gate (tag/version check, fmt, clippy, tests, `cargo publish --dry-run`) before building binaries for 5 targets, creating the `vX.Y.Z` tag and GitHub release, publishing to crates.io (`CARGO_REGISTRY_TOKEN`), and updating `mm65x/homebrew-tap` (`HOMEBREW_TAP_DEPLOY_KEY` or `HOMEBREW_TAP_TOKEN`).
 
 ### Semi-Automatic Release Commands (`scripts/release.sh`)
 

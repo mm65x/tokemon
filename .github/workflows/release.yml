@@ -2,18 +2,77 @@ name: Release
 
 on:
   push:
+    branches:
+      - master
     tags:
       - "v*"
 
 permissions:
   contents: write
 
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  resolve:
+    name: Resolve Release Target
+    runs-on: ubuntu-latest
+    outputs:
+      should_release: ${{ steps.resolve.outputs.should_release }}
+      tag: ${{ steps.resolve.outputs.tag }}
+      version: ${{ steps.resolve.outputs.version }}
+      create_tag: ${{ steps.resolve.outputs.create_tag }}
+      is_prerelease: ${{ steps.resolve.outputs.is_prerelease }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Determine release metadata
+        id: resolve
+        run: |
+          CARGO_VER="$(python3 -c 'import re; text = open("Cargo.toml", encoding="utf-8").read(); m = re.search(r"(?m)^version\s*=\s*\"([^\"]+)\"", text); assert m; print(m.group(1))')"
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            TAG="${GITHUB_REF_NAME}"
+            TAG_VER="${TAG#v}"
+            IS_PRE="false"
+            if [[ "$TAG_VER" == *-* ]]; then
+              IS_PRE="true"
+            fi
+            echo "should_release=true" >> "$GITHUB_OUTPUT"
+            echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+            echo "version=$TAG_VER" >> "$GITHUB_OUTPUT"
+            echo "create_tag=false" >> "$GITHUB_OUTPUT"
+            echo "is_prerelease=$IS_PRE" >> "$GITHUB_OUTPUT"
+            echo "Triggered by tag $TAG (prerelease=$IS_PRE)"
+          else
+            if [[ ! "$CARGO_VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              echo "Cargo.toml version '$CARGO_VER' is not a stable X.Y.Z semver; skipping automatic master release."
+              echo "should_release=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            TAG="v${CARGO_VER}"
+            if git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
+              echo "Tag ${TAG} already exists; skipping automatic master release."
+              echo "should_release=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            echo "should_release=true" >> "$GITHUB_OUTPUT"
+            echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+            echo "version=$CARGO_VER" >> "$GITHUB_OUTPUT"
+            echo "create_tag=true" >> "$GITHUB_OUTPUT"
+            echo "is_prerelease=false" >> "$GITHUB_OUTPUT"
+            echo "Detected new version $CARGO_VER on master; will tag and release $TAG."
+          fi
+
   verify:
     name: Verify Release
+    needs: resolve
+    if: needs.resolve.outputs.should_release == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -27,8 +86,10 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       - name: Verify tag matches Cargo.toml version
+        env:
+          RELEASE_TAG: ${{ needs.resolve.outputs.tag }}
         run: |
-          TAG="${GITHUB_REF_NAME}"
+          TAG="${RELEASE_TAG}"
           CARGO_VER="$(python3 -c 'import re; text = open("Cargo.toml", encoding="utf-8").read(); m = re.search(r"(?m)^version\s*=\s*\"([^\"]+)\"", text); assert m; print(m.group(1))')"
           TAG_VER="${TAG#v}"
           if [[ "$TAG_VER" == *-* ]]; then
@@ -54,12 +115,12 @@ jobs:
         run: cargo test
 
       - name: Publish dry-run
-        if: ${{ !contains(github.ref_name, '-') }}
+        if: needs.resolve.outputs.is_prerelease != 'true'
         run: cargo publish --dry-run
 
   build:
     name: Build (${{ matrix.label }})
-    needs: verify
+    needs: [resolve, verify]
     runs-on: ${{ matrix.os }}
     strategy:
       matrix:
@@ -125,10 +186,12 @@ jobs:
 
   release:
     name: Release
-    needs: build
+    needs: [resolve, build]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - uses: actions/download-artifact@v4
         with:
@@ -139,37 +202,149 @@ jobs:
         run: |
           cd artifacts
           sha256sum tokemon-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tokemon-checksums
+          path: artifacts/SHA256SUMS.txt
+          if-no-files-found: error
+
+      - name: Create and push release tag
+        if: needs.resolve.outputs.create_tag == 'true'
+        env:
+          RELEASE_TAG: ${{ needs.resolve.outputs.tag }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if ! git rev-parse -q --verify "refs/tags/${RELEASE_TAG}" >/dev/null; then
+            git tag -a "${RELEASE_TAG}" -m "Release ${RELEASE_TAG}" "${GITHUB_SHA}"
+            git push origin "refs/tags/${RELEASE_TAG}"
+          fi
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ needs.resolve.outputs.tag }}
           generate_release_notes: true
-          prerelease: ${{ contains(github.ref_name, '-') }}
+          prerelease: ${{ needs.resolve.outputs.is_prerelease == 'true' }}
           files: artifacts/*
 
   publish:
     name: Publish to crates.io
-    needs: [verify, build]
-    if: ${{ !contains(github.ref_name, '-') }}
+    needs: [resolve, verify, build]
+    if: needs.resolve.outputs.is_prerelease != 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - run: cargo publish
+      - name: Publish crate if not already on crates.io
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+          RELEASE_VERSION: ${{ needs.resolve.outputs.version }}
+        run: |
+          status="$(curl -s -o /dev/null -w '%{http_code}' -A 'tokemon-release-ci' "https://crates.io/api/v1/crates/tokemon/${RELEASE_VERSION}")"
+          if [[ "$status" == "200" ]]; then
+            echo "tokemon ${RELEASE_VERSION} is already published on crates.io; skipping."
+            exit 0
+          fi
+          cargo publish
 
   homebrew:
     name: Update Homebrew tap
-    needs: release
-    if: ${{ !contains(github.ref_name, '-') }}
+    needs: [resolve, release]
+    if: needs.resolve.outputs.is_prerelease != 'true'
     runs-on: ubuntu-latest
     steps:
-      - name: Update Homebrew formula
-        uses: mislav/bump-homebrew-formula-action@v3
+      - uses: actions/download-artifact@v4
         with:
-          formula-name: tokemon
-          homebrew-tap: mm65x/homebrew-tap
-          download-url: https://github.com/mm65x/tokemon/archive/refs/tags/${{ github.ref_name }}.tar.gz
+          name: tokemon-checksums
+          path: checksums
+
+      - name: Update Formula/tokemon.rb in mm65x/homebrew-tap
         env:
-          COMMITTER_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          RELEASE_TAG: ${{ needs.resolve.outputs.tag }}
+          RELEASE_VERSION: ${{ needs.resolve.outputs.version }}
+        run: |
+          if [[ -z "${HOMEBREW_TAP_TOKEN}" ]]; then
+            echo "::error::HOMEBREW_TAP_TOKEN secret is not configured. Add a PAT with Contents: write on mm65x/homebrew-tap as repository secret HOMEBREW_TAP_TOKEN." >&2
+            exit 1
+          fi
+
+          python3 - <<'PY'
+          import os, pathlib, textwrap
+
+          tag = os.environ["RELEASE_TAG"]
+          ver = os.environ["RELEASE_VERSION"]
+          sums = {}
+          for line in pathlib.Path("checksums/SHA256SUMS.txt").read_text(encoding="utf-8").splitlines():
+              parts = line.split()
+              if len(parts) >= 2:
+                  sums[parts[1].lstrip("*")] = parts[0]
+
+          required = [
+              "tokemon-aarch64-apple-darwin.tar.gz",
+              "tokemon-x86_64-apple-darwin.tar.gz",
+              "tokemon-aarch64-unknown-linux-gnu.tar.gz",
+              "tokemon-x86_64-unknown-linux-gnu.tar.gz",
+          ]
+          for name in required:
+              if name not in sums:
+                  raise SystemExit(f"Missing checksum for {name} in SHA256SUMS.txt")
+
+          base = f"https://github.com/mm65x/tokemon/releases/download/{tag}"
+          formula = textwrap.dedent(f'''\
+            class Tokemon < Formula
+              desc "Unified LLM token usage tracking across all providers"
+              homepage "https://github.com/mm65x/tokemon"
+              version "{ver}"
+              license "MIT"
+
+              on_macos do
+                on_arm do
+                  url "{base}/tokemon-aarch64-apple-darwin.tar.gz"
+                  sha256 "{sums["tokemon-aarch64-apple-darwin.tar.gz"]}"
+                end
+                on_intel do
+                  url "{base}/tokemon-x86_64-apple-darwin.tar.gz"
+                  sha256 "{sums["tokemon-x86_64-apple-darwin.tar.gz"]}"
+                end
+              end
+
+              on_linux do
+                on_arm do
+                  url "{base}/tokemon-aarch64-unknown-linux-gnu.tar.gz"
+                  sha256 "{sums["tokemon-aarch64-unknown-linux-gnu.tar.gz"]}"
+                end
+                on_intel do
+                  url "{base}/tokemon-x86_64-unknown-linux-gnu.tar.gz"
+                  sha256 "{sums["tokemon-x86_64-unknown-linux-gnu.tar.gz"]}"
+                end
+              end
+
+              def install
+                bin.install "tokemon"
+              end
+
+              test do
+                assert_match version.to_s, shell_output("#{{bin}}/tokemon --version")
+              end
+            end
+          ''')
+          pathlib.Path("tokemon.rb").write_text(formula, encoding="utf-8")
+          PY
+
+          git clone "https://x-access-token:${HOMEBREW_TAP_TOKEN}@github.com/mm65x/homebrew-tap.git" tap
+          mkdir -p tap/Formula
+          cp tokemon.rb tap/Formula/tokemon.rb
+          cd tap
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if git diff --quiet && [[ -z "$(git status --porcelain)" ]]; then
+            echo "Formula/tokemon.rb is already up to date."
+            exit 0
+          fi
+          git add Formula/tokemon.rb
+          git commit -m "tokemon ${RELEASE_VERSION}"
+          git push origin HEAD

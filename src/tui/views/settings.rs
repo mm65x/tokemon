@@ -1,5 +1,6 @@
 use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::{Constraint, Flex, Layout, Rect};
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 use ratatui::Frame;
@@ -53,14 +54,25 @@ pub fn render(frame: &mut Frame, app: &App) {
         " Settings ".to_string()
     };
 
+    let surface_header = Style::default()
+        .fg(theme::cyan())
+        .bg(theme::surface())
+        .add_modifier(Modifier::BOLD);
+    let dim_on_surface = Style::default().fg(theme::dim());
+    let fg_on_surface = Style::default().fg(theme::fg());
+
     let block = Block::default()
-        .title(Span::styled(title, theme::header()))
+        .title(Span::styled(title, surface_header))
         .borders(Borders::ALL)
-        .border_style(theme::border().fg(if state.unsaved {
-            theme::YELLOW
-        } else {
-            theme::ACCENT
-        }))
+        .border_style(
+            Style::default()
+                .fg(if state.unsaved {
+                    theme::yellow()
+                } else {
+                    theme::accent()
+                })
+                .bg(theme::surface()),
+        )
         .style(theme::card());
 
     let inner = layout.inner;
@@ -77,11 +89,11 @@ pub fn render(frame: &mut Frame, app: &App) {
     };
     lines.push(Line::from(Span::styled(
         format!("  Source: {source_label}"),
-        theme::text_dim(),
+        dim_on_surface,
     )));
     lines.push(Line::from(Span::styled(
         format!("  Path: {}", config_path.display()),
-        theme::text_dim(),
+        dim_on_surface,
     )));
     lines.push(Line::from(""));
 
@@ -93,7 +105,7 @@ pub fn render(frame: &mut Frame, app: &App) {
             }
             lines.push(Line::from(Span::styled(
                 format!("  {header}"),
-                theme::header(),
+                surface_header,
             )));
         }
 
@@ -117,44 +129,46 @@ pub fn render(frame: &mut Frame, app: &App) {
 
         let label = field.label();
 
-        // Calculate padding for right-aligned value
+        // Calculate padding for right-aligned value using Unicode display widths
         let inner_width = inner.width as usize;
         let label_part = format!("  {label}");
+        let label_width = Span::raw(&label_part).width();
+        let value_width = Span::raw(&value_display).width();
         let padding = inner_width
-            .saturating_sub(label_part.len())
-            .saturating_sub(value_display.len())
+            .saturating_sub(label_width)
+            .saturating_sub(value_width)
             .saturating_sub(2); // right margin
 
         let line = if is_selected {
-            let bg = theme::ACCENT_DIM;
+            let bg = theme::accent_dim();
             Line::from(vec![
                 Span::styled(
                     label_part,
-                    ratatui::style::Style::default()
-                        .fg(theme::FG_BRIGHT)
+                    Style::default()
+                        .fg(theme::selection_fg())
                         .bg(bg)
-                        .add_modifier(ratatui::style::Modifier::BOLD),
+                        .add_modifier(Modifier::BOLD),
                 ),
-                Span::styled(" ".repeat(padding), ratatui::style::Style::default().bg(bg)),
+                Span::styled(" ".repeat(padding), Style::default().bg(bg)),
                 Span::styled(
                     value_display,
-                    ratatui::style::Style::default()
+                    Style::default()
                         .fg(if state.editing {
-                            theme::YELLOW
+                            theme::selection_edit_fg()
                         } else {
-                            theme::FG_BRIGHT
+                            theme::selection_fg()
                         })
                         .bg(bg)
-                        .add_modifier(ratatui::style::Modifier::BOLD),
+                        .add_modifier(Modifier::BOLD),
                 ),
-                Span::styled("  ", ratatui::style::Style::default().bg(bg)),
+                Span::styled("  ", Style::default().bg(bg)),
             ])
         } else {
             Line::from(vec![
-                Span::styled(label_part, theme::text_dim()),
-                Span::styled(" ".repeat(padding), theme::card()),
-                Span::styled(value_display, theme::text()),
-                Span::styled("  ", theme::card()),
+                Span::styled(label_part, dim_on_surface),
+                Span::raw(" ".repeat(padding)),
+                Span::styled(value_display, fg_on_surface),
+                Span::raw("  "),
             ])
         };
 
@@ -166,15 +180,17 @@ pub fn render(frame: &mut Frame, app: &App) {
         lines.push(Line::from(""));
         lines.push(Line::from(Span::styled(
             format!("  {msg}"),
-            ratatui::style::Style::default()
-                .fg(theme::GREEN)
-                .bg(theme::SURFACE)
-                .add_modifier(ratatui::style::Modifier::BOLD),
+            Style::default()
+                .fg(theme::green())
+                .bg(theme::surface())
+                .add_modifier(Modifier::BOLD),
         )));
     }
 
     #[allow(clippy::cast_possible_truncation)]
-    let paragraph = Paragraph::new(lines).scroll((layout.scroll_offset as u16, 0));
+    let paragraph = Paragraph::new(lines)
+        .style(theme::card())
+        .scroll((layout.scroll_offset as u16, 0));
     frame.render_widget(paragraph, layout.content);
 
     // Fixed footer — always visible
@@ -193,9 +209,7 @@ pub fn render(frame: &mut Frame, app: &App) {
             Span::styled("  W", theme::status_key()),
             Span::styled(
                 ": Review save  ",
-                ratatui::style::Style::default()
-                    .fg(theme::YELLOW)
-                    .bg(theme::SURFACE),
+                Style::default().fg(theme::yellow()).bg(theme::surface()),
             ),
             Span::styled("Esc", theme::status_key()),
             Span::styled(": Discard", theme::card_secondary()),
@@ -215,8 +229,8 @@ pub fn render(frame: &mut Frame, app: &App) {
             Span::styled(": Navigate  ", theme::card_secondary()),
             Span::styled("Enter", theme::status_key()),
             Span::styled(": Edit/Toggle  ", theme::card_secondary()),
-            Span::styled("*", theme::text_dim()),
-            Span::styled(" Restart required", theme::text_dim()),
+            Span::styled("*", theme::card_secondary()),
+            Span::styled(" Restart required", theme::card_secondary()),
         ])
     };
     footer_lines.push(nav_line);
@@ -229,7 +243,7 @@ pub fn render(frame: &mut Frame, app: &App) {
         ]));
     }
 
-    let footer_paragraph = Paragraph::new(footer_lines);
+    let footer_paragraph = Paragraph::new(footer_lines).style(theme::card());
     frame.render_widget(footer_paragraph, layout.footer);
 }
 

@@ -182,6 +182,7 @@ fn test_usage_entry_total_tokens() {
         output_tokens: 50,
         cache_read_tokens: 30,
         cache_creation_tokens: 20,
+        cache_creation_1h_tokens: 0,
         thinking_tokens: 10,
         cost_usd: None,
         message_id: None,
@@ -205,6 +206,7 @@ fn test_dedup_key_generation() {
         output_tokens: 50,
         cache_read_tokens: 0,
         cache_creation_tokens: 0,
+        cache_creation_1h_tokens: 0,
         thinking_tokens: 0,
         cost_usd: None,
         message_id: Some("msg_1".to_string()),
@@ -220,7 +222,7 @@ fn test_dedup_key_generation() {
     };
     assert_eq!(
         entry_msg_only.dedup_key(),
-        "msg_2\0model-a\0100\050".to_string()
+        "msg_2\0model-a\0100\050\00\00\00\00".to_string()
     );
 
     let entry_none = Record {
@@ -257,6 +259,7 @@ fn make_record(
         output_tokens: output,
         cache_read_tokens: 0,
         cache_creation_tokens: 0,
+        cache_creation_1h_tokens: 0,
         thinking_tokens: 0,
         cost_usd: Some(cost),
         message_id: None,
@@ -1591,4 +1594,514 @@ fn test_cli_muse_code_sessions_and_subagents() {
         .collect();
     assert!(ids.contains(&"muse-parent"));
     assert!(ids.contains(&"muse-child"));
+}
+
+#[test]
+fn test_cli_discover_json_and_enhanced_source_paths() {
+    use std::fs;
+    use std::process::Command;
+
+    let sandbox = tempfile::tempdir().expect("create temp sandbox");
+    let home = sandbox.path();
+    let claude_custom = home.join("custom-claude");
+    let claude_proj = claude_custom.join("projects/demo");
+    fs::create_dir_all(&claude_proj).expect("create custom claude project dir");
+    fs::write(
+        claude_proj.join("sess.jsonl"),
+        concat!(
+            r#"{"type":"assistant","timestamp":"2026-12-10T10:00:00Z","requestId":"r_ok","sessionId":"s1","message":{"id":"m_ok","model":"claude-opus-4-6","usage":{"input_tokens":100,"output_tokens":40,"cache_read_input_tokens":20,"cache_creation_input_tokens":300,"cache_creation":{"ephemeral_5m_input_tokens":100,"ephemeral_1h_input_tokens":200}}}}"#,
+            "\n",
+            r#"{"type":"assistant","isApiErrorMessage":true,"timestamp":"2026-12-10T10:01:00Z","requestId":"r_err","sessionId":"s1","message":{"id":"m_err","model":"claude-opus-4-6","usage":{"input_tokens":999,"output_tokens":999}}}"#,
+            "\n"
+        ),
+    )
+    .expect("write claude fixture");
+
+    let codex_archived = home.join(".codex/archived_sessions");
+    fs::create_dir_all(&codex_archived).expect("create codex archived_sessions");
+    fs::write(
+        codex_archived.join("rollout-2026-12-10T11-00-00-abc.jsonl"),
+        concat!(
+            r#"{"timestamp":"2026-12-10T11:00:00Z","type":"turn_context","payload":{"model":"gpt-5"}}"#,
+            "\n",
+            r#"{"timestamp":"2026-12-10T11:00:05Z","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":80,"output_tokens":20,"cached_input_tokens":0,"reasoning_output_tokens":0}}}}"#,
+            "\n"
+        ),
+    )
+    .expect("write codex fixture");
+
+    let qwen_chats = home.join(".qwen/projects/proj-a/chats");
+    fs::create_dir_all(&qwen_chats).expect("create qwen chats dir");
+    fs::write(
+        qwen_chats.join("chat-1.jsonl"),
+        concat!(
+            r#"{"uuid":"u1","timestamp":"2026-12-10T12:00:00Z","sessionId":"qs1","type":"assistant","model":"qwen3-coder-plus","usageMetadata":{"promptTokenCount":150,"candidatesTokenCount":50,"cachedContentTokenCount":30,"thoughtsTokenCount":10}}"#,
+            "\n"
+        ),
+    )
+    .expect("write qwen chat jsonl");
+
+    let bin = env!("CARGO_BIN_EXE_tokemon");
+    let discover_out = Command::new(bin)
+        .args(["discover", "--json"])
+        .env("TOKEMON_HOME", home)
+        .env("CLAUDE_CONFIG_DIR", &claude_custom)
+        .env_remove("CODEX_HOME")
+        .env_remove("OPENCODE_DATA_DIR")
+        .env_remove("TOKEMON_CACHE_DIR")
+        .env_remove("TOKEMON_CONFIG_DIR")
+        .output()
+        .expect("run tokemon discover --json");
+    assert!(
+        discover_out.status.success(),
+        "discover --json failed: {}",
+        String::from_utf8_lossy(&discover_out.stderr)
+    );
+    let discover_json: serde_json::Value =
+        serde_json::from_slice(&discover_out.stdout).expect("parse discover json");
+    let providers = discover_json["providers"]
+        .as_array()
+        .expect("providers array");
+    assert!(discover_json["detected_count"].as_u64().unwrap_or(0) >= 3);
+    for name in ["claude-code", "codex", "qwen"] {
+        let found = providers
+            .iter()
+            .find(|p| p["name"] == name)
+            .unwrap_or_else(|| panic!("missing provider {name} in discover json"));
+        assert_eq!(found["available"], serde_json::json!(true), "{name}");
+    }
+
+    // Verify parsing counts only non-error Claude lines and includes Codex archived + Qwen JSONL.
+    let report_out = Command::new(bin)
+        .args(["report", "--offline", "--json", "--no-cost"])
+        .env("TOKEMON_HOME", home)
+        .env("CLAUDE_CONFIG_DIR", &claude_custom)
+        .env_remove("CODEX_HOME")
+        .env_remove("OPENCODE_DATA_DIR")
+        .env_remove("TOKEMON_CACHE_DIR")
+        .env_remove("TOKEMON_CONFIG_DIR")
+        .output()
+        .expect("run tokemon report");
+    assert!(report_out.status.success());
+    let report_json: serde_json::Value =
+        serde_json::from_slice(&report_out.stdout).expect("parse report json");
+    // Claude non-error: 100 + 40 + 20 + 100(5m) + 200(1h) = 460
+    // Codex archived: 80 + 20 = 100
+    // Qwen JSONL: (150 - 30) + 50 + 30 + 10 = 210
+    assert_eq!(report_json["total_tokens"].as_u64(), Some(460 + 100 + 210));
+}
+
+#[test]
+fn test_cli_doctor_json_and_text() {
+    use std::fs;
+    use std::process::Command;
+
+    let sandbox = tempfile::tempdir().expect("create temp sandbox");
+    let home = sandbox.path();
+    let claude_dir = home.join(".claude/projects/p1");
+    fs::create_dir_all(&claude_dir).expect("create claude dir");
+    fs::write(
+        home.join(".claude/settings.json"),
+        r#"{"cleanupPeriodDays": 30}"#,
+    )
+    .expect("write claude settings");
+    fs::write(
+        claude_dir.join("s.jsonl"),
+        concat!(
+            r#"{"type":"assistant","timestamp":"2026-12-10T10:00:00Z","requestId":"r1","sessionId":"s1","message":{"id":"m1","model":"totally-unpriced-custom-model","usage":{"input_tokens":100,"output_tokens":50}}}"#,
+            "\n"
+        ),
+    )
+    .expect("write claude jsonl");
+
+    let bin = env!("CARGO_BIN_EXE_tokemon");
+    let json_out = Command::new(bin)
+        .args(["doctor", "--offline", "--json"])
+        .env("TOKEMON_HOME", home)
+        .env_remove("CLAUDE_CONFIG_DIR")
+        .env_remove("TOKEMON_CACHE_DIR")
+        .env_remove("TOKEMON_CONFIG_DIR")
+        .output()
+        .expect("run tokemon doctor --json");
+    assert!(
+        json_out.status.success(),
+        "doctor --json failed: {}",
+        String::from_utf8_lossy(&json_out.stderr)
+    );
+    let doc: serde_json::Value =
+        serde_json::from_slice(&json_out.stdout).expect("parse doctor json");
+    assert_eq!(doc["claude_cleanup"]["ok"], serde_json::json!(false));
+    assert_eq!(
+        doc["claude_cleanup"]["cleanup_period_days"],
+        serde_json::json!(30)
+    );
+    assert_eq!(doc["reconciliation"]["reconciled"], serde_json::json!(true));
+    assert_eq!(
+        doc["reconciliation"]["unpriced_requests"],
+        serde_json::json!(1)
+    );
+    assert!(doc["pricing"]["unpriced_models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|v| v == "totally-unpriced-custom-model"));
+    assert!(!doc["warnings"].as_array().unwrap().is_empty());
+
+    let text_out = Command::new(bin)
+        .args(["doctor", "--offline"])
+        .env("TOKEMON_HOME", home)
+        .env_remove("CLAUDE_CONFIG_DIR")
+        .env_remove("TOKEMON_CACHE_DIR")
+        .env_remove("TOKEMON_CONFIG_DIR")
+        .output()
+        .expect("run tokemon doctor");
+    assert!(text_out.status.success());
+    let text = String::from_utf8_lossy(&text_out.stdout);
+    assert!(text.contains("Reconciliation:"));
+    assert!(text.contains("Claude Retention:"));
+    assert!(text.contains("Warnings:"));
+}
+
+#[test]
+fn test_cli_report_last_top_hide_zero_md_and_toon() {
+    use chrono::{Duration, Utc};
+    use std::fs;
+    use std::process::Command;
+
+    let sandbox = tempfile::tempdir().expect("create temp sandbox");
+    let home = sandbox.path();
+    let config_dir = home.join(".config/tokemon");
+    fs::create_dir_all(&config_dir).expect("create config dir");
+    fs::write(
+        config_dir.join("pricing_override.json"),
+        r#"{
+            "model-a": {"input_cost_per_token": 0.005, "output_cost_per_token": 0.005},
+            "model-b": {"input_cost_per_token": 0.001, "output_cost_per_token": 0.001},
+            "model-zero": {"input_cost_per_token": 0.001, "output_cost_per_token": 0.001},
+            "model-old": {"input_cost_per_token": 0.01, "output_cost_per_token": 0.01}
+        }"#,
+    )
+    .expect("write pricing override");
+
+    let claude_dir = home.join(".claude/projects/p1");
+    fs::create_dir_all(&claude_dir).expect("create claude dir");
+
+    let today = Utc::now();
+    let yesterday = today - Duration::days(1);
+    let old_day = today - Duration::days(30);
+
+    let jsonl = format!(
+        concat!(
+            "{{\"type\":\"assistant\",\"timestamp\":\"{t0}\",\"requestId\":\"r1\",\"sessionId\":\"s1\",\"message\":{{\"id\":\"m1\",\"model\":\"model-a\",\"usage\":{{\"input_tokens\":500,\"output_tokens\":200}}}}}}\n",
+            "{{\"type\":\"assistant\",\"timestamp\":\"{t0}\",\"requestId\":\"r2\",\"sessionId\":\"s1\",\"message\":{{\"id\":\"m2\",\"model\":\"model-b\",\"usage\":{{\"input_tokens\":10,\"output_tokens\":5}}}}}}\n",
+            "{{\"type\":\"assistant\",\"timestamp\":\"{t0}\",\"requestId\":\"r3\",\"sessionId\":\"s1\",\"message\":{{\"id\":\"m3\",\"model\":\"model-zero\",\"usage\":{{\"input_tokens\":0,\"output_tokens\":0}}}}}}\n",
+            "{{\"type\":\"assistant\",\"timestamp\":\"{t1}\",\"requestId\":\"r4\",\"sessionId\":\"s1\",\"message\":{{\"id\":\"m4\",\"model\":\"model-a\",\"usage\":{{\"input_tokens\":100,\"output_tokens\":50}}}}}}\n",
+            "{{\"type\":\"assistant\",\"timestamp\":\"{t2}\",\"requestId\":\"r5\",\"sessionId\":\"s1\",\"message\":{{\"id\":\"m5\",\"model\":\"model-old\",\"usage\":{{\"input_tokens\":9000,\"output_tokens\":9000}}}}}}\n"
+        ),
+        t0 = today.to_rfc3339(),
+        t1 = yesterday.to_rfc3339(),
+        t2 = old_day.to_rfc3339(),
+    );
+    fs::write(claude_dir.join("usage.jsonl"), jsonl).expect("write claude fixture");
+
+    let bin = env!("CARGO_BIN_EXE_tokemon");
+    let md_out = Command::new(bin)
+        .args([
+            "report",
+            "--last",
+            "7d",
+            "-d",
+            "breakdown",
+            "--top",
+            "1",
+            "--hide-zero",
+            "--md",
+            "--offline",
+        ])
+        .env("TOKEMON_HOME", home)
+        .env_remove("CLAUDE_CONFIG_DIR")
+        .env_remove("TOKEMON_CACHE_DIR")
+        .env_remove("TOKEMON_CONFIG_DIR")
+        .output()
+        .expect("run tokemon report --md");
+    assert!(
+        md_out.status.success(),
+        "report --md failed: {}",
+        String::from_utf8_lossy(&md_out.stderr)
+    );
+    let md = String::from_utf8_lossy(&md_out.stdout);
+    assert!(md.contains("| Date |"));
+    assert!(md.contains("| :--- |"));
+    assert!(md.contains("| **TOTAL** |"));
+    assert!(md.contains("model-a"));
+    assert!(!md.contains("model-b"));
+    assert!(!md.contains("model-old"));
+    assert!(!md.contains("model-zero"));
+
+    let toon_out = Command::new(bin)
+        .args([
+            "report",
+            "--last",
+            "7d",
+            "--top",
+            "1",
+            "--hide-zero",
+            "--toon",
+            "--offline",
+        ])
+        .env("TOKEMON_HOME", home)
+        .env_remove("CLAUDE_CONFIG_DIR")
+        .env_remove("TOKEMON_CACHE_DIR")
+        .env_remove("TOKEMON_CONFIG_DIR")
+        .output()
+        .expect("run tokemon report --toon");
+    assert!(
+        toon_out.status.success(),
+        "report --toon failed: {}",
+        String::from_utf8_lossy(&toon_out.stderr)
+    );
+    let toon = String::from_utf8_lossy(&toon_out.stdout);
+    assert!(toon.contains("period: daily"));
+    assert!(toon.contains("summaries[1]"));
+    assert!(!toon.contains("model-old"));
+    assert!(!toon.contains("model-zero"));
+}
+
+#[test]
+fn test_cli_status_format_exit_code_and_write_state() {
+    use chrono::Utc;
+    use std::fs;
+    use std::process::Command;
+
+    let empty_sandbox = tempfile::tempdir().expect("create empty sandbox");
+    let bin = env!("CARGO_BIN_EXE_tokemon");
+
+    // 1. Empty workspace with --exit-code returns 20
+    let empty_out = Command::new(bin)
+        .args(["status", "--exit-code", "--offline"])
+        .env("TOKEMON_HOME", empty_sandbox.path())
+        .env_remove("CLAUDE_CONFIG_DIR")
+        .env_remove("TOKEMON_CACHE_DIR")
+        .env_remove("TOKEMON_CONFIG_DIR")
+        .output()
+        .expect("run empty tokemon status");
+    assert_eq!(empty_out.status.code(), Some(20));
+
+    // Seed today's usage with 600 input + 400 output @ $0.01/tok = $10.00
+    let sandbox = tempfile::tempdir().expect("create seeded sandbox");
+    let home = sandbox.path();
+    let config_dir = home.join(".config/tokemon");
+    fs::create_dir_all(&config_dir).expect("create config dir");
+    fs::write(
+        config_dir.join("pricing_override.json"),
+        r#"{"claude-opus-4-6": {"input_cost_per_token": 0.01, "output_cost_per_token": 0.01}}"#,
+    )
+    .expect("write pricing override");
+
+    let claude_dir = home.join(".claude/projects/p1");
+    fs::create_dir_all(&claude_dir).expect("create claude dir");
+    fs::write(
+        claude_dir.join("today.jsonl"),
+        format!(
+            "{{\"type\":\"assistant\",\"timestamp\":\"{ts}\",\"requestId\":\"r1\",\"sessionId\":\"s1\",\"message\":{{\"id\":\"m1\",\"model\":\"claude-opus-4-6\",\"usage\":{{\"input_tokens\":600,\"output_tokens\":400}}}}}}\n",
+            ts = Utc::now().to_rfc3339()
+        ),
+    )
+    .expect("write today usage");
+
+    let state_path = home.join("state/status.json");
+
+    // 2. Budget 10.0 => 100% => exit 11, verify --format and --write-state
+    fs::write(config_dir.join("config.toml"), "[budget]\ndaily = 10.0\n").expect("write budget=10");
+    let over_out = Command::new(bin)
+        .args([
+            "status",
+            "--offline",
+            "--exit-code",
+            "--format",
+            "{cost}|{tokens}|{providers}|{period}|{budget}|{burn}",
+            "--write-state",
+            state_path.to_str().unwrap(),
+        ])
+        .env("TOKEMON_HOME", home)
+        .env_remove("CLAUDE_CONFIG_DIR")
+        .env_remove("TOKEMON_CACHE_DIR")
+        .env_remove("TOKEMON_CONFIG_DIR")
+        .output()
+        .expect("run over-budget status");
+    assert_eq!(over_out.status.code(), Some(11));
+    let formatted = String::from_utf8_lossy(&over_out.stdout);
+    assert!(
+        formatted.contains("$10.00|1.0K|1 provider|today|"),
+        "unexpected formatted output: {formatted}"
+    );
+    assert!(
+        formatted.contains("OVER $10 limit"),
+        "formatted: {formatted}"
+    );
+    assert!(state_path.is_file(), "status state file must exist");
+    let state_json: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&state_path).expect("read state"))
+            .expect("parse state json");
+    assert_eq!(state_json["schema_version"], serde_json::json!(1));
+    assert_eq!(state_json["total_tokens"], serde_json::json!(1000));
+
+    // 3. Budget 12.0 => ~83% => exit 10
+    fs::write(config_dir.join("config.toml"), "[budget]\ndaily = 12.0\n").expect("write budget=12");
+    let warn_out = Command::new(bin)
+        .args(["status", "--offline", "--exit-code"])
+        .env("TOKEMON_HOME", home)
+        .env_remove("CLAUDE_CONFIG_DIR")
+        .env_remove("TOKEMON_CACHE_DIR")
+        .env_remove("TOKEMON_CONFIG_DIR")
+        .output()
+        .expect("run near-budget status");
+    assert_eq!(warn_out.status.code(), Some(10));
+
+    // 4. Budget 100.0 => 10% => exit 0
+    fs::write(config_dir.join("config.toml"), "[budget]\ndaily = 100.0\n")
+        .expect("write budget=100");
+    let ok_out = Command::new(bin)
+        .args(["status", "--offline", "--exit-code"])
+        .env("TOKEMON_HOME", home)
+        .env_remove("CLAUDE_CONFIG_DIR")
+        .env_remove("TOKEMON_CACHE_DIR")
+        .env_remove("TOKEMON_CONFIG_DIR")
+        .output()
+        .expect("run ok-budget status");
+    assert_eq!(ok_out.status.code(), Some(0));
+
+    // 5. Budget command prints Daily period with pace status
+    let budget_out = Command::new(bin)
+        .args(["budget", "--offline"])
+        .env("TOKEMON_HOME", home)
+        .env_remove("CLAUDE_CONFIG_DIR")
+        .env_remove("TOKEMON_CACHE_DIR")
+        .env_remove("TOKEMON_CONFIG_DIR")
+        .output()
+        .expect("run tokemon budget");
+    assert!(budget_out.status.success());
+    let budget_text = String::from_utf8_lossy(&budget_out.stdout);
+    assert!(budget_text.contains("Daily:"), "budget text: {budget_text}");
+    assert!(budget_text.contains("proj "), "budget text: {budget_text}");
+
+    // 6. Status --json --exit-code --since/--until still exits 11 on breached budget even when scoped slice is empty
+    let tomorrow = (chrono::Utc::now().date_naive() + chrono::Duration::days(1))
+        .format("%Y-%m-%d")
+        .to_string();
+    fs::write(config_dir.join("config.toml"), "[budget]\ndaily = 10.0\n").expect("write budget=10");
+    let json_exit_out = Command::new(bin)
+        .args([
+            "status",
+            "--json",
+            "--offline",
+            "--exit-code",
+            "--since",
+            &tomorrow,
+            "--until",
+            &tomorrow,
+        ])
+        .env("TOKEMON_HOME", home)
+        .env_remove("CLAUDE_CONFIG_DIR")
+        .env_remove("TOKEMON_CACHE_DIR")
+        .env_remove("TOKEMON_CONFIG_DIR")
+        .output()
+        .expect("run status --json --exit-code with empty display slice");
+    assert_eq!(json_exit_out.status.code(), Some(11));
+    let json_val: serde_json::Value =
+        serde_json::from_slice(&json_exit_out.stdout).expect("parse status json");
+    assert_eq!(json_val["state"], "empty");
+
+    // 7. Report --no-cost --json and --toon emit 0 / omit unpriced_requests
+    let no_cost_json_out = Command::new(bin)
+        .args(["report", "--no-cost", "--offline", "--json"])
+        .env("TOKEMON_HOME", home)
+        .env_remove("CLAUDE_CONFIG_DIR")
+        .env_remove("TOKEMON_CACHE_DIR")
+        .env_remove("TOKEMON_CONFIG_DIR")
+        .output()
+        .expect("run report --no-cost --json");
+    assert!(no_cost_json_out.status.success());
+    let nc_json_str = String::from_utf8_lossy(&no_cost_json_out.stdout);
+    assert!(
+        !nc_json_str.contains("unpriced_requests"),
+        "no-cost JSON should omit unpriced_requests: {nc_json_str}"
+    );
+
+    let no_cost_toon_out = Command::new(bin)
+        .args(["report", "--no-cost", "--offline", "--toon"])
+        .env("TOKEMON_HOME", home)
+        .env_remove("CLAUDE_CONFIG_DIR")
+        .env_remove("TOKEMON_CACHE_DIR")
+        .env_remove("TOKEMON_CONFIG_DIR")
+        .output()
+        .expect("run report --no-cost --toon");
+    assert!(no_cost_toon_out.status.success());
+    let nc_toon_str = String::from_utf8_lossy(&no_cost_toon_out.stdout);
+    assert!(
+        !nc_toon_str.contains("unpriced_requests"),
+        "no-cost TOON should omit unpriced_requests: {nc_toon_str}"
+    );
+    assert!(
+        !nc_toon_str.contains('—'),
+        "no-cost TOON should not render unpriced em-dash: {nc_toon_str}"
+    );
+}
+
+#[test]
+fn test_cli_tray_once_and_waybar() {
+    use std::fs;
+    use std::process::Command;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let home = tmp.path();
+    let claude_dir = home.join(".claude").join("projects").join("proj-tray");
+    fs::create_dir_all(&claude_dir).expect("create claude dir");
+    let today = chrono::Utc::now().format("%Y-%m-%d").to_string();
+    let line = format!(
+        r#"{{"type":"assistant","timestamp":"{today}T12:00:00Z","sessionId":"tray-sess-1","message":{{"id":"msg-tray-1","model":"claude-sonnet-4-6","usage":{{"input_tokens":5000,"output_tokens":1500,"cache_read_input_tokens":2000,"cache_creation_input_tokens":500}}}}}}"#
+    );
+    fs::write(claude_dir.join("session.jsonl"), format!("{line}\n")).expect("write fixture");
+
+    let bin = env!("CARGO_BIN_EXE_tokemon");
+
+    let once_out = Command::new(bin)
+        .args(["tray", "--once", "--offline", "--no-cost"])
+        .env("TOKEMON_HOME", home)
+        .env_remove("CLAUDE_CONFIG_DIR")
+        .env_remove("TOKEMON_CACHE_DIR")
+        .env_remove("TOKEMON_CONFIG_DIR")
+        .output()
+        .expect("run tokemon tray --once");
+    assert!(
+        once_out.status.success(),
+        "tray --once stderr: {}",
+        String::from_utf8_lossy(&once_out.stderr)
+    );
+    let once_str = String::from_utf8_lossy(&once_out.stdout);
+    assert!(once_str.contains("Tokemon · Today"), "{once_str}");
+    assert!(once_str.contains("9.0K tok"), "{once_str}");
+    assert!(once_str.contains("Top Models:"), "{once_str}");
+
+    let waybar_out = Command::new(bin)
+        .args(["tray", "--waybar", "--offline", "--no-cost"])
+        .env("TOKEMON_HOME", home)
+        .env_remove("CLAUDE_CONFIG_DIR")
+        .env_remove("TOKEMON_CACHE_DIR")
+        .env_remove("TOKEMON_CONFIG_DIR")
+        .output()
+        .expect("run tokemon tray --waybar");
+    assert!(
+        waybar_out.status.success(),
+        "tray --waybar stderr: {}",
+        String::from_utf8_lossy(&waybar_out.stderr)
+    );
+    let parsed: serde_json::Value =
+        serde_json::from_slice(&waybar_out.stdout).expect("valid waybar JSON");
+    assert_eq!(parsed["text"], "9.0K tok");
+    assert_eq!(parsed["class"], "normal");
+    assert!(parsed["tooltip"]
+        .as_str()
+        .unwrap_or("")
+        .contains("Tokemon · Today"));
 }

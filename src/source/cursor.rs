@@ -74,6 +74,7 @@ impl super::Source for CursorSource {
                     output_tokens: fields[3].trim().parse().unwrap_or(0),
                     cache_read_tokens: 0,
                     cache_creation_tokens: 0,
+                    cache_creation_1h_tokens: 0,
                     thinking_tokens: 0,
                     cost_usd: fields[4].trim().parse().ok(),
                     message_id: None,

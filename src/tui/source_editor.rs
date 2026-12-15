@@ -338,7 +338,9 @@ pub fn render(frame: &mut Frame, state: &State) {
         .split(inner);
     let source_items = state.entries.iter().enumerate().map(|(index, entry)| {
         let style = if index == state.selected_source {
-            Style::default().fg(theme::FG_BRIGHT).bg(theme::ACCENT_DIM)
+            Style::default()
+                .fg(theme::fg_bright())
+                .bg(theme::accent_dim())
         } else {
             theme::text()
         };
@@ -371,7 +373,9 @@ pub fn render(frame: &mut Frame, state: &State) {
             field_value(&entry.definition, *field)
         };
         let style = if index == state.selected_field {
-            Style::default().fg(theme::FG_BRIGHT).bg(theme::ACCENT_DIM)
+            Style::default()
+                .fg(theme::fg_bright())
+                .bg(theme::accent_dim())
         } else {
             theme::text()
         };

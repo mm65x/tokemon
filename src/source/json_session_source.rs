@@ -66,11 +66,63 @@ struct SessionMessage {
 }
 
 #[derive(Deserialize)]
-struct SessionTokens {
-    input: Option<u64>,
-    output: Option<u64>,
-    cached: Option<u64>,
-    thoughts: Option<u64>,
+pub(crate) struct SessionTokens {
+    pub(crate) input: Option<u64>,
+    pub(crate) output: Option<u64>,
+    pub(crate) cached: Option<u64>,
+    pub(crate) thoughts: Option<u64>,
+}
+
+/// Parse a `{ "messages": [...] }` JSON session file into usage records.
+pub(crate) fn parse_session_json(
+    path: &Path,
+    provider: &'static str,
+    accepted_types: &[&str],
+    session_id: Option<&str>,
+) -> Result<Vec<Record>> {
+    let content = fs::read_to_string(path).map_err(TokemonError::Io)?;
+    let session: SessionFile =
+        serde_json::from_str(&content).map_err(|e| TokemonError::JsonParse {
+            file: path.display().to_string(),
+            source: e,
+        })?;
+
+    let Some(messages) = session.messages else {
+        return Ok(Vec::new());
+    };
+
+    let entries = messages
+        .into_iter()
+        .filter(|msg| {
+            let t = msg.msg_type.as_deref().unwrap_or("");
+            accepted_types.iter().any(|a| t.eq_ignore_ascii_case(a))
+        })
+        .filter_map(|msg| {
+            let tokens = msg.tokens?;
+            let timestamp = msg
+                .timestamp
+                .as_deref()
+                .and_then(timestamp::parse_timestamp)?;
+
+            Some(Record {
+                timestamp,
+                provider: Cow::Borrowed(provider),
+                model: msg.model,
+                input_tokens: tokens.input.unwrap_or(0),
+                output_tokens: tokens.output.unwrap_or(0),
+                cache_read_tokens: tokens.cached.unwrap_or(0),
+                cache_creation_tokens: 0,
+                cache_creation_1h_tokens: 0,
+                thinking_tokens: tokens.thoughts.unwrap_or(0),
+                cost_usd: None,
+                message_id: None,
+                request_id: None,
+                session_id: session_id.map(str::to_owned),
+            })
+        })
+        .collect();
+
+    Ok(entries)
 }
 
 impl<C: JsonSessionSourceConfig> super::Source for JsonSessionSource<C> {
@@ -91,50 +143,7 @@ impl<C: JsonSessionSourceConfig> super::Source for JsonSessionSource<C> {
     }
 
     fn parse_file(&self, path: &Path) -> Result<Vec<Record>> {
-        let content = fs::read_to_string(path).map_err(TokemonError::Io)?;
-        let session: SessionFile =
-            serde_json::from_str(&content).map_err(|e| TokemonError::JsonParse {
-                file: path.display().to_string(),
-                source: e,
-            })?;
-
-        let Some(messages) = session.messages else {
-            return Ok(Vec::new());
-        };
-
-        let accepted = C::accepted_types();
         let session_id = C::extract_session_id(path);
-
-        let entries = messages
-            .into_iter()
-            .filter(|msg| {
-                let t = msg.msg_type.as_deref().unwrap_or("");
-                accepted.iter().any(|a| t.eq_ignore_ascii_case(a))
-            })
-            .filter_map(|msg| {
-                let tokens = msg.tokens?;
-                let timestamp = msg
-                    .timestamp
-                    .as_deref()
-                    .and_then(timestamp::parse_timestamp)?;
-
-                Some(Record {
-                    timestamp,
-                    provider: Cow::Borrowed(C::NAME),
-                    model: msg.model,
-                    input_tokens: tokens.input.unwrap_or(0),
-                    output_tokens: tokens.output.unwrap_or(0),
-                    cache_read_tokens: tokens.cached.unwrap_or(0),
-                    cache_creation_tokens: 0,
-                    thinking_tokens: tokens.thoughts.unwrap_or(0),
-                    cost_usd: None,
-                    message_id: None,
-                    request_id: None,
-                    session_id: session_id.clone(),
-                })
-            })
-            .collect();
-
-        Ok(entries)
+        parse_session_json(path, C::NAME, C::accepted_types(), session_id.as_deref())
     }
 }

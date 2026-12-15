@@ -23,7 +23,7 @@ public struct StatusQuery: Equatable, Sendable {
             let daysFromMonday = (weekday + 5) % 7
             let start = calendar.date(byAdding: .day, value: -daysFromMonday, to: today) ?? today
             scopeArguments = [
-                "--frequency", "weekly",
+                "--frequency", "daily",
                 "--since", Self.dateString(start),
                 "--until", todayString
             ]
@@ -31,7 +31,7 @@ public struct StatusQuery: Equatable, Sendable {
             let components = calendar.dateComponents([.year, .month], from: today)
             let start = calendar.date(from: components) ?? today
             scopeArguments = [
-                "--frequency", "monthly",
+                "--frequency", "daily",
                 "--since", Self.dateString(start),
                 "--until", todayString
             ]
@@ -42,19 +42,20 @@ public struct StatusQuery: Equatable, Sendable {
         return scopeArguments + providers.flatMap { ["--provider", $0] }
     }
 
+    private static let posixLocale = Locale(identifier: "en_US_POSIX")
+
     private static let utcCalendar: Calendar = {
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = TimeZone(secondsFromGMT: 0) ?? .gmt
-        calendar.locale = Locale(identifier: "en_US_POSIX")
+        calendar.locale = posixLocale
         return calendar
     }()
 
     private static func dateString(_ date: Date) -> String {
-        let formatter = DateFormatter()
-        formatter.calendar = utcCalendar
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.timeZone = utcCalendar.timeZone
-        formatter.dateFormat = "yyyy-MM-dd"
-        return formatter.string(from: date)
+        let components = utcCalendar.dateComponents([.year, .month, .day], from: date)
+        let year = components.year ?? 1970
+        let month = components.month ?? 1
+        let day = components.day ?? 1
+        return String(format: "%04d-%02d-%02d", locale: posixLocale, year, month, day)
     }
 }

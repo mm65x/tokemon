@@ -48,6 +48,11 @@ pub trait Source: Send + Sync {
         vec![self.data_dir()]
     }
 
+    /// Environment variable names that override or extend this source's probed paths.
+    fn env_overrides(&self) -> &'static [&'static str] {
+        &[]
+    }
+
     /// Return all data files for this provider on this machine
     fn discover_files(&self) -> Vec<PathBuf>;
 

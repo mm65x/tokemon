@@ -69,7 +69,8 @@ pub fn build_spike_data(
         let input_tokens = record
             .input_tokens
             .saturating_add(record.cache_read_tokens)
-            .saturating_add(record.cache_creation_tokens);
+            .saturating_add(record.cache_creation_tokens)
+            .saturating_add(record.cache_creation_1h_tokens);
         let output_tokens = record.output_tokens.saturating_add(record.thinking_tokens);
         input[index] = input[index].saturating_add(input_tokens);
         output[index] = output[index].saturating_add(output_tokens);
@@ -240,6 +241,7 @@ mod tests {
             output_tokens: output,
             cache_read_tokens: cache,
             cache_creation_tokens: 0,
+            cache_creation_1h_tokens: 0,
             thinking_tokens: thinking,
             cost_usd: None,
             message_id: None,

@@ -509,6 +509,7 @@ pub(crate) fn parse_transcript_file(path: &Path, provider: &'static str) -> Resu
             output_tokens: parsed.output_tokens.unwrap_or(0),
             cache_read_tokens: parsed.cache_read_tokens.unwrap_or(0),
             cache_creation_tokens: 0,
+            cache_creation_1h_tokens: 0,
             thinking_tokens: 0,
             cost_usd: None,
             message_id: None,
@@ -536,6 +537,10 @@ impl super::Source for AntigravitySource {
 
     fn watch_dirs(&self) -> Vec<PathBuf> {
         self.base_dirs.clone()
+    }
+
+    fn env_overrides(&self) -> &'static [&'static str] {
+        &[ENV_EXTRA_DIRS]
     }
 
     fn discover_files(&self) -> Vec<PathBuf> {

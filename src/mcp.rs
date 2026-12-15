@@ -739,7 +739,7 @@ impl McpServer {
             .into_iter()
             .collect();
 
-        let summaries = match period {
+        let mut summaries = match period {
             "weekly" => rollup::aggregate_weekly_in(&filtered, tz),
             "monthly" => rollup::aggregate_monthly_in(&filtered, tz),
             _ => rollup::aggregate_daily_in(&filtered, tz),
@@ -747,6 +747,14 @@ impl McpServer {
 
         let total_cost: f64 = summaries.iter().map(|s| s.total_cost).sum();
         let total_tokens: u64 = filtered.iter().map(Record::total_tokens).sum();
+        let (mut unpriced_requests, mut unpriced_models, mut priced_coverage_pct) =
+            rollup::summarize_unpriced(&summaries);
+        if self.cli.no_cost || self.config.no_cost {
+            rollup::clear_unpriced_counts(&mut summaries);
+            unpriced_requests = 0;
+            unpriced_models.clear();
+            priced_coverage_pct = None;
+        }
 
         let report = crate::types::Report {
             period: period.to_string(),
@@ -755,6 +763,10 @@ impl McpServer {
             summaries,
             total_cost,
             total_tokens,
+            unpriced_requests,
+            unpriced_models,
+            priced_coverage_pct,
+            truncation_note: None,
         };
         serde_json::to_string_pretty(&report).map_err(|e| e.to_string())
     }
@@ -1515,7 +1527,9 @@ fn build_usage_today_json(
         input_tokens += rec.input_tokens;
         output_tokens += rec.output_tokens;
         cache_read_tokens += rec.cache_read_tokens;
-        cache_write_tokens += rec.cache_creation_tokens;
+        cache_write_tokens += rec
+            .cache_creation_tokens
+            .saturating_add(rec.cache_creation_1h_tokens);
         thinking_tokens += rec.thinking_tokens;
         total_tokens += rec.total_tokens();
         total_cost += rec.cost_usd.unwrap_or(0.0);
@@ -1570,7 +1584,9 @@ fn build_budget_status_json(
             "limit": bp.limit,
             "remaining": remaining,
             "percent": pct,
-            "over_budget": bp.spent > bp.limit,
+            "over_budget": bp.limit > 0.0 && bp.spent >= bp.limit,
+            "projected_spend": bp.projected_spend.map(round_usd),
+            "pace_status": bp.pace_status,
         })
     };
     let tz_label = match tz {
@@ -1803,6 +1819,7 @@ mod tests {
             output_tokens: 500,
             cache_read_tokens: 2000,
             cache_creation_tokens: 500,
+            cache_creation_1h_tokens: 0,
             thinking_tokens: 100,
             cost_usd: Some(cost),
             message_id: None,
@@ -2020,6 +2037,16 @@ mod tests {
         assert_eq!(budget_json["daily"]["remaining"], 7.4958);
         assert_eq!(budget_json["daily"]["over_budget"], false);
         assert!(budget_json["monthly"].is_null());
+
+        // Exact 100% spend (spent == limit) must report over_budget: true
+        let exact_budget_cfg = BudgetConfig {
+            daily: Some(2.5042),
+            weekly: None,
+            monthly: None,
+        };
+        let exact_budget_json =
+            build_budget_status_json(&records, &exact_budget_cfg, TimezoneMode::Utc, true);
+        assert_eq!(exact_budget_json["daily"]["over_budget"], true);
 
         let sessions_json =
             build_list_sessions_json(&records, TimezoneMode::Utc, SessionSort::Cost, 10, true);

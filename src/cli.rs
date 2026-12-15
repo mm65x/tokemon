@@ -82,6 +82,8 @@ pub enum OutputFormat {
     Table,
     Json,
     Csv,
+    Markdown,
+    Toon,
 }
 
 impl Cli {
@@ -108,6 +110,23 @@ impl Cli {
                 "csv" => OutputFormat::Csv,
                 _ => OutputFormat::Table,
             }
+        }
+    }
+
+    /// Resolve output format for `report` considering `--md` and `--toon` flags.
+    #[must_use]
+    pub fn report_output_format(
+        &self,
+        config: &crate::config::Config,
+        md: bool,
+        toon: bool,
+    ) -> OutputFormat {
+        if md {
+            OutputFormat::Markdown
+        } else if toon {
+            OutputFormat::Toon
+        } else {
+            self.output_format(config)
         }
     }
 
@@ -144,18 +163,45 @@ pub enum Frequency {
 
 #[derive(Subcommand)]
 pub enum Commands {
-    /// Generate a static usage report (table, json, or csv)
-    Report,
+    /// Generate a static usage report (table, json, csv, markdown, or toon)
+    Report {
+        /// Relative date window: 7d, 30d, today, yesterday, week (or Nd)
+        #[arg(long, value_name = "SPEC", conflicts_with = "since")]
+        last: Option<String>,
+        /// Limit output to top N models/periods by cost
+        #[arg(long, value_name = "N")]
+        top: Option<usize>,
+        /// Omit zero-token and zero-cost rows
+        #[arg(long)]
+        hide_zero: bool,
+        /// Output as GitHub-flavored Markdown tables
+        #[arg(long, conflicts_with_all = ["json", "csv"])]
+        md: bool,
+        /// Output in compact Token-Oriented Object Notation (TOON)
+        #[arg(long, conflicts_with_all = ["json", "csv", "md"])]
+        toon: bool,
+    },
     /// Compact one-line status for shell prompts (or versioned JSON with --json)
     Status {
         /// Include rolling 60-minute burn rate ($/hr and tok/min)
         #[arg(long)]
         burn_rate: bool,
+        /// Custom output template using {cost}, {tokens}, {providers}, {period}, {budget}, {burn}
+        #[arg(long, value_name = "TEMPLATE", conflicts_with = "json")]
+        format: Option<String>,
+        /// Exit with status code: 0=ok, 10=near budget (>=80%), 11=over budget (>=100%), 20=empty
+        #[arg(long)]
+        exit_code: bool,
+        /// Atomically write status JSON to PATH
+        #[arg(long, value_name = "PATH")]
+        write_state: Option<PathBuf>,
     },
     /// Show budget progress against configured limits
     Budget,
     /// List auto-detected providers on this machine
     Discover,
+    /// Run diagnostic checks on provider paths, pricing catalog, retention, and totals
+    Doctor,
     /// Generate default config file at ~/.config/tokemon/config.toml
     Init,
     /// Manage declarative local usage sources
@@ -216,6 +262,52 @@ pub enum Commands {
         /// Data refresh interval in seconds (0 = use config or default of 2s)
         #[arg(long, default_value = "0")]
         interval: u64,
+
+        /// Launch with built-in sample data without reading local logs or cache
+        #[arg(long)]
+        sample: bool,
+    },
+    /// Native Linux & Windows taskbar / system-tray UI (plus Waybar JSON output)
+    Tray {
+        /// Initial reporting window: today, week, month, or all
+        #[arg(long, value_enum)]
+        scope: Option<crate::tray::model::TrayScope>,
+
+        /// Primary metric: both, cost, or tokens
+        #[arg(long, value_enum)]
+        metric: Option<crate::tray::model::TrayMetric>,
+
+        /// Tray icon style: color, monochrome, or traffic-light
+        #[arg(long, value_enum)]
+        style: Option<crate::tray::model::TrayIconStyle>,
+
+        /// Refresh interval in seconds (5..=3600; default from tray.toml or 60s)
+        #[arg(long)]
+        interval: Option<u64>,
+
+        /// Disable budget threshold desktop notifications
+        #[arg(long)]
+        no_notifications: bool,
+
+        /// Print the current tray summary once and exit
+        #[arg(long, conflicts_with = "waybar")]
+        once: bool,
+
+        /// Print Waybar / Polybar custom-module JSON once and exit
+        #[arg(long, conflicts_with = "once")]
+        waybar: bool,
+
+        /// Install a login autostart entry (Linux XDG .desktop / Windows Startup)
+        #[arg(long, conflicts_with = "uninstall_autostart")]
+        install_autostart: bool,
+
+        /// Remove the login autostart entry
+        #[arg(long, conflicts_with = "install_autostart")]
+        uninstall_autostart: bool,
+
+        /// Detach from the console window on Windows
+        #[arg(long)]
+        detach: bool,
     },
 }
 
@@ -244,6 +336,48 @@ pub enum SourceCommands {
 mod tests {
     use super::*;
     use crate::config::{Config, DefaultCommand};
+
+    #[test]
+    fn cli_parses_tray_flags_and_rejects_conflicts() {
+        let cli = Cli::try_parse_from([
+            "tokemon",
+            "tray",
+            "--scope",
+            "week",
+            "--metric",
+            "tokens",
+            "--style",
+            "traffic-light",
+            "--interval",
+            "30",
+            "--waybar",
+            "--no-notifications",
+        ])
+        .expect("parse tray cli");
+        assert!(matches!(
+            cli.command,
+            Commands::Tray {
+                scope: Some(crate::tray::model::TrayScope::Week),
+                metric: Some(crate::tray::model::TrayMetric::Tokens),
+                style: Some(crate::tray::model::TrayIconStyle::TrafficLight),
+                interval: Some(30),
+                no_notifications: true,
+                once: false,
+                waybar: true,
+                install_autostart: false,
+                uninstall_autostart: false,
+                detach: false,
+            }
+        ));
+        assert!(Cli::try_parse_from(["tokemon", "tray", "--once", "--waybar"]).is_err());
+        assert!(Cli::try_parse_from([
+            "tokemon",
+            "tray",
+            "--install-autostart",
+            "--uninstall-autostart"
+        ])
+        .is_err());
+    }
 
     #[test]
     fn cli_frequency_falls_back_to_config_default_command() {
@@ -276,22 +410,127 @@ mod tests {
         assert!(!plain.json);
         assert!(matches!(
             plain.command,
-            Commands::Status { burn_rate: false }
+            Commands::Status {
+                burn_rate: false,
+                format: None,
+                exit_code: false,
+                write_state: None,
+            }
         ));
 
         let burn =
             Cli::try_parse_from(["tokemon", "status", "--burn-rate"]).expect("parse --burn-rate");
-        assert!(matches!(burn.command, Commands::Status { burn_rate: true }));
+        assert!(matches!(
+            burn.command,
+            Commands::Status {
+                burn_rate: true,
+                format: None,
+                exit_code: false,
+                write_state: None,
+            }
+        ));
 
         let json_cmd =
             Cli::try_parse_from(["tokemon", "status", "--json"]).expect("parse status --json");
         assert!(json_cmd.json);
         assert!(matches!(
             json_cmd.command,
-            Commands::Status { burn_rate: false }
+            Commands::Status {
+                burn_rate: false,
+                format: None,
+                exit_code: false,
+                write_state: None,
+            }
         ));
 
+        let custom = Cli::try_parse_from([
+            "tokemon",
+            "status",
+            "--format",
+            "{cost} {tokens}",
+            "--exit-code",
+            "--write-state",
+            "/tmp/tokemon-state.json",
+        ])
+        .expect("parse status flags");
+        match custom.command {
+            Commands::Status {
+                format,
+                exit_code,
+                write_state,
+                ..
+            } => {
+                assert_eq!(format.as_deref(), Some("{cost} {tokens}"));
+                assert!(exit_code);
+                assert_eq!(write_state, Some(PathBuf::from("/tmp/tokemon-state.json")));
+            }
+            _ => panic!("expected status command"),
+        }
+
+        assert!(
+            Cli::try_parse_from(["tokemon", "status", "--json", "--format", "{cost}"]).is_err()
+        );
         assert!(Cli::try_parse_from(["tokemon", "statusline"]).is_err());
+    }
+
+    #[test]
+    fn cli_parses_report_doctor_and_discover_flags_and_enforces_conflicts() {
+        let rep = Cli::try_parse_from([
+            "tokemon",
+            "report",
+            "--last",
+            "7d",
+            "--top",
+            "5",
+            "--hide-zero",
+            "--md",
+        ])
+        .expect("parse report flags");
+        match rep.command {
+            Commands::Report {
+                last,
+                top,
+                hide_zero,
+                md,
+                toon,
+            } => {
+                assert_eq!(last.as_deref(), Some("7d"));
+                assert_eq!(top, Some(5));
+                assert!(hide_zero);
+                assert!(md);
+                assert!(!toon);
+            }
+            _ => panic!("expected report command"),
+        }
+
+        let toon_rep = Cli::try_parse_from(["tokemon", "report", "--toon"]).expect("parse --toon");
+        assert!(matches!(
+            toon_rep.command,
+            Commands::Report { toon: true, .. }
+        ));
+
+        assert!(Cli::try_parse_from([
+            "tokemon",
+            "report",
+            "--last",
+            "7d",
+            "--since",
+            "2026-01-01"
+        ])
+        .is_err());
+        assert!(Cli::try_parse_from(["tokemon", "report", "--md", "--json"]).is_err());
+        assert!(Cli::try_parse_from(["tokemon", "report", "--md", "--csv"]).is_err());
+        assert!(Cli::try_parse_from(["tokemon", "report", "--toon", "--md"]).is_err());
+        assert!(Cli::try_parse_from(["tokemon", "report", "--toon", "--json"]).is_err());
+        assert!(Cli::try_parse_from(["tokemon", "report", "--toon", "--csv"]).is_err());
+
+        let doc = Cli::try_parse_from(["tokemon", "doctor", "--json"]).expect("parse doctor");
+        assert!(doc.json);
+        assert!(matches!(doc.command, Commands::Doctor));
+
+        let disc = Cli::try_parse_from(["tokemon", "discover", "--json"]).expect("parse discover");
+        assert!(disc.json);
+        assert!(matches!(disc.command, Commands::Discover));
     }
 
     #[test]
@@ -318,5 +557,25 @@ mod tests {
             } => assert_eq!(client, "codex"),
             _ => panic!("unexpected parsed command for mcp config"),
         }
+    }
+
+    #[test]
+    fn cli_parses_top_sample_flag() {
+        let normal = Cli::try_parse_from(["tokemon", "top"]).expect("parse top");
+        assert!(matches!(
+            normal.command,
+            Commands::Top { sample: false, .. }
+        ));
+
+        let sample =
+            Cli::try_parse_from(["tokemon", "top", "--sample", "--view", "month"]).expect("sample");
+        assert!(matches!(
+            sample.command,
+            Commands::Top {
+                sample: true,
+                ref view,
+                ..
+            } if view == "month"
+        ));
     }
 }

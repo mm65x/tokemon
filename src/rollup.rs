@@ -183,7 +183,9 @@ where
         acc.input_tokens += r.input_tokens;
         acc.output_tokens += r.output_tokens;
         acc.cache_read_tokens += r.cache_read_tokens;
-        acc.cache_creation_tokens += r.cache_creation_tokens;
+        acc.cache_creation_tokens += r
+            .cache_creation_tokens
+            .saturating_add(r.cache_creation_1h_tokens);
         acc.thinking_tokens += r.thinking_tokens;
         acc.cost += r.cost_usd.unwrap_or(0.0);
 
@@ -208,14 +210,16 @@ where
             let dominant_model = acc
                 .model_tokens
                 .into_iter()
-                .max_by_key(|(_, tokens)| *tokens)
+                .max_by(|(m_a, t_a), (m_b, t_b)| t_a.cmp(t_b).then_with(|| m_b.cmp(m_a)))
                 .map_or("unknown", |(m, _)| m);
 
             SessionSummary {
                 session_id: sid.to_string(),
                 date: timestamp::date_for(acc.earliest, tz),
                 client: display::display_client(acc.client).into_owned(),
+                raw_client: acc.client.to_string(),
                 dominant_model: display::display_model(dominant_model),
+                raw_dominant_model: dominant_model.to_string(),
                 input_tokens: acc.input_tokens,
                 output_tokens: acc.output_tokens,
                 cache_read_tokens: acc.cache_read_tokens,
@@ -359,9 +363,14 @@ where
         mu.input_tokens += entry.input_tokens;
         mu.output_tokens += entry.output_tokens;
         mu.cache_read_tokens += entry.cache_read_tokens;
-        mu.cache_creation_tokens += entry.cache_creation_tokens;
+        mu.cache_creation_tokens += entry
+            .cache_creation_tokens
+            .saturating_add(entry.cache_creation_1h_tokens);
         mu.thinking_tokens += entry.thinking_tokens;
-        mu.cost_usd += entry.cost_usd.unwrap_or(0.0);
+        match entry.cost_usd {
+            Some(c) => mu.cost_usd += c,
+            None => mu.unpriced_requests += 1,
+        }
         mu.request_count += 1;
     }
 
@@ -375,6 +384,7 @@ where
             let total_thinking: u64 = models.iter().map(|m| m.thinking_tokens).sum();
             let total_cost: f64 = models.iter().map(|m| m.cost_usd).sum();
             let total_requests: u64 = models.iter().map(|m| m.request_count).sum();
+            let unpriced_requests: u64 = models.iter().map(|m| m.unpriced_requests).sum();
 
             PeriodSummary {
                 date,
@@ -385,9 +395,67 @@ where
                 total_thinking,
                 total_cost,
                 total_requests,
+                unpriced_requests,
+                total_cache_creation_override: None,
+                total_cache_read_override: None,
             }
         })
         .collect()
+}
+
+/// Recompute a `PeriodSummary`'s aggregate totals from its `models` slice.
+pub fn recompute_summary_totals(summary: &mut PeriodSummary) {
+    summary.total_cache_creation_override = None;
+    summary.total_cache_read_override = None;
+    summary.total_input = summary.models.iter().map(|m| m.input_tokens).sum();
+    summary.total_output = summary.models.iter().map(|m| m.output_tokens).sum();
+    summary.total_thinking = summary.models.iter().map(|m| m.thinking_tokens).sum();
+    summary.total_cost = summary.models.iter().map(|m| m.cost_usd).sum();
+    summary.total_requests = summary.models.iter().map(|m| m.request_count).sum();
+    summary.unpriced_requests = summary.models.iter().map(|m| m.unpriced_requests).sum();
+}
+
+/// Zero all `unpriced_requests` counters across summaries and their model rows.
+/// Used when cost calculation is intentionally disabled (`--no-cost`).
+pub fn clear_unpriced_counts(summaries: &mut [PeriodSummary]) {
+    for summary in summaries {
+        summary.unpriced_requests = 0;
+        for mu in &mut summary.models {
+            mu.unpriced_requests = 0;
+        }
+    }
+}
+
+/// Compute `(unpriced_requests, unpriced_models, priced_coverage_pct)` across summaries.
+#[must_use]
+pub fn summarize_unpriced(summaries: &[PeriodSummary]) -> (u64, Vec<String>, Option<f64>) {
+    let mut total_requests = 0u64;
+    let mut unpriced_requests = 0u64;
+    let mut unpriced_models = std::collections::BTreeSet::new();
+
+    for summary in summaries {
+        total_requests = total_requests.saturating_add(summary.total_requests);
+        unpriced_requests = unpriced_requests.saturating_add(summary.unpriced_requests);
+        for mu in &summary.models {
+            if mu.unpriced_requests > 0 {
+                unpriced_models.insert(mu.model.clone());
+            }
+        }
+    }
+
+    let coverage = if total_requests == 0 {
+        None
+    } else {
+        let priced = total_requests.saturating_sub(unpriced_requests) as f64;
+        let pct = (priced / total_requests as f64) * 100.0;
+        Some((pct * 10.0).round() / 10.0)
+    };
+
+    (
+        unpriced_requests,
+        unpriced_models.into_iter().collect(),
+        coverage,
+    )
 }
 
 #[cfg(test)]
@@ -412,6 +480,7 @@ mod tests {
             output_tokens: output,
             cache_read_tokens: 0,
             cache_creation_tokens: 0,
+            cache_creation_1h_tokens: 0,
             thinking_tokens: 0,
             cost_usd: Some(0.1),
             message_id: None,
@@ -524,6 +593,9 @@ mod tests {
             total_thinking: 0,
             total_cost: 0.0,
             total_requests: 3,
+            unpriced_requests: 0,
+            total_cache_creation_override: None,
+            total_cache_read_override: None,
         };
         let summaries = vec![summary];
 
@@ -585,5 +657,27 @@ mod tests {
         assert_eq!(sessions.len(), sessions_refs.len());
         assert_eq!(sessions[0].session_id, sessions_refs[0].session_id);
         assert_eq!(sessions[0].total_tokens, sessions_refs[0].total_tokens);
+    }
+
+    #[test]
+    fn tracks_unpriced_requests_and_1h_cache_tokens() {
+        let mut r_priced = make_record(1_672_531_200, "claude-opus-4-6", "claude-code", 10, 5);
+        r_priced.cache_creation_tokens = 100;
+        r_priced.cache_creation_1h_tokens = 250;
+        r_priced.cost_usd = Some(0.5);
+
+        let mut r_unpriced = make_record(1_672_534_800, "custom-unknown", "claude-code", 20, 10);
+        r_unpriced.cost_usd = None;
+
+        let summaries = aggregate_daily(&[r_priced, r_unpriced]);
+        assert_eq!(summaries.len(), 1);
+        assert_eq!(summaries[0].unpriced_requests, 1);
+        assert_eq!(summaries[0].total_cache_creation(), 350);
+        assert_eq!(summaries[0].total_cost, 0.5);
+
+        let (unpriced_reqs, unpriced_models, cov) = summarize_unpriced(&summaries);
+        assert_eq!(unpriced_reqs, 1);
+        assert_eq!(unpriced_models, vec!["custom-unknown"]);
+        assert_eq!(cov, Some(50.0));
     }
 }

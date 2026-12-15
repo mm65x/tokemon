@@ -26,6 +26,15 @@ impl Cache {
         Self::open_with_busy_timeout(DEFAULT_BUSY_TIMEOUT)
     }
 
+    #[cfg(test)]
+    pub(crate) fn open_in_memory_for_test() -> Self {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.busy_timeout(Duration::from_secs(5)).unwrap();
+        let cache = Self { conn };
+        cache.init_schema().unwrap();
+        cache
+    }
+
     /// Open the writable cache with a caller-selected lock wait.
     ///
     /// Interactive callers use a short timeout so a cache lock cannot freeze
@@ -45,7 +54,22 @@ impl Cache {
         Self::open_read_only_path(&Self::db_path(), busy_timeout)
     }
 
-    fn open_writable_path(db_path: &Path, busy_timeout: Duration) -> crate::error::Result<Self> {
+    /// Open an isolated in-memory SQLite cache with the full schema for unit tests.
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn open_in_memory() -> Self {
+        let conn = Connection::open_in_memory().expect("in-memory sqlite");
+        conn.busy_timeout(Duration::from_secs(5))
+            .expect("busy timeout");
+        let cache = Self { conn };
+        cache.init_schema().expect("init schema");
+        cache
+    }
+
+    pub(crate) fn open_writable_path(
+        db_path: &Path,
+        busy_timeout: Duration,
+    ) -> crate::error::Result<Self> {
         let already_initialized = INITIALIZED_PATHS
             .get_or_init(|| Mutex::new(HashSet::new()))
             .lock()
@@ -105,7 +129,10 @@ impl Cache {
         Ok(ver)
     }
 
-    fn open_read_only_path(db_path: &Path, busy_timeout: Duration) -> crate::error::Result<Self> {
+    pub(crate) fn open_read_only_path(
+        db_path: &Path,
+        busy_timeout: Duration,
+    ) -> crate::error::Result<Self> {
         let conn = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         conn.busy_timeout(busy_timeout)?;
         Ok(Self { conn })
@@ -113,6 +140,11 @@ impl Cache {
 
     fn db_path() -> PathBuf {
         paths::cache_dir().join(DB_FILENAME)
+    }
+
+    #[must_use]
+    pub fn cache_file_path() -> PathBuf {
+        Self::db_path()
     }
 
     fn init_schema(&self) -> crate::error::Result<()> {
@@ -130,6 +162,7 @@ impl Cache {
                 output_tokens INTEGER NOT NULL,
                 cache_read_tokens INTEGER NOT NULL,
                 cache_creation_tokens INTEGER NOT NULL,
+                cache_creation_1h_tokens INTEGER NOT NULL DEFAULT 0,
                 thinking_tokens INTEGER NOT NULL,
                 cost_usd REAL,
                 message_id TEXT,
@@ -161,6 +194,26 @@ impl Cache {
             "CREATE INDEX IF NOT EXISTS idx_provider_timestamp ON usage_entries(provider, timestamp)",
             [],
         )?;
+
+        self.run_migrations()
+    }
+
+    fn run_migrations(&self) -> crate::error::Result<()> {
+        // Migration: add cache_creation_1h_tokens column if missing
+        let has_cache_creation_1h: bool = self
+            .conn
+            .prepare(
+                "SELECT COUNT(*) FROM pragma_table_info('usage_entries') WHERE name='cache_creation_1h_tokens'",
+            )?
+            .query_row([], |row| row.get::<_, i64>(0))
+            .unwrap_or(0)
+            > 0;
+        if !has_cache_creation_1h {
+            self.conn.execute(
+                "ALTER TABLE usage_entries ADD COLUMN cache_creation_1h_tokens INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+        }
 
         // Migration: add preserved column if missing
         let has_preserved: bool = self
@@ -265,11 +318,17 @@ impl Cache {
     }
 
     const ENTRY_COLUMNS: &str = "provider, timestamp, model, input_tokens, output_tokens, \
-        cache_read_tokens, cache_creation_tokens, thinking_tokens, \
+        cache_read_tokens, cache_creation_tokens, cache_creation_1h_tokens, thinking_tokens, \
         cost_usd, message_id, request_id, session_id";
 
     /// Load ALL cached entries in one query.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn load_all_entries(&self) -> crate::error::Result<Vec<Record>> {
+        Ok(self.load_all_entries_with_stats()?.0)
+    }
+
+    /// Load ALL cached entries and return `(entries, dedup_dropped)`.
+    pub fn load_all_entries_with_stats(&self) -> crate::error::Result<(Vec<Record>, usize)> {
         let sql = format!(
             "SELECT {} FROM usage_entries ORDER BY timestamp",
             Self::ENTRY_COLUMNS
@@ -286,7 +345,7 @@ impl Cache {
         if skipped > 0 {
             eprintln!("[tokemon] Warning: skipped {skipped} cached entries with parse errors");
         }
-        Ok(dedup::deduplicate(entries))
+        Ok(dedup::deduplicate_with_stats(entries))
     }
 
     /// Load cached entries with SQL-level filtering by date range and provider.
@@ -296,6 +355,18 @@ impl Cache {
         until: Option<NaiveDate>,
         providers: &[String],
     ) -> crate::error::Result<Vec<Record>> {
+        Ok(self
+            .load_entries_filtered_with_stats(since, until, providers)?
+            .0)
+    }
+
+    /// Load cached entries with SQL-level filtering and return `(entries, dedup_dropped)`.
+    pub fn load_entries_filtered_with_stats(
+        &self,
+        since: Option<NaiveDate>,
+        until: Option<NaiveDate>,
+        providers: &[String],
+    ) -> crate::error::Result<(Vec<Record>, usize)> {
         let mut conditions: Vec<String> = Vec::new();
         let mut param_values: Vec<Value> = Vec::new();
 
@@ -342,7 +413,7 @@ impl Cache {
         if skipped > 0 {
             eprintln!("[tokemon] Warning: skipped {skipped} cached entries with parse errors");
         }
-        Ok(dedup::deduplicate(entries))
+        Ok(dedup::deduplicate_with_stats(entries))
     }
 
     /// Remove stale entries for a file and store new ones.
@@ -366,9 +437,9 @@ impl Cache {
             "INSERT INTO usage_entries (
                 provider, source_file, source_mtime, timestamp, model,
                 input_tokens, output_tokens, cache_read_tokens,
-                cache_creation_tokens, thinking_tokens, cost_usd,
-                message_id, request_id, session_id, dedup_key
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+                cache_creation_tokens, cache_creation_1h_tokens, thinking_tokens,
+                cost_usd, message_id, request_id, session_id, dedup_key
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
         )?;
 
         for entry in entries {
@@ -382,6 +453,7 @@ impl Cache {
                 entry.output_tokens,
                 entry.cache_read_tokens,
                 entry.cache_creation_tokens,
+                entry.cache_creation_1h_tokens,
                 entry.thinking_tokens,
                 entry.cost_usd,
                 entry.message_id,
@@ -458,9 +530,9 @@ impl Cache {
                 "INSERT INTO usage_entries (
                     provider, source_file, source_mtime, timestamp, model,
                     input_tokens, output_tokens, cache_read_tokens,
-                    cache_creation_tokens, thinking_tokens, cost_usd,
-                    message_id, request_id, session_id, dedup_key
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+                    cache_creation_tokens, cache_creation_1h_tokens, thinking_tokens,
+                    cost_usd, message_id, request_id, session_id, dedup_key
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
             )?;
 
             for &(provider, path, mtime, entries) in files {
@@ -484,6 +556,7 @@ impl Cache {
                         entry.output_tokens,
                         entry.cache_read_tokens,
                         entry.cache_creation_tokens,
+                        entry.cache_creation_1h_tokens,
                         entry.thinking_tokens,
                         entry.cost_usd,
                         entry.message_id,
@@ -682,11 +755,12 @@ impl Cache {
             output_tokens: row.get::<_, i64>(4)?.max(0) as u64,
             cache_read_tokens: row.get::<_, i64>(5)?.max(0) as u64,
             cache_creation_tokens: row.get::<_, i64>(6)?.max(0) as u64,
-            thinking_tokens: row.get::<_, i64>(7)?.max(0) as u64,
-            cost_usd: row.get(8)?,
-            message_id: row.get(9)?,
-            request_id: row.get(10)?,
-            session_id: row.get(11)?,
+            cache_creation_1h_tokens: row.get::<_, i64>(7)?.max(0) as u64,
+            thinking_tokens: row.get::<_, i64>(8)?.max(0) as u64,
+            cost_usd: row.get(9)?,
+            message_id: row.get(10)?,
+            request_id: row.get(11)?,
+            session_id: row.get(12)?,
         })
     }
 }
@@ -838,15 +912,7 @@ mod tests {
 
     /// Create an in-memory cache for testing.
     fn test_cache() -> Cache {
-        let conn = Connection::open_in_memory().unwrap();
-        conn.busy_timeout(Duration::from_secs(5)).unwrap();
-        conn.pragma_update(None, "journal_mode", "wal")
-            .unwrap_or_else(|_| {
-                // In-memory databases don't support WAL — that's expected
-            });
-        let cache = Cache { conn };
-        cache.init_schema().unwrap();
-        cache
+        Cache::open_in_memory_for_test()
     }
 
     #[test]
@@ -895,12 +961,53 @@ mod tests {
             output_tokens: 50,
             cache_read_tokens: 0,
             cache_creation_tokens: 0,
+            cache_creation_1h_tokens: 0,
             thinking_tokens: 0,
             cost_usd: Some(0.01),
             message_id: None,
             request_id: None,
             session_id: session_id.map(String::from),
         }
+    }
+
+    #[test]
+    fn migration_adds_cache_creation_1h_column_and_roundtrips() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE usage_entries (
+                id INTEGER PRIMARY KEY,
+                provider TEXT NOT NULL,
+                source_file TEXT NOT NULL,
+                source_mtime INTEGER NOT NULL,
+                timestamp TEXT NOT NULL,
+                model TEXT,
+                input_tokens INTEGER NOT NULL,
+                output_tokens INTEGER NOT NULL,
+                cache_read_tokens INTEGER NOT NULL,
+                cache_creation_tokens INTEGER NOT NULL,
+                thinking_tokens INTEGER NOT NULL,
+                cost_usd REAL,
+                message_id TEXT,
+                request_id TEXT,
+                session_id TEXT,
+                dedup_key TEXT
+            );",
+        )
+        .unwrap();
+        let cache = Cache { conn };
+        cache.init_schema().unwrap();
+
+        let mut rec = make_record("claude-code", "2026-03-01T10:00:00Z", Some("s1"));
+        rec.cache_creation_tokens = 200;
+        rec.cache_creation_1h_tokens = 800;
+        cache
+            .store_file_entries(Path::new("/tmp/claude.jsonl"), 1234, &[rec])
+            .unwrap();
+
+        let loaded = cache.load_all_entries().unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].cache_creation_tokens, 200);
+        assert_eq!(loaded[0].cache_creation_1h_tokens, 800);
     }
 
     #[test]

@@ -268,6 +268,7 @@ impl CustomSource {
             output_tokens: mapped_u64(value, &self.definition.output_tokens),
             cache_read_tokens: mapped_u64(value, &self.definition.cache_read_tokens),
             cache_creation_tokens: mapped_u64(value, &self.definition.cache_creation_tokens),
+            cache_creation_1h_tokens: 0,
             thinking_tokens: mapped_u64(value, &self.definition.thinking_tokens),
             cost_usd: None,
             message_id: mapped_string(value, &self.definition.message_id),

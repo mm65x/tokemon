@@ -114,6 +114,10 @@ impl super::Source for MuseCodeSource {
         self.base_dir.clone()
     }
 
+    fn env_overrides(&self) -> &'static [&'static str] {
+        &[ENV_XDG_DATA_HOME]
+    }
+
     fn discover_files(&self) -> Vec<PathBuf> {
         // Structure: sessions/YYYY/MM/DD/<uuid>/session.jsonl (depth 5)
         // and nested subagent/<child>/session.jsonl (depth 7).
@@ -202,6 +206,7 @@ impl super::Source for MuseCodeSource {
                 output_tokens,
                 cache_read_tokens: cache_read,
                 cache_creation_tokens: cache_write,
+                cache_creation_1h_tokens: 0,
                 thinking_tokens,
                 cost_usd: None,
                 message_id,

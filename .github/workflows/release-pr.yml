@@ -1,0 +1,216 @@
+name: Prepare Release PR
+
+on:
+  push:
+    branches:
+      - develop
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: "Version bump override (auto derives from conventional commits)"
+        required: false
+        default: auto
+        type: choice
+        options:
+          - auto
+          - patch
+          - minor
+          - major
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: release-pr
+  cancel-in-progress: true
+
+jobs:
+  release-pr:
+    name: Update Release PR (develop -> master)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: develop
+          fetch-depth: 0
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Compute next version and prepare release/next branch
+        id: plan
+        env:
+          INPUT_BUMP: ${{ inputs.bump || 'auto' }}
+        run: |
+          git fetch origin master develop --tags
+
+          python3 - <<'PY' > plan.env
+          import os, re, subprocess, sys
+
+          bump_override = os.environ.get("INPUT_BUMP", "auto").strip() or "auto"
+
+          def git(*args):
+              return subprocess.check_output(["git", *args], text=True).strip()
+
+          cargo_toml = open("Cargo.toml", encoding="utf-8").read()
+          m = re.search(r'(?m)^version\s*=\s*"([^"]+)"', cargo_toml)
+          if not m:
+              raise SystemExit("Could not find version in Cargo.toml")
+          cur_ver = m.group(1)
+
+          # Use the highest version between Cargo.toml and latest stable vX.Y.Z tag on origin/master
+          master_toml = git("show", "origin/master:Cargo.toml")
+          mm = re.search(r'(?m)^version\s*=\s*"([^"]+)"', master_toml)
+          base_ver = mm.group(1) if mm else cur_ver
+
+          vm = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)(?:-[0-9A-Za-z.-]+)?", base_ver)
+          if not vm:
+              raise SystemExit(f"Unsupported base version: {base_ver}")
+          major, minor, patch = map(int, vm.groups())
+
+          # Collect non-merge commit subjects between origin/master and origin/develop
+          log_out = git("log", "origin/master..origin/develop", "--no-merges", "--format=%s%x1f%b%x1e")
+          commits = []
+          for raw in log_out.split("\x1e"):
+              raw = raw.strip()
+              if not raw:
+                  continue
+              parts = raw.split("\x1f", 1)
+              subj = parts[0].strip()
+              body = parts[1].strip() if len(parts) > 1 else ""
+              # Skip housekeeping release/sync commits
+              if subj.startswith("chore(release):"):
+                  continue
+              commits.append((subj, body))
+
+          if not commits and bump_override == "auto":
+              print("should_open=false")
+              sys.exit(0)
+
+          # Classify commits per Conventional Commits
+          feats, fixes, perfs, others = [], [], [], []
+          saw_breaking = False
+          saw_feat = False
+          saw_releasable = False
+
+          for subj, body in commits:
+              is_breaking = bool(re.match(r"^[a-z]+(\([^)]+\))?!:", subj)) or "BREAKING CHANGE:" in body
+              if is_breaking:
+                  saw_breaking = True
+                  saw_releasable = True
+              if re.match(r"^feat(\([^)]+\))?!?:", subj):
+                  saw_feat = True
+                  saw_releasable = True
+                  feats.append(subj)
+              elif re.match(r"^fix(\([^)]+\))?!?:", subj):
+                  saw_releasable = True
+                  fixes.append(subj)
+              elif re.match(r"^(perf|refactor|revert)(\([^)]+\))?!?:", subj):
+                  saw_releasable = True
+                  perfs.append(subj)
+              else:
+                  others.append(subj)
+
+          if not saw_releasable and bump_override == "auto":
+              print("should_open=false")
+              sys.exit(0)
+
+          if bump_override == "major":
+              next_ver = f"{major + 1}.0.0"
+          elif bump_override == "minor":
+              next_ver = f"{major}.{minor + 1}.0"
+          elif bump_override == "patch":
+              next_ver = f"{major}.{minor}.{patch + 1}"
+          else:
+              # Auto SemVer: breaking -> major (or minor while 0.x), feat -> minor, else patch
+              if saw_breaking and major >= 1:
+                  next_ver = f"{major + 1}.0.0"
+              elif saw_breaking or saw_feat:
+                  next_ver = f"{major}.{minor + 1}.0"
+              else:
+                  next_ver = f"{major}.{minor}.{patch + 1}"
+
+          lines = [
+              f"Automated release preparation for **v{next_ver}** (from `v{base_ver}`).",
+              "",
+              "Merging this PR into `master` will automatically:",
+              f"- Tag `v{next_ver}` on `master`",
+              "- Build release archives for Linux (`x86_64`, `aarch64`), macOS (`arm64`, `x86_64`), and Windows (`x86_64`)",
+              "- Create the GitHub Release with `SHA256SUMS.txt`",
+              "- Publish `tokemon` to `crates.io`",
+              "- Update `Formula/tokemon.rb` in `mm65x/homebrew-tap`",
+              "- Sync `master` back into `develop`",
+              "",
+          ]
+          def add_section(title, items):
+              if items:
+                  lines.append(f"### {title}")
+                  for item in items:
+                      lines.append(f"- {item}")
+                  lines.append("")
+
+          add_section("Features", feats)
+          add_section("Bug Fixes", fixes)
+          add_section("Performance & Refactoring", perfs)
+          add_section("Other Changes", others)
+
+          open("pr_body.md", "w", encoding="utf-8").write("\n".join(lines).strip() + "\n")
+          print("should_open=true")
+          print(f"next_ver={next_ver}")
+          print(f"base_ver={base_ver}")
+          PY
+
+          cat plan.env >> "$GITHUB_OUTPUT"
+          cat plan.env
+
+      - name: Bump Cargo.toml and Cargo.lock on release/next
+        if: steps.plan.outputs.should_open == 'true'
+        env:
+          NEXT_VER: ${{ steps.plan.outputs.next_ver }}
+        run: |
+          git checkout -B release/next origin/develop
+
+          python3 - "$NEXT_VER" <<'PY'
+          import re, sys
+          next_ver = sys.argv[1]
+          text = open("Cargo.toml", encoding="utf-8").read()
+          updated, count = re.subn(
+              r'(?m)^(version\s*=\s*")[^"]+(")',
+              rf'\g<1>{next_ver}\g<2>',
+              text,
+              count=1,
+          )
+          if count != 1:
+              raise SystemExit("Failed to update Cargo.toml version")
+          open("Cargo.toml", "w", encoding="utf-8").write(updated)
+          PY
+
+          cargo update --workspace --offline
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Cargo.toml Cargo.lock
+          if ! git diff --cached --quiet; then
+            git commit -m "chore(release): prepare v${NEXT_VER}"
+          fi
+          git fetch origin release/next 2>/dev/null || true
+          if git rev-parse -q --verify refs/remotes/origin/release/next >/dev/null && \
+             git diff --quiet refs/remotes/origin/release/next HEAD; then
+            echo "origin/release/next already matches tree; skipping force-push."
+          else
+            git push --force origin release/next
+          fi
+
+      - name: Create or update Release PR to master
+        if: steps.plan.outputs.should_open == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          NEXT_VER: ${{ steps.plan.outputs.next_ver }}
+        run: |
+          TITLE="chore(release): v${NEXT_VER}"
+          EXISTING="$(gh pr list --repo "${GITHUB_REPOSITORY}" --base master --head release/next --state open --json number --jq '.[0].number // empty')"
+          if [[ -n "$EXISTING" ]]; then
+            gh pr edit "$EXISTING" --repo "${GITHUB_REPOSITORY}" --title "$TITLE" --body-file pr_body.md
+            echo "Updated Release PR #${EXISTING}: ${TITLE}"
+          else
+            gh pr create --repo "${GITHUB_REPOSITORY}" --base master --head release/next --title "$TITLE" --body-file pr_body.md
+          fi

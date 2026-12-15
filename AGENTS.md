@@ -59,8 +59,8 @@ Note: `make lint` and CI (`.github/workflows/ci.yml`) enforce the flags above.
 1. Create a feature branch from `develop`: `git checkout -b feat/my-feature develop`
 2. Push and open a PR to `develop`. CI runs automatically.
 3. Merge to `develop` when CI passes.
-4. When `develop` is ready for release, prepare a release PR from `develop` → `master` via `make release-prepare`.
-5. Merging the release PR into `master` automatically runs `.github/workflows/release.yml` to verify, build binaries for all 5 targets, create the `vX.Y.Z` tag and GitHub Release, publish to crates.io, and update `mm65x/homebrew-tap` (manual tagging via `make release-publish` also remains supported).
+4. Pushing `feat:`/`fix:`/`perf:`/`refactor:` commits to `develop` automatically triggers `.github/workflows/release-pr.yml`, which computes the next SemVer, bumps `Cargo.toml`/`Cargo.lock` on `release/next`, and keeps a rolling Release PR (`release/next` → `master`) up to date (manual `make release-prepare` also remains supported).
+5. Merging the Release PR into `master` automatically runs `.github/workflows/release.yml` to verify, build binaries for all 5 targets, create the `vX.Y.Z` tag and GitHub Release, publish to crates.io, update `mm65x/homebrew-tap`, and sync `master` back into `develop` (manual tagging via `make release-publish` also remains supported).
 
 ### Automation merges
 

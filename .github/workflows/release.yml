@@ -419,3 +419,38 @@ jobs:
           git add Formula/tokemon.rb
           git commit -m "tokemon ${RELEASE_VERSION}"
           git push origin HEAD
+
+  sync-develop:
+    name: Sync master back to develop
+    needs: [resolve, release]
+    if: needs.resolve.outputs.should_release == 'true' && needs.resolve.outputs.homebrew_only != 'true' && needs.resolve.outputs.is_prerelease != 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Merge master into develop and clean up release/next
+        env:
+          RELEASE_TAG: ${{ needs.resolve.outputs.tag }}
+        run: |
+          git fetch origin master develop --prune
+          if git merge-base --is-ancestor origin/master origin/develop; then
+            echo "origin/develop already contains origin/master; nothing to sync."
+            exit 0
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -B develop origin/develop
+          if git merge --no-ff origin/master -m "chore(release): sync master (${RELEASE_TAG}) into develop"; then
+            git push origin develop
+          else
+            git merge --abort || true
+            echo "::warning::Could not auto-merge origin/master into develop cleanly due to conflicts; please sync develop manually."
+          fi
+
+          # Clean up rolling release/next branch if it matches or was merged
+          if git ls-remote --exit-code --heads origin release/next >/dev/null 2>&1; then
+            git push origin --delete release/next || true
+          fi

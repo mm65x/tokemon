@@ -60,7 +60,7 @@ Note: `make lint` and CI (`.github/workflows/ci.yml`) enforce the flags above.
 2. Push and open a PR to `develop`. CI runs automatically.
 3. Merge to `develop` when CI passes.
 4. When `develop` is ready for release, prepare a release PR from `develop` → `master` via `make release-prepare`.
-5. After merging to `master` and confirming CI passes on `master`, tag and push via `make release-publish`.
+5. Merging the release PR into `master` automatically runs `.github/workflows/release.yml` to verify, build binaries for all 5 targets, create the `vX.Y.Z` tag and GitHub Release, publish to crates.io, and update `mm65x/homebrew-tap` (manual tagging via `make release-publish` also remains supported).
 
 ### Automation merges
 
@@ -69,7 +69,7 @@ Repository automation may merge pull requests into `develop` when they have been
 ## CI / Release
 
 - **CI** (`.github/workflows/ci.yml`): Runs on push/PR to `master` and `develop`. Checks fmt, clippy, Rust tests on Linux/macOS/Windows, and macOS menu-bar Swift tests.
-- **Release** (`.github/workflows/release.yml`): Triggers on `v*` tags. Runs a `verify` gate (tag/version check, fmt, clippy, tests, `cargo publish --dry-run`) before building binaries for 5 targets, creating a GitHub release, publishing to crates.io, and updating Homebrew.
+- **Release** (`.github/workflows/release.yml`): Triggers automatically on pushes to `master` (whenever `Cargo.toml` contains an untagged `X.Y.Z` version) as well as on `v*` tags. Runs a `verify` gate (tag/version check, fmt, clippy, tests, `cargo publish --dry-run`) before building binaries for 5 targets, creating the `vX.Y.Z` tag and GitHub release, publishing to crates.io, and updating `mm65x/homebrew-tap` (using `HOMEBREW_TAP_TOKEN`).
 
 ### Semi-Automatic Release Commands (`scripts/release.sh`)
 

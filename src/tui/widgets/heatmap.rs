@@ -7,7 +7,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph};
 use ratatui::Frame;
 
-use crate::config::TimezoneMode;
+use crate::config::{TimezoneMode, TuiTheme};
 use crate::display;
 use crate::timestamp;
 use crate::tui::theme;
@@ -164,7 +164,12 @@ pub fn render_in(frame: &mut Frame, area: Rect, data: &[HeatmapDay], today: Naiv
                 ));
             } else {
                 let empty = if cell_width == 1 { "·" } else { "· " };
-                spans.push(Span::styled(empty, Style::default().fg(theme::BORDER)));
+                let empty_color = if theme::current_theme() == TuiTheme::Light {
+                    theme::dim()
+                } else {
+                    theme::border_color()
+                };
+                spans.push(Span::styled(empty, Style::default().fg(empty_color)));
             }
         }
 
@@ -222,17 +227,20 @@ fn intensity_color(color: Color, level: u8) -> Color {
         3 => 0.75,
         _ => 1.0,
     };
-    match color {
-        Color::Rgb(red, green, blue) =>
-        {
-            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-            Color::Rgb(
-                (f64::from(red) * scale) as u8,
-                (f64::from(green) * scale) as u8,
-                (f64::from(blue) * scale) as u8,
-            )
-        }
-        other => other,
+    match theme::current_theme() {
+        TuiTheme::Light => theme::lerp_color(theme::surface(), color, scale),
+        TuiTheme::Dark | TuiTheme::Colorblind => match color {
+            Color::Rgb(red, green, blue) =>
+            {
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                Color::Rgb(
+                    (f64::from(red) * scale) as u8,
+                    (f64::from(green) * scale) as u8,
+                    (f64::from(blue) * scale) as u8,
+                )
+            }
+            other => other,
+        },
     }
 }
 
@@ -322,5 +330,39 @@ mod tests {
                 })
                 .unwrap();
         }
+    }
+
+    fn rgb_luminance(color: Color) -> f64 {
+        let Color::Rgb(r, g, b) = color else {
+            panic!("expected RGB color, got {color:?}");
+        };
+        0.2126 * f64::from(r) + 0.7152 * f64::from(g) + 0.0722 * f64::from(b)
+    }
+
+    #[test]
+    fn heatmap_intensity_scales_correctly_for_light_and_dark_themes() {
+        let _guard = theme::TEST_THEME_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+        theme::set_theme(TuiTheme::Light);
+        let light_base = theme::provider_color("Anthropic");
+        let light_l1 = intensity_color(light_base, 1);
+        let light_l4 = intensity_color(light_base, 4);
+        assert!(
+            rgb_luminance(light_l4) < rgb_luminance(light_l1),
+            "Light theme: Level 4 ({light_l4:?}) must be darker than Level 1 ({light_l1:?})"
+        );
+        assert_eq!(light_l4, light_base);
+
+        theme::set_theme(TuiTheme::Dark);
+        let dark_base = theme::provider_color("Anthropic");
+        let dark_l1 = intensity_color(dark_base, 1);
+        let dark_l4 = intensity_color(dark_base, 4);
+        assert!(
+            rgb_luminance(dark_l4) > rgb_luminance(dark_l1),
+            "Dark theme: Level 4 ({dark_l4:?}) must be brighter than Level 1 ({dark_l1:?})"
+        );
+        assert_eq!(dark_l4, dark_base);
     }
 }

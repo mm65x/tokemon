@@ -9,6 +9,7 @@ use crate::config::Config;
 pub(crate) enum SettingField {
     TickInterval,
     Timezone,
+    Theme,
     DefaultCommand,
     DefaultFormat,
     Breakdown,
@@ -43,7 +44,7 @@ pub(crate) enum SettingField {
 
 impl SettingField {
     /// Total number of settings fields.
-    pub const COUNT: usize = 32;
+    pub const COUNT: usize = 33;
 
     /// All fields in display order.
     pub const ALL: [Self; Self::COUNT] = [
@@ -57,6 +58,7 @@ impl SettingField {
         Self::Reparse,
         Self::SortOrder,
         Self::Timezone,
+        Self::Theme,
         Self::ShowSparklines,
         Self::SparklineMetric,
         Self::TodayBucketMins,
@@ -87,6 +89,7 @@ impl SettingField {
         match self {
             Self::TickInterval => "Tick Interval (s) *",
             Self::Timezone => "Timezone",
+            Self::Theme => "Theme",
             Self::DefaultCommand => "Default Command",
             Self::DefaultFormat => "Default Format",
             Self::Breakdown => "Model Breakdown",
@@ -167,6 +170,7 @@ impl SettingField {
         matches!(
             self,
             Self::Timezone
+                | Self::Theme
                 | Self::DefaultCommand
                 | Self::DefaultFormat
                 | Self::SortOrder
@@ -193,6 +197,7 @@ impl SettingField {
                 }
             }
             Self::Timezone => config.timezone.to_string(),
+            Self::Theme => config.theme.label().to_string(),
             Self::DefaultCommand => config.default_command.to_string(),
             Self::DefaultFormat => config.default_format.clone(),
             Self::Breakdown => bool_display(config.breakdown),
@@ -272,6 +277,9 @@ impl SettingField {
         match self {
             Self::Timezone => {
                 config.timezone = config.timezone.next();
+            }
+            Self::Theme => {
+                config.theme = config.theme.cycle();
             }
             Self::DefaultCommand => {
                 config.default_command = config.default_command.next();
@@ -500,5 +508,21 @@ mod tests {
             .apply_value(&mut config, "alpha, beta")
             .expect("provider list should apply");
         assert_eq!(config.providers, ["alpha", "beta"]);
+    }
+
+    #[test]
+    fn theme_field_cycles_all_presets() {
+        let mut config = Config::default();
+        assert!(SettingField::Theme.is_enum());
+        assert_eq!(SettingField::Theme.display_value(&config), "Dark");
+
+        SettingField::Theme.cycle_enum(&mut config);
+        assert_eq!(SettingField::Theme.display_value(&config), "Light");
+
+        SettingField::Theme.cycle_enum(&mut config);
+        assert_eq!(SettingField::Theme.display_value(&config), "Colorblind");
+
+        SettingField::Theme.cycle_enum(&mut config);
+        assert_eq!(SettingField::Theme.display_value(&config), "Dark");
     }
 }

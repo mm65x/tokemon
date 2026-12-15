@@ -3,7 +3,7 @@ use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::widgets::Block;
 use ratatui::Frame;
 
-use crate::tui::app::{App, FullscreenView, HoverTarget, SummaryCardVisibility};
+use crate::tui::app::{App, FullscreenView, HoverTarget};
 use crate::tui::theme;
 use crate::tui::views::{help, settings};
 use crate::tui::widgets::{header, heatmap, spike_chart, status_bar, summary_cards, usage_table};
@@ -11,6 +11,8 @@ use crate::tui::widgets::{header, heatmap, spike_chart, status_bar, summary_card
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum MouseAction {
     SelectScope(crate::tui::app::Scope),
+    ClickTableHeader,
+    SelectRow(usize),
     ScrollUp,
     ScrollDown,
 }
@@ -137,18 +139,27 @@ pub(crate) fn dashboard_layout(area: Rect, cards_visible: bool) -> DashboardLayo
 
 /// Translate a raw mouse event into a dashboard action.
 #[must_use]
-pub(crate) fn mouse_action(
-    area: Rect,
-    visibility: SummaryCardVisibility,
-    event: MouseEvent,
-) -> Option<MouseAction> {
-    let layout = dashboard_layout(area, visibility.any_visible());
+pub(crate) fn mouse_action(area: Rect, app: &App, event: MouseEvent) -> Option<MouseAction> {
+    if app.fullscreen != FullscreenView::None {
+        return None;
+    }
+    let layout = dashboard_layout(area, app.card_visibility.any_visible());
 
     match event.kind {
         MouseEventKind::Down(MouseButton::Left) => layout
             .summary_cards
-            .and_then(|cards| summary_cards::scope_at(cards, visibility, event.column, event.row))
-            .map(MouseAction::SelectScope),
+            .and_then(|cards| {
+                summary_cards::scope_at(cards, app.card_visibility, event.column, event.row)
+            })
+            .map(MouseAction::SelectScope)
+            .or_else(|| {
+                usage_table::is_header_at(layout.usage_table, app, event.column, event.row)
+                    .then_some(MouseAction::ClickTableHeader)
+            })
+            .or_else(|| {
+                usage_table::data_row_at(layout.usage_table, app, event.column, event.row)
+                    .map(MouseAction::SelectRow)
+            }),
         MouseEventKind::ScrollUp if contains(layout.usage_table, event.column, event.row) => {
             Some(MouseAction::ScrollUp)
         }
@@ -186,11 +197,13 @@ fn contains(area: Rect, column: u16, row: u16) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use chrono::Utc;
     use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
     use ratatui::layout::Rect;
 
     use super::{dashboard_layout, mouse_action, summary_card_height, MouseAction};
-    use crate::tui::app::{Scope, SummaryCardVisibility};
+    use crate::config::Config;
+    use crate::tui::app::{App, Scope, SummaryCardVisibility};
 
     fn mouse(kind: MouseEventKind, column: u16, row: u16) -> MouseEvent {
         MouseEvent {
@@ -199,6 +212,10 @@ mod tests {
             row,
             modifiers: KeyModifiers::NONE,
         }
+    }
+
+    fn sample_app(scope: Scope) -> App {
+        App::new_sample_at(&Config::default(), scope, Utc::now())
     }
 
     #[test]
@@ -232,12 +249,16 @@ mod tests {
 
     #[test]
     fn left_click_on_card_selects_its_scope() {
+        let _guard = crate::tui::theme::TEST_THEME_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let area = Rect::new(0, 0, 80, 30);
+        let app = sample_app(Scope::Today);
 
         assert_eq!(
             mouse_action(
                 area,
-                SummaryCardVisibility::default(),
+                &app,
                 mouse(MouseEventKind::Down(MouseButton::Left), 45, 2),
             ),
             Some(MouseAction::SelectScope(Scope::Month))
@@ -246,17 +267,93 @@ mod tests {
 
     #[test]
     fn card_click_is_ignored_when_cards_are_not_rendered() {
+        let _guard = crate::tui::theme::TEST_THEME_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let area = Rect::new(0, 0, 80, 30);
+        let mut app = sample_app(Scope::Today);
 
-        let mut hidden = SummaryCardVisibility::default();
         for scope in Scope::ALL {
-            hidden.toggle(scope);
+            app.card_visibility.toggle(scope);
         }
+        // Cards reclaimed rows 1..=7 for the usage table: row 1 is the table border (None),
+        // and row 2 is now the table header (ClickTableHeader), never SelectScope.
         assert_eq!(
             mouse_action(
                 area,
-                hidden,
+                &app,
+                mouse(MouseEventKind::Down(MouseButton::Left), 5, 1)
+            ),
+            None
+        );
+        assert_eq!(
+            mouse_action(
+                area,
+                &app,
                 mouse(MouseEventKind::Down(MouseButton::Left), 5, 2)
+            ),
+            Some(MouseAction::ClickTableHeader)
+        );
+    }
+
+    #[test]
+    fn left_click_on_table_header_cycles_sort_and_rows_select_with_scroll() {
+        let _guard = crate::tui::theme::TEST_THEME_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let area = Rect::new(0, 0, 80, 30);
+        let mut app = sample_app(Scope::Month);
+        // layout.usage_table is Rect(0, 8, 80, 21):
+        // y=8 is top border, y=9 is table header, y=10 is data row 0 (with scroll_offset=0).
+        assert_eq!(
+            mouse_action(
+                area,
+                &app,
+                mouse(MouseEventKind::Down(MouseButton::Left), 10, 9),
+            ),
+            Some(MouseAction::ClickTableHeader)
+        );
+        // Border click does nothing.
+        assert_eq!(
+            mouse_action(
+                area,
+                &app,
+                mouse(MouseEventKind::Down(MouseButton::Left), 0, 9),
+            ),
+            None
+        );
+        // First data row at y=10 -> index 0.
+        assert_eq!(
+            mouse_action(
+                area,
+                &app,
+                mouse(MouseEventKind::Down(MouseButton::Left), 10, 10),
+            ),
+            Some(MouseAction::SelectRow(0))
+        );
+
+        // With scroll_offset = 2, y=10 maps to data row index 2.
+        app.scroll_offset = 2;
+        assert_eq!(
+            mouse_action(
+                area,
+                &app,
+                mouse(MouseEventKind::Down(MouseButton::Left), 10, 10),
+            ),
+            Some(MouseAction::SelectRow(2))
+        );
+
+        // Clicking the TOTAL row or below data rows returns None.
+        let total_screen_row = 10 + (app.detail_models.len() as u16 - app.scroll_offset);
+        assert_eq!(
+            mouse_action(
+                area,
+                &app,
+                mouse(
+                    MouseEventKind::Down(MouseButton::Left),
+                    10,
+                    total_screen_row
+                ),
             ),
             None
         );
@@ -264,45 +361,115 @@ mod tests {
 
     #[test]
     fn wheel_only_scrolls_over_usage_table() {
+        let _guard = crate::tui::theme::TEST_THEME_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let area = Rect::new(0, 0, 80, 30);
+        let app = sample_app(Scope::Today);
 
         assert_eq!(
-            mouse_action(
-                area,
-                SummaryCardVisibility::default(),
-                mouse(MouseEventKind::ScrollDown, 10, 10),
-            ),
+            mouse_action(area, &app, mouse(MouseEventKind::ScrollDown, 10, 10)),
             Some(MouseAction::ScrollDown)
         );
         assert_eq!(
-            mouse_action(
-                area,
-                SummaryCardVisibility::default(),
-                mouse(MouseEventKind::ScrollUp, 10, 2),
-            ),
+            mouse_action(area, &app, mouse(MouseEventKind::ScrollUp, 10, 2)),
             None
         );
     }
 
     #[test]
     fn ignores_other_mouse_events() {
+        let _guard = crate::tui::theme::TEST_THEME_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let area = Rect::new(0, 0, 80, 30);
+        let app = sample_app(Scope::Today);
 
         assert_eq!(
-            mouse_action(
-                area,
-                SummaryCardVisibility::default(),
-                mouse(MouseEventKind::Moved, 10, 10),
-            ),
+            mouse_action(area, &app, mouse(MouseEventKind::Moved, 10, 10)),
             None
         );
         assert_eq!(
             mouse_action(
                 area,
-                SummaryCardVisibility::default(),
+                &app,
                 mouse(MouseEventKind::Down(MouseButton::Right), 10, 2),
             ),
             None
         );
+    }
+
+    #[test]
+    fn full_dashboard_renders_cleanly_across_all_themes_and_drill_states() {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+
+        let _guard = crate::tui::theme::TEST_THEME_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut cfg = Config::default();
+        for theme in [
+            crate::config::TuiTheme::Dark,
+            crate::config::TuiTheme::Light,
+            crate::config::TuiTheme::Colorblind,
+        ] {
+            cfg.theme = theme;
+            let mut app = App::new_sample(&cfg, Scope::Month);
+            let backend = TestBackend::new(110, 32);
+            let mut terminal = Terminal::new(backend).unwrap();
+            terminal.draw(|frame| super::render(frame, &app)).unwrap();
+
+            // Select row 0 and render overlays too.
+            app.selected_row = Some(0);
+            terminal.draw(|frame| super::render(frame, &app)).unwrap();
+
+            app.show_help = true;
+            terminal.draw(|frame| super::render(frame, &app)).unwrap();
+            app.show_help = false;
+
+            app.show_settings = true;
+            terminal.draw(|frame| super::render(frame, &app)).unwrap();
+            app.show_settings = false;
+        }
+
+        // Verify Help and Settings surface-backed popups never leak canvas `bg()` seams on Light theme.
+        cfg.theme = crate::config::TuiTheme::Light;
+        let mut app = App::new_sample(&cfg, Scope::Month);
+        let light_bg = crate::tui::theme::bg();
+        let light_surface = crate::tui::theme::surface();
+        let light_accent_dim = crate::tui::theme::accent_dim();
+
+        app.show_help = true;
+        let mut terminal = Terminal::new(TestBackend::new(100, 32)).unwrap();
+        terminal.draw(|frame| super::render(frame, &app)).unwrap();
+        let buf = terminal.backend().buffer();
+        // Center of the help popup (centered 56x25 inside 100x32 -> x: 22..78, y: 3..28)
+        for y in 4..27 {
+            for x in 23..77 {
+                assert_eq!(
+                    buf[(x, y)].bg,
+                    light_surface,
+                    "help popup interior ({x},{y}) leaked non-surface bg"
+                );
+            }
+        }
+        app.show_help = false;
+
+        app.show_settings = true;
+        let mut terminal = Terminal::new(TestBackend::new(100, 34)).unwrap();
+        terminal.draw(|frame| super::render(frame, &app)).unwrap();
+        let buf = terminal.backend().buffer();
+        // Center of the settings popup (centered 80x32 inside 100x34 -> x: 10..90, y: 1..33)
+        for y in 2..32 {
+            for x in 11..89 {
+                let cell_bg = buf[(x, y)].bg;
+                assert!(
+                    cell_bg == light_surface || cell_bg == light_accent_dim,
+                    "settings popup interior ({x},{y}) leaked unexpected bg {cell_bg:?} (canvas bg is {light_bg:?})"
+                );
+            }
+        }
+
+        crate::tui::theme::set_theme(crate::config::TuiTheme::Dark);
     }
 }

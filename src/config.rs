@@ -1,6 +1,6 @@
 use std::fs;
 use std::io::ErrorKind;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -124,6 +124,48 @@ impl std::fmt::Display for TimezoneMode {
     }
 }
 
+/// Color theme preset for the TUI dashboard.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TuiTheme {
+    #[default]
+    Dark,
+    Light,
+    Colorblind,
+}
+
+impl TuiTheme {
+    /// Cycle to the next theme preset.
+    #[must_use]
+    pub fn cycle(self) -> Self {
+        match self {
+            Self::Dark => Self::Light,
+            Self::Light => Self::Colorblind,
+            Self::Colorblind => Self::Dark,
+        }
+    }
+
+    /// Human-readable label for the theme preset.
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Dark => "Dark",
+            Self::Light => "Light",
+            Self::Colorblind => "Colorblind",
+        }
+    }
+}
+
+impl std::fmt::Display for TuiTheme {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Dark => f.write_str("dark"),
+            Self::Light => f.write_str("light"),
+            Self::Colorblind => f.write_str("colorblind"),
+        }
+    }
+}
+
 /// User configuration for tokemon
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -181,6 +223,10 @@ pub struct Config {
 
     /// This Month sparkline bucket size in days (default: 1)
     pub month_bucket_days: u64,
+
+    /// Color theme preset for `tokemon top`
+    #[serde(default)]
+    pub theme: TuiTheme,
 }
 
 /// Budget limits for the pacemaker system (all in USD)
@@ -236,6 +282,7 @@ impl Default for Config {
             today_bucket_mins: 10,
             week_bucket_hours: 4,
             month_bucket_days: 1,
+            theme: TuiTheme::Dark,
         }
     }
 }
@@ -338,9 +385,6 @@ impl Config {
     /// Save the current config to disk.
     pub fn save(&self) -> anyhow::Result<()> {
         let path = Self::config_path();
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
         let mut document = match fs::read_to_string(&path) {
             Ok(existing) => toml::from_str::<toml::Value>(&existing)
                 .unwrap_or_else(|_| toml::Value::Table(toml::map::Map::new())),
@@ -351,31 +395,63 @@ impl Config {
         };
         let updated = toml::Value::try_from(self)?;
         merge_toml_tables(&mut document, updated);
-        let content = toml::to_string_pretty(&document)?;
-        let header = "# Tokemon configuration\n\
-                      # Location: ~/.config/tokemon/config.toml\n\
-                      #\n\
-                      # Changes here affect default behavior.\n\
-                      # CLI flags always override config values.\n\n";
-        let temporary_path = path.with_extension(format!("toml.{}.tmp", std::process::id()));
-        fs::write(&temporary_path, format!("{header}{content}"))?;
-        match fs::rename(&temporary_path, &path) {
-            Ok(()) => {}
-            Err(error) if error.kind() == ErrorKind::AlreadyExists => {
-                fs::remove_file(&path)?;
-                fs::rename(&temporary_path, &path)?;
-            }
-            Err(error) => {
-                let _ = fs::remove_file(&temporary_path);
-                return Err(error.into());
-            }
-        }
-        Ok(())
+        write_toml_atomic(&path, &document)
+    }
+
+    /// Persist only the TUI theme preset to disk without overwriting other
+    /// on-disk settings (or leaking ephemeral CLI flags such as `-p`,
+    /// `--no-cost`, `--refresh`, or `--reparse`).
+    pub fn save_theme(theme: TuiTheme) -> anyhow::Result<()> {
+        save_theme_to_path(&Self::config_path(), theme)
     }
 
     pub fn config_path() -> PathBuf {
         paths::config_dir().join(CONFIG_FILENAME)
     }
+}
+
+fn save_theme_to_path(path: &Path, theme: TuiTheme) -> anyhow::Result<()> {
+    let mut document = match fs::read_to_string(path) {
+        Ok(existing) => toml::from_str::<toml::Value>(&existing)
+            .unwrap_or_else(|_| toml::Value::Table(toml::map::Map::new())),
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            toml::Value::try_from(Config::default())?
+        }
+        Err(error) => return Err(error.into()),
+    };
+    if !document.is_table() {
+        document = toml::Value::Table(toml::map::Map::new());
+    }
+    if let Some(table) = document.as_table_mut() {
+        table.insert("theme".to_string(), toml::Value::String(theme.to_string()));
+    }
+    write_toml_atomic(path, &document)
+}
+
+fn write_toml_atomic(path: &Path, document: &toml::Value) -> anyhow::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let content = toml::to_string_pretty(document)?;
+    let header = "# Tokemon configuration\n\
+                  # Location: ~/.config/tokemon/config.toml\n\
+                  #\n\
+                  # Changes here affect default behavior.\n\
+                  # CLI flags always override config values.\n\n";
+    let temporary_path = path.with_extension(format!("toml.{}.tmp", std::process::id()));
+    fs::write(&temporary_path, format!("{header}{content}"))?;
+    match fs::rename(&temporary_path, path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == ErrorKind::AlreadyExists => {
+            fs::remove_file(path)?;
+            fs::rename(&temporary_path, path)?;
+        }
+        Err(error) => {
+            let _ = fs::remove_file(&temporary_path);
+            return Err(error.into());
+        }
+    }
+    Ok(())
 }
 
 fn merge_toml_tables(existing: &mut toml::Value, updated: toml::Value) {
@@ -419,6 +495,7 @@ mod tests {
         assert_eq!(config.today_bucket_mins, 10);
         assert_eq!(config.week_bucket_hours, 4);
         assert_eq!(config.month_bucket_days, 1);
+        assert_eq!(config.theme, TuiTheme::Dark);
 
         assert!(config.columns.date);
         assert!(config.columns.model);
@@ -523,5 +600,76 @@ mod tests {
         assert_eq!(table["custom_option"].as_str(), Some("keep"));
         assert_eq!(table["columns"]["custom_column"].as_bool(), Some(true));
         assert_eq!(table["columns"]["cost"].as_bool(), Some(true));
+    }
+
+    #[test]
+    fn tui_theme_cycles_labels_and_roundtrips_toml() {
+        assert_eq!(TuiTheme::Dark.cycle(), TuiTheme::Light);
+        assert_eq!(TuiTheme::Light.cycle(), TuiTheme::Colorblind);
+        assert_eq!(TuiTheme::Colorblind.cycle(), TuiTheme::Dark);
+
+        assert_eq!(TuiTheme::Dark.label(), "Dark");
+        assert_eq!(TuiTheme::Light.label(), "Light");
+        assert_eq!(TuiTheme::Colorblind.label(), "Colorblind");
+        assert_eq!(TuiTheme::Dark.to_string(), "dark");
+        assert_eq!(TuiTheme::Light.to_string(), "light");
+        assert_eq!(TuiTheme::Colorblind.to_string(), "colorblind");
+
+        let omitted: Config = toml::from_str("").expect("empty TOML uses default theme");
+        assert_eq!(omitted.theme, TuiTheme::Dark);
+
+        for theme in [TuiTheme::Dark, TuiTheme::Light, TuiTheme::Colorblind] {
+            let mut cfg = Config::default();
+            cfg.theme = theme;
+            let serialized = toml::to_string_pretty(&cfg).expect("serialize config");
+            let decoded: Config = toml::from_str(&serialized).expect("deserialize config");
+            assert_eq!(decoded.theme, theme);
+        }
+    }
+
+    #[test]
+    fn save_theme_preserves_existing_settings_and_unknown_keys() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("config.toml");
+
+        fs::write(
+            &path,
+            r#"
+            providers = ["codex"]
+            no_cost = false
+            reparse = false
+            refresh = false
+            custom_extra = "keep-me"
+            "#,
+        )
+        .expect("write initial config");
+
+        save_theme_to_path(&path, TuiTheme::Light).expect("save light theme");
+
+        let raw = fs::read_to_string(&path).expect("read saved config");
+        let doc: toml::Value = toml::from_str(&raw).expect("valid toml");
+        assert_eq!(doc["theme"].as_str(), Some("light"));
+        assert_eq!(doc["custom_extra"].as_str(), Some("keep-me"));
+
+        let decoded: Config = toml::from_str(&raw).expect("decode config");
+        assert_eq!(decoded.theme, TuiTheme::Light);
+        assert_eq!(decoded.providers, vec!["codex"]);
+        assert!(!decoded.no_cost);
+        assert!(!decoded.reparse);
+        assert!(!decoded.refresh);
+    }
+
+    #[test]
+    fn save_theme_creates_default_config_when_missing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("nested").join("config.toml");
+
+        save_theme_to_path(&path, TuiTheme::Colorblind).expect("save colorblind theme");
+
+        let raw = fs::read_to_string(&path).expect("read created config");
+        let decoded: Config = toml::from_str(&raw).expect("decode config");
+        assert_eq!(decoded.theme, TuiTheme::Colorblind);
+        assert!(decoded.providers.is_empty());
+        assert!(!decoded.no_cost);
     }
 }

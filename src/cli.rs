@@ -186,7 +186,7 @@ pub enum Commands {
         /// Include rolling 60-minute burn rate ($/hr and tok/min)
         #[arg(long)]
         burn_rate: bool,
-        /// Custom output template using {cost}, {tokens}, {providers}, {period}, {budget}, {burn}
+        /// Custom output template using {cost}, {tokens}, {providers}, {period}, {budget}, {burn}, {cache}
         #[arg(long, value_name = "TEMPLATE", conflicts_with = "json")]
         format: Option<String>,
         /// Exit with status code: 0=ok, 10=near budget (>=80%), 11=over budget (>=100%), 20=empty

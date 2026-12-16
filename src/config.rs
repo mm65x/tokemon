@@ -166,6 +166,160 @@ impl std::fmt::Display for TuiTheme {
     }
 }
 
+/// Visibility preference for the toggleable inline 24×7 Activity Profile pane.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InlineProfileMode {
+    /// Embed automatically whenever surplus vertical space is available.
+    #[default]
+    Auto,
+    /// Explicitly pinned open whenever the window fits the inline profile pane.
+    Shown,
+    /// Explicitly hidden until toggled back on.
+    Hidden,
+}
+
+impl std::fmt::Display for InlineProfileMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Auto => f.write_str("auto"),
+            Self::Shown => f.write_str("shown"),
+            Self::Hidden => f.write_str("hidden"),
+        }
+    }
+}
+
+impl std::str::FromStr for InlineProfileMode {
+    type Err = &'static str;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "shown" | "show" | "on" => Ok(Self::Shown),
+            "hidden" | "hide" | "off" => Ok(Self::Hidden),
+            _ => Err("expected auto, shown, or hidden"),
+        }
+    }
+}
+
+/// Active mode for the right-sidebar breakdown tile.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BreakdownMode {
+    #[default]
+    Clients,
+    ApiProviders,
+}
+
+impl std::fmt::Display for BreakdownMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Clients => f.write_str("clients"),
+            Self::ApiProviders => f.write_str("api_providers"),
+        }
+    }
+}
+
+impl std::str::FromStr for BreakdownMode {
+    type Err = &'static str;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "clients" => Ok(Self::Clients),
+            "api_providers" | "apis" | "api-providers" => Ok(Self::ApiProviders),
+            _ => Err("expected clients or api_providers"),
+        }
+    }
+}
+
+/// Active timeline mode for the bottom-left velocity chart tile.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VelocityMode {
+    #[default]
+    Today,
+    #[serde(rename = "daily_14d")]
+    Daily14d,
+}
+
+impl std::fmt::Display for VelocityMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Today => f.write_str("today"),
+            Self::Daily14d => f.write_str("daily_14d"),
+        }
+    }
+}
+
+impl std::str::FromStr for VelocityMode {
+    type Err = &'static str;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "today" => Ok(Self::Today),
+            "daily_14d" | "daily-14d" | "14d" => Ok(Self::Daily14d),
+            _ => Err("expected today or daily_14d"),
+        }
+    }
+}
+
+/// Active sub-view for the bottom-right Bento tile.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BottomRightMode {
+    #[default]
+    Sessions,
+    Heatmap,
+    #[serde(rename = "rhythm_24x7")]
+    Rhythm24x7,
+}
+
+impl std::fmt::Display for BottomRightMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Sessions => f.write_str("sessions"),
+            Self::Heatmap => f.write_str("heatmap"),
+            Self::Rhythm24x7 => f.write_str("rhythm_24x7"),
+        }
+    }
+}
+
+impl std::str::FromStr for BottomRightMode {
+    type Err = &'static str;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "sessions" => Ok(Self::Sessions),
+            "heatmap" => Ok(Self::Heatmap),
+            "rhythm_24x7" | "rhythm-24x7" | "24x7" => Ok(Self::Rhythm24x7),
+            _ => Err("expected sessions, heatmap, or rhythm_24x7"),
+        }
+    }
+}
+
+/// Persisted TUI Bento dashboard layout & tile preferences.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BentoConfig {
+    pub enabled: bool,
+    pub inline_profile: InlineProfileMode,
+    pub breakdown: BreakdownMode,
+    pub velocity: VelocityMode,
+    pub bottom_right: BottomRightMode,
+}
+
+impl Default for BentoConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            inline_profile: InlineProfileMode::Auto,
+            breakdown: BreakdownMode::Clients,
+            velocity: VelocityMode::Today,
+            bottom_right: BottomRightMode::Sessions,
+        }
+    }
+}
+
 /// User configuration for tokemon
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -227,6 +381,10 @@ pub struct Config {
     /// Color theme preset for `tokemon top`
     #[serde(default)]
     pub theme: TuiTheme,
+
+    /// Persisted multi-tile Bento dashboard & inline profile preferences
+    #[serde(default)]
+    pub bento: BentoConfig,
 }
 
 /// Budget limits for the pacemaker system (all in USD)
@@ -283,6 +441,7 @@ impl Default for Config {
             week_bucket_hours: 4,
             month_bucket_days: 1,
             theme: TuiTheme::Dark,
+            bento: BentoConfig::default(),
         }
     }
 }
@@ -405,12 +564,18 @@ impl Config {
         save_theme_to_path(&Self::config_path(), theme)
     }
 
+    /// Persist only the TUI Bento dashboard layout/mode preferences to disk
+    /// without clobbering unrelated settings or ephemeral CLI flags.
+    pub fn save_bento(bento: BentoConfig) -> anyhow::Result<()> {
+        save_bento_to_path(&Self::config_path(), bento)
+    }
+
     pub fn config_path() -> PathBuf {
         paths::config_dir().join(CONFIG_FILENAME)
     }
 }
 
-fn save_theme_to_path(path: &Path, theme: TuiTheme) -> anyhow::Result<()> {
+fn load_or_default_toml_doc(path: &Path) -> anyhow::Result<toml::Value> {
     let mut document = match fs::read_to_string(path) {
         Ok(existing) => toml::from_str::<toml::Value>(&existing)
             .unwrap_or_else(|_| toml::Value::Table(toml::map::Map::new())),
@@ -422,8 +587,22 @@ fn save_theme_to_path(path: &Path, theme: TuiTheme) -> anyhow::Result<()> {
     if !document.is_table() {
         document = toml::Value::Table(toml::map::Map::new());
     }
+    Ok(document)
+}
+
+fn save_theme_to_path(path: &Path, theme: TuiTheme) -> anyhow::Result<()> {
+    let mut document = load_or_default_toml_doc(path)?;
     if let Some(table) = document.as_table_mut() {
         table.insert("theme".to_string(), toml::Value::String(theme.to_string()));
+    }
+    write_toml_atomic(path, &document)
+}
+
+fn save_bento_to_path(path: &Path, bento: BentoConfig) -> anyhow::Result<()> {
+    let mut document = load_or_default_toml_doc(path)?;
+    let bento_value = toml::Value::try_from(bento)?;
+    if let Some(table) = document.as_table_mut() {
+        table.insert("bento".to_string(), bento_value);
     }
     write_toml_atomic(path, &document)
 }
@@ -671,5 +850,38 @@ mod tests {
         assert_eq!(decoded.theme, TuiTheme::Colorblind);
         assert!(decoded.providers.is_empty());
         assert!(!decoded.no_cost);
+    }
+
+    #[test]
+    fn save_bento_persists_tile_preferences_without_clobbering_other_fields() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("config.toml");
+
+        fs::write(
+            &path,
+            r#"
+            providers = ["claude-code"]
+            theme = "dark"
+            custom_tag = 42
+            "#,
+        )
+        .expect("write initial config");
+
+        let bento = BentoConfig {
+            enabled: false,
+            inline_profile: InlineProfileMode::Shown,
+            breakdown: BreakdownMode::ApiProviders,
+            velocity: VelocityMode::Daily14d,
+            bottom_right: BottomRightMode::Heatmap,
+        };
+        save_bento_to_path(&path, bento).expect("save bento");
+
+        let raw = fs::read_to_string(&path).expect("read saved config");
+        let doc: toml::Value = toml::from_str(&raw).expect("valid toml");
+        assert_eq!(doc["custom_tag"].as_integer(), Some(42));
+        let decoded: Config = toml::from_str(&raw).expect("decode config");
+        assert_eq!(decoded.providers, vec!["claude-code"]);
+        assert_eq!(decoded.theme, TuiTheme::Dark);
+        assert_eq!(decoded.bento, bento);
     }
 }

@@ -35,17 +35,17 @@ const HELP_BINDINGS: &[(&str, &str)] = &[
     ("h / e", "Toggle historical periods / sessions"),
     ("c / v", "Contribution heatmap / spike chart"),
     ("i / I", "Open 24×7 activity profile (in/full)"),
+    ("1 / 2 / 3", "Cycle bento tile views"),
     ("z", "Toggle multi-tile bento / zen mode"),
     ("h/j/k/l", "Move cursor in heatmap (or click)"),
     ("/", "Filter by model/provider"),
     ("j/k / ↑/↓", "Move selection / scroll table"),
     ("P / x", "Cycle theme / export view to JSON"),
-    ("Mouse", "Click cards/tabs/tiles/rows, scroll"),
+    ("Mouse", "Click cards/tabs/tiles/bars, scroll"),
     ("S", "Open settings editor"),
     ("? / q", "Toggle this help / quit"),
     ("", ""),
-    ("", "  Data refreshes every tick interval."),
-    ("", "  Bar durations configurable via S."),
+    ("", "  Auto-refreshes · Bar durations configurable via S."),
 ];
 
 /// Render the help overlay as a centered popup.

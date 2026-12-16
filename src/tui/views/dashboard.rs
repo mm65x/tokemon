@@ -734,7 +734,7 @@ pub(crate) fn mouse_action(area: Rect, app: &App, event: MouseEvent) -> Option<M
             .or_else(|| {
                 layout
                     .bento_velocity
-                    .and_then(|rect| bento::velocity_hit(rect, event.column, event.row))
+                    .and_then(|rect| bento::velocity_hit(rect, app, event.column, event.row))
                     .map(MouseAction::Bento)
             })
             .or_else(|| {
@@ -1437,6 +1437,61 @@ mod tests {
             crate::tui::app::FullscreenView::ActivityProfile
         );
         assert!(app.handle_event(&crate::tui::event::Event::Key(key(KeyCode::Esc)), area_150));
+
+        // Keyboard 1 / 2 / 3 keys cycle bento tile modes, and clicking a 14d bar or heatmap
+        // day scopes the dashboard to that single date (and clicking again clears it).
+        assert!(app.handle_event(
+            &crate::tui::event::Event::Key(key(KeyCode::Char('1'))),
+            area_150
+        ));
+        assert_eq!(
+            app.breakdown_mode,
+            crate::tui::widgets::bento::BreakdownMode::ApiProviders
+        );
+        assert!(app.handle_event(
+            &crate::tui::event::Event::Key(key(KeyCode::Char('2'))),
+            area_150
+        ));
+        assert_eq!(
+            app.velocity_mode,
+            crate::tui::widgets::bento::VelocityMode::Daily14d
+        );
+        assert!(app.handle_event(
+            &crate::tui::event::Event::Key(key(KeyCode::Char('3'))),
+            area_150
+        ));
+        assert_eq!(
+            app.bottom_right_mode,
+            crate::tui::widgets::bento::BottomRightMode::Heatmap
+        );
+        let l150 = super::dashboard_layout_for_app(area_150, &app);
+        let vel150 = l150.bento_velocity.expect("velocity at 150x44");
+        let bar_click = mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            vel150.x + 10,
+            vel150.y + 3,
+        );
+        assert!(app.handle_event(&crate::tui::event::Event::Mouse(bar_click), area_150));
+        assert!(app.custom_range.is_some());
+        assert!(app.handle_event(&crate::tui::event::Event::Mouse(bar_click), area_150));
+        assert!(app.custom_range.is_none());
+        // Reset modes back cleanly before continuing layout checks
+        assert!(app.handle_event(
+            &crate::tui::event::Event::Key(key(KeyCode::Char('1'))),
+            area_150
+        ));
+        assert!(app.handle_event(
+            &crate::tui::event::Event::Key(key(KeyCode::Char('2'))),
+            area_150
+        ));
+        assert!(app.handle_event(
+            &crate::tui::event::Event::Key(key(KeyCode::Char('3'))),
+            area_150
+        ));
+        assert!(app.handle_event(
+            &crate::tui::event::Event::Key(key(KeyCode::Char('3'))),
+            area_150
+        ));
 
         // On tall desktop (160x54), Auto embeds inline profile automatically and tiles never overlap.
         let area_160 = Rect::new(0, 0, 160, 54);

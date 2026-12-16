@@ -394,6 +394,33 @@ impl PricingEngine {
         saved
     }
 
+    /// Estimate the incremental USD rebuild penalty if `warm_tokens` drop out of cache
+    /// and must be re-written rather than served as cache reads.
+    #[must_use]
+    pub fn estimate_cache_rebuild_cost(
+        &self,
+        model: &str,
+        warm_tokens: u64,
+        is_1h: bool,
+    ) -> Option<f64> {
+        if warm_tokens == 0 || model.trim().is_empty() || !self.has_prices() {
+            return None;
+        }
+        let pricing = self.find_pricing(model)?;
+        let input_rate = pricing.input_cost_per_token.unwrap_or(0.0);
+        let read_rate = pricing.cache_read_cost.unwrap_or(input_rate);
+        let write_rate = if is_1h {
+            pricing
+                .cache_creation_1h_cost
+                .or(pricing.cache_creation_cost)
+                .unwrap_or(input_rate)
+        } else {
+            pricing.cache_creation_cost.unwrap_or(input_rate)
+        };
+        let delta = (write_rate - read_rate).max(0.0);
+        (delta > 0.0).then_some((warm_tokens as f64) * delta)
+    }
+
     /// Resolve model pricing, preferring an explicit Vertex route.
     fn find_pricing(&self, model: &str) -> Option<&ModelPricing> {
         self.find_pricing_resolved(model)
@@ -1492,5 +1519,35 @@ mod tests {
             Some(0.009)
         );
         assert!(refreshed.find_pricing("gpt-4o-mini").is_none());
+    }
+
+    #[test]
+    fn estimate_cache_rebuild_cost_accounts_for_5m_and_1h_tiers() {
+        let json = r#"{
+            "anthropic/claude-opus-4-6": {
+                "input_cost_per_token": 0.000005,
+                "output_cost_per_token": 0.000025,
+                "cache_read_input_token_cost": 0.0000005,
+                "cache_creation_input_token_cost": 0.00000625,
+                "cache_creation_input_token_cost_above_1hr": 0.000010
+            }
+        }"#;
+        let engine = PricingEngine::parse_pricing(json).unwrap();
+        // 5m delta = 0.00000625 - 0.0000005 = 0.00000575/tok -> 100k toks = $0.575
+        let cost_5m = engine
+            .estimate_cache_rebuild_cost("claude-opus-4-6", 100_000, false)
+            .expect("5m rebuild cost");
+        assert!((cost_5m - 0.575).abs() < 1e-6);
+
+        // 1h delta = 0.000010 - 0.0000005 = 0.0000095/tok -> 100k toks = $0.95
+        let cost_1h = engine
+            .estimate_cache_rebuild_cost("claude-opus-4-6", 100_000, true)
+            .expect("1h rebuild cost");
+        assert!((cost_1h - 0.95).abs() < 1e-6);
+
+        assert_eq!(
+            engine.estimate_cache_rebuild_cost("claude-opus-4-6", 0, false),
+            None
+        );
     }
 }

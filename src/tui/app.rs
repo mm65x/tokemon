@@ -489,6 +489,8 @@ pub struct App {
     pub burn_rate: pacemaker::BurnRate,
     /// Today's gap-trimmed active pace (fallback shown when idle).
     pub today_active_pace: pacemaker::BurnRate,
+    /// Live prompt-cache cliff countdown for the most urgent warm active session.
+    pub cache_warmth: Option<pacemaker::CacheWarmth>,
     /// Distinct non-empty session IDs with activity in the last 10 minutes.
     pub active_session_count: usize,
     /// Which summary cards are visible for this TUI session.
@@ -694,6 +696,7 @@ impl App {
             card_visibility: SummaryCardVisibility::default(),
             burn_rate: pacemaker::BurnRate::default(),
             today_active_pace: pacemaker::BurnRate::default(),
+            cache_warmth: None,
             active_session_count: 0,
             detail_models: Vec::new(),
             detail_total_cost: 0.0,
@@ -733,11 +736,11 @@ impl App {
             heatmap_selected_date: None,
             spike_data: None,
             activity_profile: None,
-            bento_enabled: true,
-            inline_profile_mode: InlineProfileMode::Auto,
-            breakdown_mode: BreakdownMode::Clients,
-            velocity_mode: VelocityMode::Today,
-            bottom_right_mode: BottomRightMode::Sessions,
+            bento_enabled: config.bento.enabled,
+            inline_profile_mode: config.bento.inline_profile,
+            breakdown_mode: config.bento.breakdown,
+            velocity_mode: config.bento.velocity,
+            bottom_right_mode: config.bento.bottom_right,
             bento: BentoData::default(),
             unfiltered_table_rows: 0,
             show_settings: false,
@@ -938,15 +941,17 @@ impl App {
                     self.refresh_active_visual();
                     self.dirty = true;
                 } else {
-                    let (next_rate, next_pace, next_active_sessions) =
+                    let (next_rate, next_pace, next_active_sessions, next_warmth) =
                         self.compute_live_pacemaker();
                     if next_rate != self.burn_rate
                         || next_pace != self.today_active_pace
                         || next_active_sessions != self.active_session_count
+                        || next_warmth != self.cache_warmth
                     {
                         self.burn_rate = next_rate;
                         self.today_active_pace = next_pace;
                         self.active_session_count = next_active_sessions;
+                        self.cache_warmth = next_warmth;
                         self.dirty = true;
                     }
                 }
@@ -1360,16 +1365,17 @@ impl App {
                 self.fullscreen = FullscreenView::ActivityProfile;
                 true
             }
+            KeyCode::Char('1') => self.cycle_breakdown_mode(),
+            KeyCode::Char('2') => self.cycle_velocity_mode(),
+            KeyCode::Char('3') => self.cycle_bottom_right_mode(),
             KeyCode::Char('z') => {
                 self.bento_enabled = !self.bento_enabled;
-                self.last_notice = Some((
-                    if self.bento_enabled {
-                        "Multi-tile dashboard enabled".to_string()
-                    } else {
-                        "Zen mode (single pane)".to_string()
-                    },
-                    Instant::now(),
-                ));
+                self.persist_bento_prefs();
+                self.set_notice(if self.bento_enabled {
+                    "Multi-tile dashboard enabled".to_string()
+                } else {
+                    "Zen mode (single pane)".to_string()
+                });
                 true
             }
             KeyCode::Char('j') | KeyCode::Down => self.move_selection_down(),
@@ -1418,6 +1424,86 @@ impl App {
         true
     }
 
+    fn persist_bento_prefs(&mut self) {
+        self.config.bento = crate::config::BentoConfig {
+            enabled: self.bento_enabled,
+            inline_profile: self.inline_profile_mode,
+            breakdown: self.breakdown_mode,
+            velocity: self.velocity_mode,
+            bottom_right: self.bottom_right_mode,
+        };
+        if self.persist_config {
+            if let Err(err) = Config::save_bento(self.config.bento) {
+                self.set_warning(format!("Saved layout failed: {err}"));
+            }
+        }
+    }
+
+    fn cycle_breakdown_mode(&mut self) -> bool {
+        self.breakdown_mode = match self.breakdown_mode {
+            BreakdownMode::Clients => BreakdownMode::ApiProviders,
+            BreakdownMode::ApiProviders => BreakdownMode::Clients,
+        };
+        self.persist_bento_prefs();
+        self.set_notice(match self.breakdown_mode {
+            BreakdownMode::Clients => "Tile [1]: Clients breakdown".to_string(),
+            BreakdownMode::ApiProviders => "Tile [1]: APIs breakdown".to_string(),
+        });
+        true
+    }
+
+    fn cycle_velocity_mode(&mut self) -> bool {
+        self.velocity_mode = match self.velocity_mode {
+            VelocityMode::Today => VelocityMode::Daily14d,
+            VelocityMode::Daily14d => VelocityMode::Today,
+        };
+        self.persist_bento_prefs();
+        self.set_notice(match self.velocity_mode {
+            VelocityMode::Today => "Tile [2]: Today hourly".to_string(),
+            VelocityMode::Daily14d => "Tile [2]: 14d Trend".to_string(),
+        });
+        true
+    }
+
+    fn cycle_bottom_right_mode(&mut self) -> bool {
+        self.bottom_right_mode = match self.bottom_right_mode {
+            BottomRightMode::Sessions => BottomRightMode::Heatmap,
+            BottomRightMode::Heatmap => BottomRightMode::Rhythm24x7,
+            BottomRightMode::Rhythm24x7 => BottomRightMode::Sessions,
+        };
+        self.persist_bento_prefs();
+        self.set_notice(match self.bottom_right_mode {
+            BottomRightMode::Sessions => "Tile [3]: Top sessions".to_string(),
+            BottomRightMode::Heatmap => "Tile [3]: Mini heatmap".to_string(),
+            BottomRightMode::Rhythm24x7 => "Tile [3]: 24×7 rhythm".to_string(),
+        });
+        true
+    }
+
+    fn select_bento_date(&mut self, date: NaiveDate) -> bool {
+        let already_selected = self
+            .custom_range
+            .as_ref()
+            .is_some_and(|r| !r.all_time && r.since == date && r.until == date);
+        if already_selected {
+            self.clear_custom_range();
+            self.set_notice("Cleared day filter".to_string());
+        } else {
+            self.apply_custom_range(CustomDateRange {
+                since: date,
+                until: date,
+                label: date.format("%Y-%m-%d").to_string(),
+                all_time: false,
+                preset: None,
+            });
+            self.set_notice(format!(
+                "Scoped to {} (click again to clear)",
+                date.format("%Y-%m-%d")
+            ));
+        }
+        true
+    }
+
     fn toggle_inline_or_fullscreen_profile(&mut self, terminal_area: Rect) -> bool {
         if dashboard::can_fit_inline_profile(terminal_area, self) {
             let currently_visible = dashboard::dashboard_layout_for_app(terminal_area, self)
@@ -1425,19 +1511,17 @@ impl App {
                 .is_some();
             if currently_visible {
                 self.inline_profile_mode = InlineProfileMode::Hidden;
-                self.last_notice = Some((
-                    "Inline profile hidden (i to show · I for fullscreen)".to_string(),
-                    Instant::now(),
-                ));
+                self.persist_bento_prefs();
+                self.set_notice("Inline profile hidden (i to show · I for fullscreen)".to_string());
             } else {
                 self.inline_profile_mode = InlineProfileMode::Shown;
+                self.persist_bento_prefs();
                 if self.activity_profile.is_none() {
                     self.recompute_activity_profile();
                 }
-                self.last_notice = Some((
+                self.set_notice(
                     "Inline 24×7 profile shown (i to hide · I for fullscreen)".to_string(),
-                    Instant::now(),
-                ));
+                );
             }
             true
         } else {
@@ -1503,6 +1587,7 @@ impl App {
                     false
                 } else {
                     self.breakdown_mode = mode;
+                    self.persist_bento_prefs();
                     true
                 }
             }
@@ -1511,14 +1596,11 @@ impl App {
                 if self.applied_filter.eq_ignore_ascii_case(&query) {
                     self.applied_filter.clear();
                     self.filter_text.clear();
-                    self.last_notice = Some(("Filter cleared".to_string(), Instant::now()));
+                    self.set_notice("Filter cleared".to_string());
                 } else {
                     self.applied_filter.clone_from(&query);
                     self.filter_text.clone_from(&query);
-                    self.last_notice = Some((
-                        format!("Filtered: {query} (click again to clear)"),
-                        Instant::now(),
-                    ));
+                    self.set_notice(format!("Filtered: {query} (click again to clear)"));
                 }
                 self.selected_row = None;
                 self.scroll_offset = 0;
@@ -1530,6 +1612,7 @@ impl App {
                     false
                 } else {
                     self.velocity_mode = mode;
+                    self.persist_bento_prefs();
                     true
                 }
             }
@@ -1538,6 +1621,7 @@ impl App {
                     false
                 } else {
                     self.bottom_right_mode = mode;
+                    self.persist_bento_prefs();
                     true
                 }
             }
@@ -1553,10 +1637,8 @@ impl App {
             }
             BentoClick::CloseInlineProfile => {
                 self.inline_profile_mode = InlineProfileMode::Hidden;
-                self.last_notice = Some((
-                    "Inline profile hidden (i to show · I for fullscreen)".to_string(),
-                    Instant::now(),
-                ));
+                self.persist_bento_prefs();
+                self.set_notice("Inline profile hidden (i to show · I for fullscreen)".to_string());
                 true
             }
             BentoClick::ShowSessionsView => self.switch_table_tab(TableTab::Sessions),
@@ -1576,6 +1658,7 @@ impl App {
                 }
                 true
             }
+            BentoClick::SelectDate(date) => self.select_bento_date(date),
         }
     }
 
@@ -2028,27 +2111,40 @@ impl App {
             .unwrap_or_else(|| today - Duration::days(29))
     }
 
-    /// Compute live 60-minute burn rate, today's active pace, and active session count
-    /// without cloning `cached_records`.
-    fn compute_live_pacemaker(&self) -> (pacemaker::BurnRate, pacemaker::BurnRate, usize) {
+    /// Compute live 60-minute burn rate, today's active pace, active session count,
+    /// and live prompt-cache cliff countdown without cloning `cached_records`.
+    fn compute_live_pacemaker(
+        &self,
+    ) -> (
+        pacemaker::BurnRate,
+        pacemaker::BurnRate,
+        usize,
+        Option<pacemaker::CacheWarmth>,
+    ) {
         let tz = self.config.timezone;
-        let now = Utc::now();
-        let slice_start = timestamp::start_of_day_in(now, tz)
-            .min(now - Duration::minutes(pacemaker::BURN_RATE_WINDOW_MINUTES));
+        let now = if self.sample_mode {
+            self.sample_anchor.unwrap_or_else(Utc::now)
+        } else {
+            Utc::now()
+        };
+        let slice_start = timestamp::start_of_day_in(now, tz).min(now - Duration::hours(1));
         let start_idx = self
             .cached_records
             .partition_point(|r| r.timestamp < slice_start);
         let recent = &self.cached_records[start_idx..];
 
-        let rate = pacemaker::compute_burn_rate_refs(
+        let rate = pacemaker::compute_burn_rate_refs_at(
             recent
                 .iter()
                 .filter(|r| self.provider_enabled(r.provider.as_ref())),
+            now,
+            Duration::minutes(pacemaker::BURN_RATE_WINDOW_MINUTES),
         );
-        let pace = pacemaker::compute_today_active_pace_refs(
+        let pace = pacemaker::compute_active_pace_for_date_refs(
             recent
                 .iter()
                 .filter(|r| self.provider_enabled(r.provider.as_ref())),
+            timestamp::date_for(now, tz),
             tz,
         );
         let active_sessions = count_active_sessions_refs_at(
@@ -2057,7 +2153,15 @@ impl App {
                 .filter(|r| self.provider_enabled(r.provider.as_ref())),
             now,
         );
-        (rate, pace, active_sessions)
+        let cache_warmth = pacemaker::compute_cache_warmth_refs_at(
+            recent
+                .iter()
+                .filter(|r| self.provider_enabled(r.provider.as_ref())),
+            self.pricing.as_ref(),
+            self.no_cost,
+            now,
+        );
+        (rate, pace, active_sessions, cache_warmth)
     }
 
     /// Returns whether `provider` is enabled under the active interactive provider denylist.
@@ -3056,6 +3160,7 @@ impl App {
         let prev_burn_rate = self.burn_rate;
         let prev_today_active_pace = self.today_active_pace;
         let prev_active_session_count = self.active_session_count;
+        let prev_cache_warmth = self.cache_warmth.clone();
 
         self.recompute_cards();
 
@@ -3068,7 +3173,8 @@ impl App {
         });
         let header_dirty = self.burn_rate != prev_burn_rate
             || self.today_active_pace != prev_today_active_pace
-            || self.active_session_count != prev_active_session_count;
+            || self.active_session_count != prev_active_session_count
+            || self.cache_warmth != prev_cache_warmth;
 
         // Snapshot current models before recomputing for diff
         let prev = std::mem::take(&mut self.prev_models);
@@ -3276,10 +3382,11 @@ impl App {
             u32::try_from((today - d).num_days().max(0) + 1).unwrap_or(1)
         });
 
-        let (rate, pace, active_sessions) = self.compute_live_pacemaker();
+        let (rate, pace, active_sessions, cache_warmth) = self.compute_live_pacemaker();
         self.burn_rate = rate;
         self.today_active_pace = pace;
         self.active_session_count = active_sessions;
+        self.cache_warmth = cache_warmth;
     }
 
     /// Resolve the time-horizon cost scale for `scope`.

@@ -589,6 +589,7 @@ struct StatusTemplateVars {
     period: String,
     budget: String,
     burn: String,
+    cache: String,
 }
 
 fn format_status_template(template: &str, vars: &StatusTemplateVars) -> String {
@@ -599,6 +600,29 @@ fn format_status_template(template: &str, vars: &StatusTemplateVars) -> String {
         .replace("{period}", &vars.period)
         .replace("{budget}", &vars.budget)
         .replace("{burn}", &vars.burn)
+        .replace("{cache}", &vars.cache)
+}
+
+fn status_cache_warmth(
+    entries: &[types::Record],
+    offline: bool,
+    no_cost: bool,
+) -> Option<pacemaker::CacheWarmth> {
+    let now = Utc::now();
+    let cutoff = now - Duration::hours(1);
+    let any_warm_candidate = entries.iter().any(|r| {
+        r.timestamp >= cutoff
+            && (r.cache_read_tokens > 0
+                || r.cache_creation_tokens > 0
+                || r.cache_creation_1h_tokens > 0)
+    });
+    if !any_warm_candidate {
+        return None;
+    }
+    let pricing = (!no_cost)
+        .then(|| cost::PricingEngine::load(offline).ok())
+        .flatten();
+    pacemaker::compute_cache_warmth_refs_at(entries.iter(), pricing.as_ref(), no_cost, now)
 }
 
 #[must_use]
@@ -773,6 +797,7 @@ fn build_status_report(
         unpriced_requests,
         unpriced_models,
         priced_coverage_pct,
+        cache_warmth: None,
     }
 }
 
@@ -832,15 +857,20 @@ fn cmd_status_json(
         })
         .collect();
 
-    let status = build_status_report(
+    let no_cost = cli.no_cost || config.no_cost;
+    let offline = cli.offline || config.offline;
+    let cache_warmth = status_cache_warmth(&entries, offline, no_cost);
+
+    let mut status = build_status_report(
         freq,
         cli.since,
         cli.until,
         &scoped_entries,
         pricing_available,
-        cli.no_cost || config.no_cost,
+        no_cost,
         config.timezone,
     );
+    status.cache_warmth = cache_warmth;
 
     if let Some(path) = write_state {
         write_status_state_atomic(path, &status)?;
@@ -916,8 +946,12 @@ fn cmd_status_line(
         .collect();
 
     let no_cost = cli.no_cost || config.no_cost;
+    let want_cache = show_burn_rate || format_tpl.is_some_and(|tpl| tpl.contains("{cache}"));
+    let cache_warmth = (want_cache || write_state.is_some())
+        .then(|| status_cache_warmth(&entries, true, no_cost))
+        .flatten();
     if let Some(path) = write_state {
-        let state_report = build_status_report(
+        let mut state_report = build_status_report(
             freq,
             effective_since,
             cli.until,
@@ -926,6 +960,7 @@ fn cmd_status_line(
             no_cost,
             config.timezone,
         );
+        state_report.cache_warmth.clone_from(&cache_warmth);
         write_status_state_atomic(path, &state_report)?;
     }
 
@@ -956,6 +991,9 @@ fn cmd_status_line(
 
     let burn_suffix =
         want_burn.then(|| pacemaker::format_burn_rate(&pacemaker::compute_burn_rate(&entries)));
+    let cache_suffix = want_cache
+        .then(|| cache_warmth.as_ref().map(pacemaker::format_cache_warmth))
+        .flatten();
 
     if let Some(tpl) = format_tpl {
         let cost_str = if unpriced_requests > 0 && total_cost == 0.0 {
@@ -972,6 +1010,7 @@ fn cmd_status_line(
                 period: period_label.to_string(),
                 budget: budget_str.unwrap_or_default(),
                 burn: burn_suffix.unwrap_or_default(),
+                cache: cache_suffix.unwrap_or_default(),
             },
         );
         println!("{rendered}");
@@ -979,7 +1018,7 @@ fn cmd_status_line(
         let cost_scale = status_cost_scale(freq, &config.budget);
         let use_color = render::use_color();
 
-        if budget_str.is_none() && burn_suffix.is_none() {
+        if budget_str.is_none() && burn_suffix.is_none() && cache_suffix.is_none() {
             render::print_statusline(
                 total_cost,
                 unpriced_requests,
@@ -1009,6 +1048,10 @@ fn cmd_status_line(
             if let Some(br) = burn_suffix {
                 line.push_str(" | ");
                 line.push_str(&br);
+            }
+            if let Some(cs) = cache_suffix {
+                line.push_str(" | ");
+                line.push_str(&cs);
             }
             println!("{line}");
         }
@@ -1380,7 +1423,7 @@ mod tests {
     #[test]
     fn status_template_exit_code_and_atomic_write_state() {
         let rendered = format_status_template(
-            "{cost} | {tokens} | {providers} | {period} | {budget} | {burn}",
+            "{cost} | {tokens} | {providers} | {period} | {budget} | {burn} | {cache}",
             &StatusTemplateVars {
                 cost: "$1.25".to_string(),
                 tokens: "1.5K".to_string(),
@@ -1388,11 +1431,12 @@ mod tests {
                 period: "today".to_string(),
                 budget: "85%".to_string(),
                 burn: "$2.00/hr · 100/m".to_string(),
+                cache: "cache 03:45".to_string(),
             },
         );
         assert_eq!(
             rendered,
-            "$1.25 | 1.5K | 2 providers | today | 85% | $2.00/hr · 100/m"
+            "$1.25 | 1.5K | 2 providers | today | 85% | $2.00/hr · 100/m | cache 03:45"
         );
 
         assert_eq!(compute_status_exit_code(true, None), 20);
@@ -1482,6 +1526,7 @@ mod tests {
             unpriced_requests: 0,
             unpriced_models: Vec::new(),
             priced_coverage_pct: None,
+            cache_warmth: None,
         };
         write_status_state_atomic(&state_path, &report).unwrap();
         let raw = fs::read_to_string(&state_path).unwrap();

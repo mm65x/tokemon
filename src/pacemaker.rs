@@ -272,56 +272,136 @@ pub struct CacheWarmth {
     pub warm_session_count: usize,
 }
 
-struct WarmSessionAccum<'a> {
-    session_id: String,
+#[derive(Clone, Copy)]
+struct WarmTierState<'a> {
     last_ts: DateTime<Utc>,
-    latest_cache_ts: Option<DateTime<Utc>>,
     provider: &'a str,
     model: Option<&'a str>,
     warm_tokens: u64,
-    has_1h: bool,
 }
 
-fn finalize_warm_session(
-    acc: WarmSessionAccum<'_>,
+fn build_tier_warmth(
+    session_id: String,
+    tier: WarmTierState<'_>,
+    ttl_tier: CacheTtlTier,
+    ttl_secs: u64,
     pricing: Option<&PricingEngine>,
     no_cost: bool,
     now: DateTime<Utc>,
 ) -> Option<CacheWarmth> {
-    if acc.warm_tokens == 0 {
+    if tier.warm_tokens == 0 {
         return None;
     }
-    let (ttl_tier, ttl_secs) = if acc.has_1h {
-        (CacheTtlTier::OneHour, 3600_u64)
-    } else {
-        (CacheTtlTier::FiveMin, 300_u64)
-    };
-    let elapsed_secs = u64::try_from((now - acc.last_ts).num_seconds().max(0)).unwrap_or(0);
+    let elapsed_secs = u64::try_from((now - tier.last_ts).num_seconds().max(0)).unwrap_or(0);
     if elapsed_secs >= ttl_secs {
         return None;
     }
     let remaining_secs = ttl_secs - elapsed_secs;
+    let is_1h = ttl_tier == CacheTtlTier::OneHour;
     let rebuild_cost_usd = if no_cost {
         None
     } else {
         pricing
             .and_then(|p| {
-                acc.model
-                    .and_then(|m| p.estimate_cache_rebuild_cost(m, acc.warm_tokens, acc.has_1h))
+                tier.model
+                    .and_then(|m| p.estimate_cache_rebuild_cost(m, tier.warm_tokens, is_1h))
             })
             .filter(|&c| c >= 0.005)
     };
     Some(CacheWarmth {
-        session_id: acc.session_id,
-        provider: acc.provider.to_string(),
-        model: acc.model.map(str::to_owned),
+        session_id,
+        provider: tier.provider.to_string(),
+        model: tier.model.map(str::to_owned),
         ttl_tier,
         ttl_secs,
         remaining_secs,
-        warm_tokens: acc.warm_tokens,
+        warm_tokens: tier.warm_tokens,
         rebuild_cost_usd,
         warm_session_count: 1,
     })
+}
+
+fn next_warm_tier<'a>(
+    record: &'a Record,
+    cache_toks: u64,
+    prev: Option<&WarmTierState<'a>>,
+) -> WarmTierState<'a> {
+    WarmTierState {
+        last_ts: record.timestamp,
+        provider: record.provider.as_ref(),
+        model: record
+            .model
+            .as_deref()
+            .or_else(|| prev.and_then(|p| p.model)),
+        warm_tokens: cache_toks,
+    }
+}
+
+fn finalize_warm_session<'a>(
+    session_id: String,
+    records: &mut [&'a Record],
+    pricing: Option<&PricingEngine>,
+    no_cost: bool,
+    now: DateTime<Utc>,
+) -> Option<CacheWarmth> {
+    records.sort_unstable_by_key(|r| r.timestamp);
+    let mut five_min_state: Option<WarmTierState<'a>> = None;
+    let mut one_hour_state: Option<WarmTierState<'a>> = None;
+
+    for r in records.iter().copied() {
+        let cache_toks = r
+            .cache_read_tokens
+            .saturating_add(r.cache_creation_tokens)
+            .saturating_add(r.cache_creation_1h_tokens);
+        if cache_toks == 0 {
+            continue;
+        }
+        if r.cache_creation_1h_tokens > 0 {
+            one_hour_state = Some(next_warm_tier(r, cache_toks, one_hour_state.as_ref()));
+        }
+        if r.cache_creation_tokens > 0 {
+            five_min_state = Some(next_warm_tier(r, cache_toks, five_min_state.as_ref()));
+        }
+        if r.cache_creation_tokens == 0 && r.cache_creation_1h_tokens == 0 {
+            let five_min_active = five_min_state
+                .as_ref()
+                .is_some_and(|s| (r.timestamp - s.last_ts) < Duration::seconds(300));
+            let one_hour_active = one_hour_state
+                .as_ref()
+                .is_some_and(|s| (r.timestamp - s.last_ts) < Duration::seconds(3600));
+            if five_min_active || !one_hour_active {
+                five_min_state = Some(next_warm_tier(r, cache_toks, five_min_state.as_ref()));
+            } else {
+                one_hour_state = Some(next_warm_tier(r, cache_toks, one_hour_state.as_ref()));
+            }
+        }
+    }
+
+    five_min_state
+        .and_then(|t5| {
+            build_tier_warmth(
+                session_id.clone(),
+                t5,
+                CacheTtlTier::FiveMin,
+                300,
+                pricing,
+                no_cost,
+                now,
+            )
+        })
+        .or_else(|| {
+            one_hour_state.and_then(|t1| {
+                build_tier_warmth(
+                    session_id,
+                    t1,
+                    CacheTtlTier::OneHour,
+                    3600,
+                    pricing,
+                    no_cost,
+                    now,
+                )
+            })
+        })
 }
 
 /// Compute the live prompt-cache countdown for the most urgent warm session at `now`.
@@ -336,10 +416,16 @@ where
     I: IntoIterator<Item = &'a Record>,
 {
     let window_start = now - Duration::hours(1);
-    let mut sessions: HashMap<String, WarmSessionAccum<'a>> = HashMap::new();
+    let mut sessions: HashMap<String, Vec<&'a Record>> = HashMap::new();
 
     for r in entries {
         if r.timestamp < window_start || r.timestamp > now {
+            continue;
+        }
+        if r.cache_read_tokens == 0
+            && r.cache_creation_tokens == 0
+            && r.cache_creation_1h_tokens == 0
+        {
             continue;
         }
         let session_key = r
@@ -351,41 +437,12 @@ where
                 || format!("{}:{}", r.provider, r.model.as_deref().unwrap_or("unknown")),
                 str::to_owned,
             );
-        let cache_toks = r
-            .cache_read_tokens
-            .saturating_add(r.cache_creation_tokens)
-            .saturating_add(r.cache_creation_1h_tokens);
-
-        let acc = sessions
-            .entry(session_key.clone())
-            .or_insert_with(|| WarmSessionAccum {
-                session_id: session_key,
-                last_ts: r.timestamp,
-                latest_cache_ts: (cache_toks > 0).then_some(r.timestamp),
-                provider: r.provider.as_ref(),
-                model: r.model.as_deref(),
-                warm_tokens: cache_toks,
-                has_1h: r.cache_creation_1h_tokens > 0,
-            });
-        if r.timestamp >= acc.last_ts {
-            acc.last_ts = r.timestamp;
-            acc.provider = r.provider.as_ref();
-            if r.model.is_some() {
-                acc.model = r.model.as_deref();
-            }
-        }
-        if r.cache_creation_1h_tokens > 0 {
-            acc.has_1h = true;
-        }
-        if cache_toks > 0 && acc.latest_cache_ts.is_none_or(|prev| r.timestamp >= prev) {
-            acc.latest_cache_ts = Some(r.timestamp);
-            acc.warm_tokens = cache_toks;
-        }
+        sessions.entry(session_key).or_default().push(r);
     }
 
     let mut candidates: Vec<CacheWarmth> = sessions
-        .into_values()
-        .filter_map(|acc| finalize_warm_session(acc, pricing, no_cost, now))
+        .into_iter()
+        .filter_map(|(sid, mut recs)| finalize_warm_session(sid, &mut recs, pricing, no_cost, now))
         .collect();
 
     if candidates.is_empty() {
@@ -401,6 +458,7 @@ where
                     .total_cmp(&a.rebuild_cost_usd.unwrap_or(0.0))
             })
             .then_with(|| b.warm_tokens.cmp(&a.warm_tokens))
+            .then_with(|| a.session_id.cmp(&b.session_id))
     });
     let mut best = candidates.swap_remove(0);
     best.warm_session_count = warm_count;
@@ -529,7 +587,7 @@ pub fn evaluate_in_at(
     }
 }
 
-fn elapsed_fraction(
+pub(crate) fn elapsed_fraction(
     start_date: NaiveDate,
     end_date: NaiveDate,
     tz: TimezoneMode,
@@ -981,5 +1039,46 @@ mod tests {
             elapsed_fraction(sat_d, sun_d, TimezoneMode::Utc, sat_afternoon, true),
             0.0
         );
+    }
+
+    #[test]
+    fn cache_warmth_ignores_zero_cache_turns_prefers_5m_cliff_and_breaks_ties() {
+        let now = Utc::now();
+        // 1h write at -600s followed by a non-cache turn at -60s must keep the 3000s 1h timer.
+        let mut r_1h = create_dummy_record(0.0, 0);
+        r_1h.timestamp = now - Duration::seconds(600);
+        r_1h.session_id = Some("sess-1h".to_string());
+        r_1h.cache_creation_1h_tokens = 10_000;
+        let mut r_zero = create_dummy_record(0.0, 0);
+        r_zero.timestamp = now - Duration::seconds(60);
+        r_zero.session_id = Some("sess-1h".to_string());
+
+        let only_1h = compute_cache_warmth_refs_at([&r_zero, &r_1h], None, false, now)
+            .expect("1h session stays warm");
+        assert_eq!(only_1h.ttl_tier, CacheTtlTier::OneHour);
+        assert_eq!(only_1h.remaining_secs, 3000);
+
+        // Adding a 5m write at -120s in the same session surfaces the urgent 180s 5m cliff.
+        let mut r_5m = create_dummy_record(0.0, 0);
+        r_5m.timestamp = now - Duration::seconds(120);
+        r_5m.session_id = Some("sess-1h".to_string());
+        r_5m.cache_creation_tokens = 2_000;
+        let urgent = compute_cache_warmth_refs_at([&r_1h, &r_5m, &r_zero], None, false, now)
+            .expect("5m cliff should take precedence over older 1h tier");
+        assert_eq!(urgent.ttl_tier, CacheTtlTier::FiveMin);
+        assert_eq!(urgent.remaining_secs, 180);
+
+        // Exact tie-breaker picks lexicographically smallest session_id deterministically.
+        let mut tie_b = create_dummy_record(0.0, 0);
+        tie_b.timestamp = now - Duration::seconds(100);
+        tie_b.session_id = Some("sess-b".to_string());
+        tie_b.cache_read_tokens = 1_000;
+        let mut tie_a = create_dummy_record(0.0, 0);
+        tie_a.timestamp = now - Duration::seconds(100);
+        tie_a.session_id = Some("sess-a".to_string());
+        tie_a.cache_read_tokens = 1_000;
+        let tied = compute_cache_warmth_refs_at([&tie_b, &tie_a], None, false, now)
+            .expect("deterministic winner");
+        assert_eq!(tied.session_id, "sess-a");
     }
 }

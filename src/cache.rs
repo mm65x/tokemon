@@ -95,6 +95,9 @@ impl Cache {
             }
         }
         let conn = Connection::open(db_path)?;
+        if !already_initialized {
+            let _ = paths::set_private_file_permissions(db_path);
+        }
 
         // Set busy timeout FIRST — before any other operation that could
         // encounter a lock held by another process (e.g. the watcher thread).
@@ -118,12 +121,6 @@ impl Cache {
                 );
             }
             cache.init_schema()?;
-            if let Ok(mut set) = INITIALIZED_PATHS
-                .get_or_init(|| Mutex::new(HashSet::new()))
-                .lock()
-            {
-                set.insert(db_path.to_path_buf());
-            }
         }
 
         // Verify writes actually work — a canary test (also enforces busy_timeout
@@ -132,13 +129,17 @@ impl Cache {
 
         if !already_initialized {
             let _ = paths::set_private_file_permissions(db_path);
-            let wal_path = PathBuf::from(format!("{}-wal", db_path.display()));
-            if wal_path.exists() {
-                let _ = paths::set_private_file_permissions(&wal_path);
+            for suffix in ["-wal", "-shm"] {
+                let sidecar = paths::sqlite_sidecar_path(db_path, suffix);
+                if sidecar.exists() {
+                    let _ = paths::set_private_file_permissions(&sidecar);
+                }
             }
-            let shm_path = PathBuf::from(format!("{}-shm", db_path.display()));
-            if shm_path.exists() {
-                let _ = paths::set_private_file_permissions(&shm_path);
+            if let Ok(mut set) = INITIALIZED_PATHS
+                .get_or_init(|| Mutex::new(HashSet::new()))
+                .lock()
+            {
+                set.insert(db_path.to_path_buf());
             }
         }
 
@@ -743,13 +744,24 @@ impl Cache {
         Ok(())
     }
 
-    /// Delete preserved entries with timestamps before the given date.
+    /// Delete preserved entries with timestamps before the given date, plus any
+    /// orphaned `source_files` rows that no longer back any cached entries.
     pub fn prune_before(&self, before: NaiveDate) -> crate::error::Result<usize> {
         let before_str = before.to_string();
-        let deleted = self.conn.execute(
+        let tx = self.conn.unchecked_transaction()?;
+        let deleted = tx.execute(
             "DELETE FROM usage_entries WHERE preserved = 1 AND timestamp < ?1",
             params![before_str],
         )?;
+        tx.execute(
+            "DELETE FROM source_files
+             WHERE preserved = 1
+               AND NOT EXISTS (
+                   SELECT 1 FROM usage_entries ue WHERE ue.source_file = source_files.source_file
+               )",
+            [],
+        )?;
+        tx.commit()?;
         Ok(deleted)
     }
 
@@ -767,29 +779,50 @@ impl Cache {
         })
     }
 
-    /// Persist pricing for preserved entries (`preserved = 1`) whose `cost_usd` is `NULL`,
+    /// Persist pricing for preserved entries (`preserved = 1`) whose `cost_usd` is `NULL`
+    /// or `0.0` (updating `0.0` placeholders only when computed catalog cost is positive),
     /// insulating historical spend from future pricing catalog shifts or drift.
     pub fn freeze_preserved_costs(
         &self,
         pricing: &crate::cost::PricingEngine,
     ) -> crate::error::Result<usize> {
         let sql = format!(
-            "SELECT {}, rowid FROM usage_entries WHERE preserved = 1 AND cost_usd IS NULL",
+            "SELECT {}, rowid FROM usage_entries WHERE preserved = 1 AND (cost_usd IS NULL OR cost_usd = 0.0)",
             Self::ENTRY_COLUMNS
         );
         let mut updates: Vec<(i64, f64)> = Vec::new();
+        let mut model_cache: std::collections::HashMap<String, Option<&crate::cost::ModelPricing>> =
+            std::collections::HashMap::new();
         {
             let mut stmt = self.conn.prepare(&sql)?;
-            let rows = stmt.query_map([], |row| {
-                let rec = Self::row_to_entry(row)?;
-                let rowid: i64 = row.get(13)?;
-                Ok((rowid, rec))
-            })?;
-            for row in rows {
-                let (rowid, rec) = row?;
-                if let Some(cost) = pricing.price_record(&rec) {
-                    updates.push((rowid, cost));
+            let mut rows = stmt.query([])?;
+            let mut skipped = 0usize;
+            while let Some(row) = rows.next()? {
+                let Ok(rec) = Self::row_to_entry(row) else {
+                    skipped += 1;
+                    continue;
+                };
+                let Ok(rowid) = row.get::<_, i64>(13) else {
+                    skipped += 1;
+                    continue;
+                };
+                let Some(model) = rec.model.as_deref().filter(|m| !m.trim().is_empty()) else {
+                    continue;
+                };
+                let model_pricing = *model_cache
+                    .entry(model.to_owned())
+                    .or_insert_with(|| pricing.resolve_model_pricing(model));
+                if let Some(p) = model_pricing {
+                    let cost = crate::cost::PricingEngine::compute_entry_cost(&rec, p);
+                    if rec.cost_usd.is_none() || cost > 0.0 {
+                        updates.push((rowid, cost));
+                    }
                 }
+            }
+            if skipped > 0 {
+                eprintln!(
+                    "[tokemon] Warning: skipped {skipped} corrupted rows while freezing preserved costs"
+                );
             }
         }
         if updates.is_empty() {
@@ -801,7 +834,7 @@ impl Cache {
         {
             let mut upd = tx.prepare_cached(
                 "UPDATE usage_entries SET cost_usd = ?1
-                 WHERE rowid = ?2 AND preserved = 1 AND cost_usd IS NULL",
+                 WHERE rowid = ?2 AND preserved = 1 AND (cost_usd IS NULL OR cost_usd = 0.0)",
             )?;
             for (rowid, cost) in updates {
                 frozen = frozen.saturating_add(upd.execute(params![cost, rowid])?);
@@ -811,25 +844,10 @@ impl Cache {
         Ok(frozen)
     }
 
-    fn plan_import_entries<'a>(
-        &self,
+    pub(crate) fn plan_import_entries_against<'a>(
+        existing_by_hash: &mut std::collections::HashMap<u64, Vec<Record>>,
         records: &'a [Record],
-    ) -> crate::error::Result<(Vec<&'a Record>, usize)> {
-        let mut existing_by_hash: std::collections::HashMap<u64, Vec<Record>> =
-            std::collections::HashMap::new();
-        {
-            let sql = format!("SELECT {} FROM usage_entries", Self::ENTRY_COLUMNS);
-            let mut stmt = self.conn.prepare(&sql)?;
-            let rows = stmt.query_map([], Self::row_to_entry)?;
-            for row in rows {
-                let rec = row?;
-                existing_by_hash
-                    .entry(rec.dedup_hash())
-                    .or_default()
-                    .push(rec);
-            }
-        }
-
+    ) -> (Vec<&'a Record>, usize) {
         let mut to_insert: Vec<&'a Record> = Vec::new();
         let mut skipped_duplicates = 0usize;
         for rec in records {
@@ -846,8 +864,44 @@ impl Cache {
             existing_by_hash.entry(hash).or_default().push(rec.clone());
             to_insert.push(rec);
         }
+        (to_insert, skipped_duplicates)
+    }
 
-        Ok((to_insert, skipped_duplicates))
+    fn plan_import_entries<'a>(
+        &self,
+        records: &'a [Record],
+    ) -> crate::error::Result<(Vec<&'a Record>, usize)> {
+        let mut existing_by_hash: std::collections::HashMap<u64, Vec<Record>> =
+            std::collections::HashMap::new();
+        {
+            let sql = format!("SELECT {} FROM usage_entries", Self::ENTRY_COLUMNS);
+            let mut stmt = self.conn.prepare(&sql)?;
+            let mut rows = stmt.query([])?;
+            let mut skipped = 0usize;
+            while let Some(row) = rows.next()? {
+                match Self::row_to_entry(row) {
+                    Ok(rec) => {
+                        existing_by_hash
+                            .entry(rec.dedup_hash())
+                            .or_default()
+                            .push(rec);
+                    }
+                    Err(_) => {
+                        skipped += 1;
+                    }
+                }
+            }
+            if skipped > 0 {
+                eprintln!(
+                    "[tokemon] Warning: skipped {skipped} corrupted cached rows during import planning"
+                );
+            }
+        }
+
+        Ok(Self::plan_import_entries_against(
+            &mut existing_by_hash,
+            records,
+        ))
     }
 
     /// Preview how many records from `records` would be imported vs skipped as duplicates.
@@ -917,7 +971,15 @@ impl Cache {
                 ])?;
             }
 
-            let provider = to_insert.first().map_or("", |e| &*e.provider);
+            let first_provider = to_insert.first().map_or("", |e| &*e.provider);
+            let single_provider = to_insert
+                .iter()
+                .all(|e| e.provider.as_ref() == first_provider);
+            let provider = if single_provider {
+                first_provider
+            } else {
+                "archive"
+            };
             tx.execute(
                 "INSERT OR REPLACE INTO source_files (source_file, provider, source_mtime, preserved)
                  VALUES (?1, ?2, ?3, 1)",
@@ -1096,15 +1158,19 @@ pub fn file_mtime_secs(path: &Path) -> Option<i64> {
 pub fn file_mtime_secs_for_db(path: &Path) -> Option<i64> {
     let base = file_mtime_secs(path)?;
 
-    // Only check WAL/SHM siblings for .db files
     let ext = path.extension().and_then(|e| e.to_str());
-    if ext != Some("db") {
+    let is_sqlite = ext.is_some_and(|e| {
+        e.eq_ignore_ascii_case("db")
+            || e.eq_ignore_ascii_case("vscdb")
+            || e.eq_ignore_ascii_case("sqlite")
+            || e.eq_ignore_ascii_case("sqlite3")
+    });
+    if !is_sqlite {
         return Some(base);
     }
 
-    let path_str = path.to_string_lossy();
-    let wal_mtime = file_mtime_secs(Path::new(&format!("{path_str}-wal"))).unwrap_or(0);
-    let shm_mtime = file_mtime_secs(Path::new(&format!("{path_str}-shm"))).unwrap_or(0);
+    let wal_mtime = file_mtime_secs(&paths::sqlite_sidecar_path(path, "-wal")).unwrap_or(0);
+    let shm_mtime = file_mtime_secs(&paths::sqlite_sidecar_path(path, "-shm")).unwrap_or(0);
 
     Some(base.max(wal_mtime).max(shm_mtime))
 }
@@ -1572,5 +1638,68 @@ mod tests {
                 unfrozen_preserved_entries: 0
             }
         );
+    }
+
+    #[test]
+    fn prune_before_cleans_orphaned_preserved_sources_and_freeze_updates_zero_cost() {
+        let cache = Cache::open_in_memory_for_test();
+        let mut old_rec = make_record("claude-code", "2026-01-10T10:00:00Z", Some("old-s"));
+        old_rec.model = Some("claude-sonnet-4-6".to_string());
+        old_rec.cost_usd = Some(0.0);
+
+        let mut new_rec = make_record("claude-code", "2026-03-10T10:00:00Z", Some("new-s"));
+        new_rec.model = Some("claude-sonnet-4-6".to_string());
+        new_rec.cost_usd = Some(0.0);
+
+        cache
+            .import_preserved_entries("archive:old.json:111111111111", &[old_rec])
+            .unwrap();
+        cache
+            .import_preserved_entries("archive:new.json:222222222222", &[new_rec])
+            .unwrap();
+
+        let pruned = cache
+            .prune_before(NaiveDate::from_ymd_opt(2026, 2, 1).unwrap())
+            .unwrap();
+        assert_eq!(pruned, 1);
+
+        let mtimes = cache.cached_file_mtimes().unwrap();
+        assert!(!mtimes.contains_key("archive:old.json:111111111111"));
+        assert!(mtimes.contains_key("archive:new.json:222222222222"));
+
+        let json = r#"{
+            "claude-sonnet-4-6": {
+                "input_cost_per_token": 0.000003,
+                "output_cost_per_token": 0.000015
+            }
+        }"#;
+        let engine = crate::cost::PricingEngine::parse_pricing_for_test(json).unwrap();
+        let frozen = cache.freeze_preserved_costs(&engine).unwrap();
+        assert_eq!(frozen, 1);
+        assert_eq!(
+            cache.preserved_stats().unwrap(),
+            PreservedStats {
+                preserved_entries: 1,
+                unfrozen_preserved_entries: 0
+            }
+        );
+        assert_eq!(cache.freeze_preserved_costs(&engine).unwrap(), 0);
+    }
+
+    #[test]
+    fn plan_import_entries_against_handles_empty_map_and_batch_duplicates() {
+        let mut map = std::collections::HashMap::new();
+        let r1 = make_record("codex", "2026-02-20T10:00:00Z", Some("s1"));
+        let r1_dup = r1.clone();
+        let r2 = make_record("codex", "2026-02-20T10:05:00Z", Some("s2"));
+        let batch = vec![r1, r1_dup, r2];
+
+        let (to_insert, skipped) = Cache::plan_import_entries_against(&mut map, &batch);
+        assert_eq!(to_insert.len(), 2);
+        assert_eq!(skipped, 1);
+
+        let (to_insert_again, skipped_again) = Cache::plan_import_entries_against(&mut map, &batch);
+        assert_eq!(to_insert_again.len(), 0);
+        assert_eq!(skipped_again, 3);
     }
 }

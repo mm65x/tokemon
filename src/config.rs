@@ -104,17 +104,6 @@ pub enum TimezoneMode {
     Iana(chrono_tz::Tz),
 }
 
-impl TimezoneMode {
-    /// Cycle to the next value (used by the TUI settings editor).
-    #[must_use]
-    pub fn next(self) -> Self {
-        match self {
-            Self::Utc => Self::Local,
-            Self::Local | Self::Iana(_) => Self::Utc,
-        }
-    }
-}
-
 impl std::fmt::Display for TimezoneMode {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -531,12 +520,28 @@ impl Config {
     fn validated(mut self) -> Self {
         let defaults = Self::default();
 
-        if !matches!(self.default_format.as_str(), "table" | "json") {
+        let normalized_fmt = self.default_format.trim().to_ascii_lowercase();
+        if matches!(normalized_fmt.as_str(), "table" | "json") {
+            self.default_format = normalized_fmt;
+        } else {
             eprintln!(
                 "[tokemon] Warning: invalid default_format '{}'; using '{}'",
                 self.default_format, defaults.default_format
             );
             self.default_format = defaults.default_format;
+        }
+
+        for (label, slot) in [
+            ("budget.daily", &mut self.budget.daily),
+            ("budget.weekly", &mut self.budget.weekly),
+            ("budget.monthly", &mut self.budget.monthly),
+        ] {
+            if let Some(limit) = *slot {
+                if !limit.is_finite() || limit <= 0.0 {
+                    eprintln!("[tokemon] Warning: invalid {label} ({limit}); ignoring limit");
+                    *slot = None;
+                }
+            }
         }
 
         // Clamp bucket sizes to sensible ranges
@@ -584,7 +589,7 @@ impl Config {
         let path = Self::config_path();
         let mut document = match fs::read_to_string(&path) {
             Ok(existing) => toml::from_str::<toml::Value>(&existing)
-                .unwrap_or_else(|_| toml::Value::Table(toml::map::Map::new())),
+                .map_err(|e| anyhow::anyhow!("failed to parse {}: {e}", path.display()))?,
             Err(error) if error.kind() == ErrorKind::NotFound => {
                 toml::Value::Table(toml::map::Map::new())
             }
@@ -592,6 +597,21 @@ impl Config {
         };
         let updated = toml::Value::try_from(self)?;
         merge_toml_tables(&mut document, updated);
+        if let Some(budget_table) = document
+            .as_table_mut()
+            .and_then(|t| t.get_mut("budget"))
+            .and_then(toml::Value::as_table_mut)
+        {
+            if self.budget.daily.is_none() {
+                budget_table.remove("daily");
+            }
+            if self.budget.weekly.is_none() {
+                budget_table.remove("weekly");
+            }
+            if self.budget.monthly.is_none() {
+                budget_table.remove("monthly");
+            }
+        }
         write_toml_atomic(&path, &document)
     }
 
@@ -721,10 +741,11 @@ impl Config {
                 toml::Value::String(self.default_command.to_string())
             }
             "default_format" => {
-                if !matches!(trimmed, "table" | "json") {
+                let normalized = trimmed.to_ascii_lowercase();
+                if !matches!(normalized.as_str(), "table" | "json") {
                     anyhow::bail!("default_format must be 'table' or 'json'");
                 }
-                self.default_format = trimmed.to_string();
+                self.default_format = normalized;
                 toml::Value::String(self.default_format.clone())
             }
             "breakdown" => set_bool_field(&mut self.breakdown, trimmed)?,
@@ -1006,17 +1027,20 @@ fn parse_optional_budget(raw: &str) -> anyhow::Result<Option<f64>> {
 }
 
 fn load_or_default_toml_doc(path: &Path) -> anyhow::Result<toml::Value> {
-    let mut document = match fs::read_to_string(path) {
-        Ok(existing) => toml::from_str::<toml::Value>(&existing)
-            .unwrap_or_else(|_| toml::Value::Table(toml::map::Map::new())),
+    let document = match fs::read_to_string(path) {
+        Ok(existing) => {
+            let parsed = toml::from_str::<toml::Value>(&existing)
+                .map_err(|e| anyhow::anyhow!("failed to parse {}: {e}", path.display()))?;
+            if !parsed.is_table() {
+                anyhow::bail!("expected top-level TOML table in {}", path.display());
+            }
+            parsed
+        }
         Err(error) if error.kind() == ErrorKind::NotFound => {
             toml::Value::try_from(Config::default())?
         }
         Err(error) => return Err(error.into()),
     };
-    if !document.is_table() {
-        document = toml::Value::Table(toml::map::Map::new());
-    }
     Ok(document)
 }
 
@@ -1038,29 +1062,14 @@ fn save_bento_to_path(path: &Path, bento: BentoConfig) -> anyhow::Result<()> {
 }
 
 fn write_toml_atomic(path: &Path, document: &toml::Value) -> anyhow::Result<()> {
-    if let Some(parent) = path.parent() {
-        paths::ensure_private_dir(parent)?;
-    }
     let content = toml::to_string_pretty(document)?;
     let header = "# Tokemon configuration\n\
                   # Location: ~/.config/tokemon/config.toml\n\
                   #\n\
                   # Changes here affect default behavior.\n\
                   # CLI flags always override config values.\n\n";
-    let temporary_path = path.with_extension(format!("toml.{}.tmp", std::process::id()));
-    fs::write(&temporary_path, format!("{header}{content}"))?;
-    let _ = paths::set_private_file_permissions(&temporary_path);
-    match fs::rename(&temporary_path, path) {
-        Ok(()) => {}
-        Err(error) if error.kind() == ErrorKind::AlreadyExists => {
-            fs::remove_file(path)?;
-            fs::rename(&temporary_path, path)?;
-        }
-        Err(error) => {
-            let _ = fs::remove_file(&temporary_path);
-            return Err(error.into());
-        }
-    }
+    let payload = format!("{header}{content}");
+    paths::write_file_atomic_private(path, payload.as_bytes(), true)?;
     Ok(())
 }
 
@@ -1378,5 +1387,48 @@ mod tests {
             "unset"
         );
         assert_eq!(cfg.budget.weekly, None);
+        let raw_after_unset = fs::read_to_string(&path).unwrap();
+        let doc_after_unset: toml::Value = toml::from_str(&raw_after_unset).unwrap();
+        assert!(doc_after_unset
+            .get("budget")
+            .and_then(|b| b.get("weekly"))
+            .is_none());
+    }
+
+    #[test]
+    fn malformed_config_save_fails_without_clobbering_and_validated_sanitizes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let bad_path = dir.path().join("bad_config.toml");
+        let malformed = "theme = [\n# broken toml\n";
+        fs::write(&bad_path, malformed).unwrap();
+
+        let mut cfg = Config::default();
+        assert!(cfg.set_key_at_path(&bad_path, "theme", "light").is_err());
+        assert_eq!(fs::read_to_string(&bad_path).unwrap(), malformed);
+
+        let mut dirty_cfg = Config {
+            default_format: "  JSON ".to_string(),
+            budget: BudgetConfig {
+                daily: Some(-10.0),
+                weekly: Some(f64::NAN),
+                monthly: Some(0.0),
+                workdays_only: true,
+            },
+            ..Config::default()
+        }
+        .validated();
+        assert_eq!(dirty_cfg.default_format, "json");
+        assert_eq!(dirty_cfg.budget.daily, None);
+        assert_eq!(dirty_cfg.budget.weekly, None);
+        assert_eq!(dirty_cfg.budget.monthly, None);
+        assert!(dirty_cfg.budget.workdays_only);
+
+        let valid_path = dir.path().join("valid.toml");
+        assert_eq!(
+            dirty_cfg
+                .set_key_at_path(&valid_path, "default_format", "TABLE")
+                .unwrap(),
+            "table"
+        );
     }
 }

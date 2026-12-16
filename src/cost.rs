@@ -396,11 +396,24 @@ impl PricingEngine {
     }
 
     /// Compute catalog/override USD cost for a single record without mutating it.
+    #[cfg(test)]
     #[must_use]
     pub fn price_record(&self, entry: &Record) -> Option<f64> {
         let model = entry.model.as_deref().filter(|m| !m.trim().is_empty())?;
         let pricing = self.find_pricing(model)?;
         Some(calculate_entry_cost(entry, pricing))
+    }
+
+    /// Resolve catalog/override pricing for `model` (exposed crate-internally for batch caching).
+    #[must_use]
+    pub(crate) fn resolve_model_pricing(&self, model: &str) -> Option<&ModelPricing> {
+        self.find_pricing(model)
+    }
+
+    /// Compute USD cost from an already-resolved [`ModelPricing`] entry.
+    #[must_use]
+    pub(crate) fn compute_entry_cost(entry: &Record, pricing: &ModelPricing) -> f64 {
+        calculate_entry_cost(entry, pricing)
     }
 
     #[cfg(test)]
@@ -421,11 +434,35 @@ impl PricingEngine {
             return None;
         }
         let pricing = self.find_pricing(model)?;
-        let input_rate = pricing.input_cost_per_token.unwrap_or(0.0);
-        let read_rate = pricing.cache_read_cost.unwrap_or(input_rate);
-        let write_rate = if is_1h {
+        let long_ctx = warm_tokens > LONG_CONTEXT_THRESHOLD_TOKENS;
+        let input_rate = if long_ctx {
             pricing
-                .cache_creation_1h_cost
+                .input_cost_per_token_above_200k
+                .or(pricing.input_cost_per_token)
+        } else {
+            pricing.input_cost_per_token
+        }
+        .unwrap_or(0.0);
+        let read_rate = if long_ctx {
+            pricing
+                .cache_read_cost_above_200k
+                .or(pricing.cache_read_cost)
+        } else {
+            pricing.cache_read_cost
+        }
+        .unwrap_or(input_rate);
+        let write_rate = if is_1h {
+            if long_ctx {
+                pricing
+                    .cache_creation_1h_cost_above_200k
+                    .or(pricing.cache_creation_1h_cost)
+            } else {
+                pricing.cache_creation_1h_cost
+            }
+            .unwrap_or(2.0 * input_rate)
+        } else if long_ctx {
+            pricing
+                .cache_creation_cost_above_200k
                 .or(pricing.cache_creation_cost)
                 .unwrap_or(input_rate)
         } else {
@@ -1593,5 +1630,31 @@ mod tests {
         };
         let priced = engine.price_record(&rec).expect("priced");
         assert!((priced - 0.006).abs() < 1e-9);
+    }
+
+    #[test]
+    fn estimate_cache_rebuild_cost_applies_long_context_and_1h_fallback() {
+        let json = r#"{
+            "anthropic/claude-sonnet-4-6": {
+                "input_cost_per_token": 0.000003,
+                "input_cost_per_token_above_200k_tokens": 0.000006,
+                "cache_read_input_token_cost": 0.0000003,
+                "cache_read_input_token_cost_above_200k_tokens": 0.0000006,
+                "cache_creation_input_token_cost": 0.00000375,
+                "cache_creation_input_token_cost_above_200k_tokens": 0.0000075
+            }
+        }"#;
+        let engine = PricingEngine::parse_pricing(json).unwrap();
+        // >200k 5m delta = 0.000_007_5 - 0.000_000_6 = 0.000_006_9/tok * 300_000 = $2.07
+        let five_min_long = engine
+            .estimate_cache_rebuild_cost("claude-sonnet-4-6", 300_000, false)
+            .expect("long-context 5m rebuild cost");
+        assert!((five_min_long - 2.07).abs() < 1e-6);
+
+        // >200k 1h falls back to 2x long-context input rate (0.000_012) - 0.000_000_6 = 0.000_011_4 * 300_000 = $3.42
+        let one_hour_long = engine
+            .estimate_cache_rebuild_cost("claude-sonnet-4-6", 300_000, true)
+            .expect("long-context 1h fallback cost");
+        assert!((one_hour_long - 3.42).abs() < 1e-6);
     }
 }

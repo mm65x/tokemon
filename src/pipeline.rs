@@ -192,6 +192,18 @@ fn parse_with_cache_inner(
 
     // If cache is fresh and no --refresh/--reparse flag, skip discovery entirely
     if !opts.refresh && !opts.reparse && !cache.should_rediscover(REDISCOVERY_INTERVAL_SECS) {
+        if !opts.no_cost {
+            if let Some(engine) = pricing.filter(|p| p.has_prices()) {
+                if cache
+                    .preserved_stats()
+                    .is_ok_and(|s| s.unfrozen_preserved_entries > 0)
+                {
+                    if let Err(e) = cache.freeze_preserved_costs(engine) {
+                        eprintln!("[tokemon] Warning: failed to freeze preserved costs: {e}");
+                    }
+                }
+            }
+        }
         let (mut entries, dedup_dropped) = if has_filters {
             cache.load_entries_filtered_with_stats(query_since, query_until, &opts.providers)?
         } else {
@@ -239,11 +251,11 @@ fn parse_with_cache_inner(
         if let Err(e) = cache.mark_preserved(&discovered_files) {
             eprintln!("[tokemon] Warning: failed to mark preserved entries: {e}");
         }
-        if !opts.no_cost {
-            if let Some(engine) = pricing.filter(|p| p.has_prices()) {
-                if let Err(e) = cache.freeze_preserved_costs(engine) {
-                    eprintln!("[tokemon] Warning: failed to freeze preserved costs: {e}");
-                }
+    }
+    if !opts.no_cost {
+        if let Some(engine) = pricing.filter(|p| p.has_prices()) {
+            if let Err(e) = cache.freeze_preserved_costs(engine) {
+                eprintln!("[tokemon] Warning: failed to freeze preserved costs: {e}");
             }
         }
     }

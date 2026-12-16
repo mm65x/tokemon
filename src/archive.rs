@@ -52,36 +52,14 @@ pub fn build_envelope(entries: Vec<Record>) -> anyhow::Result<ArchiveEnvelope> {
     })
 }
 
-/// Write an [`ArchiveEnvelope`] atomically with private (`0600` on Unix) permissions.
+/// Write an [`ArchiveEnvelope`] atomically with private (`0600` on Unix) file permissions
+/// without modifying the permissions of the destination directory.
 pub fn write_archive(path: &Path, entries: Vec<Record>) -> anyhow::Result<ArchiveEnvelope> {
     let envelope = build_envelope(entries)?;
-    let encoded = serde_json::to_string_pretty(&envelope)?;
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            paths::ensure_private_dir(parent)?;
-        }
-    }
-
-    let file_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("tokemon-archive.json");
-    let tmp_path = path.with_file_name(format!(".{file_name}.{}.tmp", std::process::id()));
-    fs::write(&tmp_path, format!("{encoded}\n"))?;
-    let _ = paths::set_private_file_permissions(&tmp_path);
-
-    match fs::rename(&tmp_path, path) {
-        Ok(()) => Ok(envelope),
-        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-            fs::remove_file(path)?;
-            fs::rename(&tmp_path, path)?;
-            Ok(envelope)
-        }
-        Err(err) => {
-            let _ = fs::remove_file(&tmp_path);
-            Err(err.into())
-        }
-    }
+    let mut encoded = serde_json::to_string_pretty(&envelope)?;
+    encoded.push('\n');
+    paths::write_file_atomic_private(path, encoded.as_bytes(), false)?;
+    Ok(envelope)
 }
 
 /// Read an archive from `path`, verifying schema version, count, and SHA-256 checksum.
@@ -265,5 +243,36 @@ mod tests {
         let second_preview = cache.preview_import_preserved(&filtered).unwrap();
         assert_eq!(second_preview.imported, 0);
         assert_eq!(second_preview.skipped_duplicates, 1);
+    }
+
+    #[test]
+    fn archive_export_preserves_shared_parent_permissions_and_overwrites() {
+        let dir = tempfile::tempdir().unwrap();
+        let shared = dir.path().join("shared_exports");
+        fs::create_dir_all(&shared).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&shared, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let archive_path = shared.join("out.tokemon.json");
+        let r1 = sample_record("claude-code", "2026-03-01T10:00:00Z", "m1", Some(0.01));
+        write_archive(&archive_path, vec![r1]).unwrap();
+        let r2 = sample_record("codex", "2026-03-02T10:00:00Z", "m2", Some(0.02));
+        write_archive(&archive_path, vec![r2]).unwrap();
+
+        let env = read_archive(&archive_path).unwrap();
+        assert_eq!(env.entries.len(), 1);
+        assert_eq!(env.entries[0].provider.as_ref(), "codex");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let parent_mode = fs::metadata(&shared).unwrap().permissions().mode() & 0o777;
+            assert_eq!(parent_mode, 0o755);
+            let file_mode = fs::metadata(&archive_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(file_mode, 0o600);
+        }
     }
 }

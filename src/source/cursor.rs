@@ -94,6 +94,11 @@ impl super::Source for CursorSource {
 
     fn watch_dirs(&self) -> Vec<PathBuf> {
         if let Some(ref dir) = self.override_dir {
+            if dir.is_file() {
+                return dir
+                    .parent()
+                    .map_or_else(Vec::new, |p| vec![p.to_path_buf()]);
+            }
             return vec![dir.clone()];
         }
         let candidates = [
@@ -217,7 +222,53 @@ fn is_usage_csv(path: &Path) -> bool {
 struct ComposerMeta {
     created_at: Option<DateTime<Utc>>,
     model: Option<String>,
-    raw_value: Option<Value>,
+    standalone: Option<Record>,
+}
+
+fn load_cursor_composer_meta(conn: &rusqlite::Connection) -> Result<HashMap<String, ComposerMeta>> {
+    let mut composers: HashMap<String, ComposerMeta> = HashMap::new();
+    let mut stmt =
+        conn.prepare("SELECT key, value FROM cursorDiskKV WHERE key LIKE 'composerData:%'")?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let Ok(key) = row.get::<_, String>(0) else {
+            continue;
+        };
+        let Some(composer_id) = key.strip_prefix("composerData:") else {
+            continue;
+        };
+        let Ok(raw_ref) = row.get_ref(1) else {
+            continue;
+        };
+        let Some(raw_json) = sqlite::value_ref_to_utf8_text(raw_ref) else {
+            continue;
+        };
+        let Ok(val) = serde_json::from_str::<Value>(&raw_json) else {
+            continue;
+        };
+        let created_at = extract_cursor_timestamp(&val);
+        let model = extract_cursor_model(&val);
+        let standalone = if looks_like_usage_line(&raw_json) {
+            record_from_cursor_json(
+                &val,
+                created_at,
+                model.as_deref(),
+                Some(format!("composerData:{composer_id}")),
+                (!composer_id.is_empty()).then(|| composer_id.to_owned()),
+            )
+        } else {
+            None
+        };
+        composers.insert(
+            composer_id.to_owned(),
+            ComposerMeta {
+                created_at,
+                model,
+                standalone,
+            },
+        );
+    }
+    Ok(composers)
 }
 
 fn parse_global_state_vscdb(path: &Path) -> Result<Vec<Record>> {
@@ -226,77 +277,57 @@ fn parse_global_state_vscdb(path: &Path) -> Result<Vec<Record>> {
         return Ok(Vec::new());
     }
 
-    let mut stmt = conn.prepare(
-        "SELECT key, value FROM cursorDiskKV
-         WHERE key LIKE 'composerData:%' OR key LIKE 'bubbleId:%'",
-    )?;
-
-    let mut composers: HashMap<String, ComposerMeta> = HashMap::new();
-    let mut bubbles: Vec<(String, String, Value)> = Vec::new();
-
-    let rows = stmt.query_map([], |row| {
-        let key = row.get::<_, String>(0)?;
-        let val_str = match row.get_ref(1)? {
-            rusqlite::types::ValueRef::Text(b) | rusqlite::types::ValueRef::Blob(b) => {
-                std::str::from_utf8(b).ok().map(str::to_owned)
-            }
-            _ => None,
-        };
-        Ok((key, val_str))
-    })?;
-
-    for row in rows.filter_map(std::result::Result::ok) {
-        let (key, Some(raw_json)) = row else {
-            continue;
-        };
-        let Ok(val) = serde_json::from_str::<Value>(&raw_json) else {
-            continue;
-        };
-        if let Some(composer_id) = key.strip_prefix("composerData:") {
-            let meta = ComposerMeta {
-                created_at: extract_cursor_timestamp(&val),
-                model: extract_cursor_model(&val),
-                raw_value: Some(val),
-            };
-            composers.insert(composer_id.to_owned(), meta);
-        } else if let Some(rest) = key.strip_prefix("bubbleId:") {
-            let composer_id = rest.split(':').next().unwrap_or_default().to_owned();
-            bubbles.push((key, composer_id, val));
-        }
-    }
+    let composers = load_cursor_composer_meta(&conn)?;
 
     let mut records = Vec::new();
     let mut composers_with_bubbles: HashSet<String> = HashSet::new();
-
-    for (key, composer_id, val) in bubbles {
-        let meta = composers.get(&composer_id);
-        let Some(rec) = record_from_cursor_json(
-            &val,
-            meta.and_then(|m| m.created_at),
-            meta.and_then(|m| m.model.as_deref()),
-            Some(key),
-            (!composer_id.is_empty()).then_some(composer_id.clone()),
-        ) else {
-            continue;
-        };
-        if !composer_id.is_empty() {
-            composers_with_bubbles.insert(composer_id);
+    {
+        let mut stmt =
+            conn.prepare("SELECT key, value FROM cursorDiskKV WHERE key LIKE 'bubbleId:%'")?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let Ok(key) = row.get::<_, String>(0) else {
+                continue;
+            };
+            let Some(rest) = key.strip_prefix("bubbleId:") else {
+                continue;
+            };
+            let Ok(raw_ref) = row.get_ref(1) else {
+                continue;
+            };
+            let Some(raw_json) = sqlite::value_ref_to_utf8_text(raw_ref) else {
+                continue;
+            };
+            if !looks_like_usage_line(&raw_json) {
+                continue;
+            }
+            let Ok(val) = serde_json::from_str::<Value>(&raw_json) else {
+                continue;
+            };
+            if is_non_assistant_role(&val) || val.get("type").and_then(Value::as_i64) == Some(1) {
+                continue;
+            }
+            let composer_id = rest.split(':').next().unwrap_or_default().to_owned();
+            let meta = composers.get(&composer_id);
+            let Some(rec) = record_from_cursor_json(
+                &val,
+                meta.and_then(|m| m.created_at),
+                meta.and_then(|m| m.model.as_deref()),
+                Some(key),
+                (!composer_id.is_empty()).then_some(composer_id.clone()),
+            ) else {
+                continue;
+            };
+            if !composer_id.is_empty() {
+                composers_with_bubbles.insert(composer_id);
+            }
+            records.push(rec);
         }
-        records.push(rec);
     }
 
     for (composer_id, meta) in composers {
-        if composers_with_bubbles.contains(&composer_id) {
-            continue;
-        }
-        if let Some(val) = meta.raw_value {
-            if let Some(rec) = record_from_cursor_json(
-                &val,
-                meta.created_at,
-                meta.model.as_deref(),
-                Some(format!("composerData:{composer_id}")),
-                (!composer_id.is_empty()).then_some(composer_id),
-            ) {
+        if !composers_with_bubbles.contains(&composer_id) {
+            if let Some(rec) = meta.standalone {
                 records.push(rec);
             }
         }
@@ -330,7 +361,7 @@ fn parse_chat_store_db(path: &Path) -> Result<Vec<Record>> {
 
     let mut stmt = conn.prepare("SELECT id, data FROM blobs")?;
     let rows = stmt.query_map([], |row| {
-        let id = row.get::<_, String>(0)?;
+        let id = sqlite::value_ref_to_string(row.get_ref(0)?).unwrap_or_default();
         let data = match row.get_ref(1)? {
             rusqlite::types::ValueRef::Blob(b) | rusqlite::types::ValueRef::Text(b) => b.to_vec(),
             _ => Vec::new(),
@@ -339,22 +370,32 @@ fn parse_chat_store_db(path: &Path) -> Result<Vec<Record>> {
     })?;
 
     let mut records = Vec::new();
-    for (blob_id, bytes) in rows.filter_map(std::result::Result::ok) {
-        if bytes.is_empty() {
+    let session_prefix = session_id.as_deref().unwrap_or("unknown");
+    for (row_idx, row) in rows.enumerate() {
+        let Ok((blob_id, bytes)) = row else {
+            continue;
+        };
+        if bytes.is_empty() || !has_usage_marker_bytes(&bytes) {
             continue;
         }
         let values = decode_blob_json_values(&bytes);
         let multi = values.len() > 1;
+        let has_blob_id = !blob_id.is_empty();
+        let base_id = if has_blob_id {
+            blob_id
+        } else {
+            format!("cursor-store:{session_prefix}:row-{row_idx}")
+        };
         for (idx, val) in values.into_iter().enumerate() {
-            let msg_id = if multi {
-                format!("{blob_id}:{idx}")
+            let scoped_id = if multi {
+                format!("{base_id}:{idx}")
             } else {
-                blob_id.clone()
+                base_id.clone()
             };
             collect_records_from_blob_value(
                 &val,
                 &meta,
-                &msg_id,
+                &scoped_id,
                 session_id.as_deref(),
                 &mut records,
             );
@@ -373,8 +414,8 @@ fn read_chat_store_meta(conn: &rusqlite::Connection) -> ChatStoreMeta {
     };
     let Ok(rows) = stmt.query_map([], |row| {
         Ok((
-            row.get::<_, String>(0)?,
-            sqlite::value_ref_to_string(row.get_ref(1)?),
+            sqlite::value_ref_to_string(row.get_ref(0)?).unwrap_or_default(),
+            sqlite::value_ref_to_utf8_text(row.get_ref(1)?),
         ))
     }) else {
         return ChatStoreMeta::default();
@@ -422,6 +463,40 @@ fn decode_hex_or_json(raw: &str) -> Option<Value> {
     serde_json::from_slice::<Value>(&decoded).ok()
 }
 
+fn has_usage_marker_bytes(bytes: &[u8]) -> bool {
+    const MARKERS: &[&[u8]] = &[
+        b"\"usage\"",
+        b"\"tokenCount\"",
+        b"\"tokenUsage\"",
+        b"\"tokens\"",
+        b"\"input_tokens\"",
+        b"\"inputTokens\"",
+        b"\"prompt_tokens\"",
+        b"\"promptTokens\"",
+        b"\"output_tokens\"",
+        b"\"outputTokens\"",
+        b"\"completion_tokens\"",
+        b"\"completionTokens\"",
+        b"\"cost_usd\"",
+        b"\"costUsd\"",
+        b"\"costUSD\"",
+    ];
+    MARKERS
+        .iter()
+        .any(|needle| bytes.windows(needle.len()).any(|w| w == *needle))
+}
+
+#[must_use]
+fn is_non_assistant_role(val: &Value) -> bool {
+    let Some(role) = sqlite::json_str(val, &["role"]) else {
+        return false;
+    };
+    !matches!(
+        role.to_ascii_lowercase().as_str(),
+        "assistant" | "model" | "ai"
+    )
+}
+
 fn decode_blob_json_values(bytes: &[u8]) -> Vec<Value> {
     if let Ok(val) = serde_json::from_slice::<Value>(bytes) {
         return match val {
@@ -429,12 +504,7 @@ fn decode_blob_json_values(bytes: &[u8]) -> Vec<Value> {
             other => vec![other],
         };
     }
-
-    let Ok(text) = std::str::from_utf8(bytes) else {
-        // Fallback: scan valid JSON objects following '{' inside binary framing
-        return scan_json_objects(bytes);
-    };
-    scan_json_objects(text.as_bytes())
+    scan_json_objects(bytes)
 }
 
 fn scan_json_objects(bytes: &[u8]) -> Vec<Value> {
@@ -457,18 +527,29 @@ fn scan_json_objects(bytes: &[u8]) -> Vec<Value> {
 fn collect_records_from_blob_value(
     val: &Value,
     meta: &ChatStoreMeta,
-    msg_id: &str,
+    scoped_id: &str,
     session_id: Option<&str>,
     out: &mut Vec<Record>,
 ) {
-    let inner = val.get("message").filter(|m| m.is_object()).unwrap_or(val);
+    let message_obj = val.get("message").filter(|m| m.is_object());
+    if let Some(inner) = message_obj {
+        if is_non_assistant_role(inner) {
+            return;
+        }
+    } else if is_non_assistant_role(val) {
+        return;
+    }
+
+    let inner = message_obj.unwrap_or(val);
     let ts = extract_cursor_timestamp(val)
         .or_else(|| extract_cursor_timestamp(inner))
         .or(meta.created_at);
-    let model_fallback = extract_cursor_model(val).or_else(|| meta.last_used_model.clone());
-    let resolved_msg_id = sqlite::json_str(inner, &["id", "messageId", "bubbleId"])
-        .or_else(|| sqlite::json_str(val, &["id", "messageId", "bubbleId"]))
-        .unwrap_or_else(|| msg_id.to_owned());
+    let model_fallback = extract_cursor_model(inner)
+        .or_else(|| extract_cursor_model(val))
+        .or_else(|| meta.last_used_model.clone());
+    let explicit_id = sqlite::json_str(inner, &["id", "messageId", "bubbleId"])
+        .or_else(|| sqlite::json_str(val, &["id", "messageId", "bubbleId"]));
+    let resolved_msg_id = explicit_id.unwrap_or_else(|| scoped_id.to_owned());
     let resolved_session = sqlite::json_str(val, &["sessionId", "agentId", "chatId"])
         .or_else(|| session_id.map(str::to_owned));
 
@@ -476,10 +557,20 @@ fn collect_records_from_blob_value(
         inner,
         ts,
         model_fallback.as_deref(),
-        Some(resolved_msg_id),
-        resolved_session,
+        Some(resolved_msg_id.clone()),
+        resolved_session.clone(),
     ) {
         out.push(rec);
+    } else if message_obj.is_some() {
+        if let Some(rec) = record_from_cursor_json(
+            val,
+            ts,
+            model_fallback.as_deref(),
+            Some(resolved_msg_id),
+            resolved_session,
+        ) {
+            out.push(rec);
+        }
     }
 }
 
@@ -505,20 +596,40 @@ fn parse_transcript_jsonl(path: &Path) -> Result<Vec<Record>> {
         let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
             continue;
         };
-        let payload = val.get("message").filter(|m| m.is_object()).unwrap_or(&val);
+        let message_obj = val.get("message").filter(|m| m.is_object());
+        let payload = message_obj.unwrap_or(&val);
+        if is_non_assistant_role(payload) {
+            continue;
+        }
         let ts = extract_cursor_timestamp(&val).or_else(|| extract_cursor_timestamp(payload));
-        let model_fallback = extract_cursor_model(&val);
-        let msg_id = sqlite::json_str(payload, &["id", "messageId", "uuid"])
-            .or_else(|| sqlite::json_str(&val, &["id", "messageId", "uuid"]))
-            .or_else(|| Some(format!("{}:{}", path.display(), idx + 1)));
+        let model_fallback = extract_cursor_model(payload).or_else(|| extract_cursor_model(&val));
         let session_id =
             sqlite::json_str(&val, &["sessionId", "session_id", "composerId", "chatId"])
                 .or_else(|| fallback_session.clone());
+        let msg_id = sqlite::json_str(payload, &["id", "messageId", "uuid"])
+            .or_else(|| sqlite::json_str(&val, &["id", "messageId", "uuid"]))
+            .or_else(|| {
+                Some(format!(
+                    "cursor-transcript:{}:{}",
+                    session_id.as_deref().unwrap_or("unknown"),
+                    idx + 1
+                ))
+            });
 
-        if let Some(rec) =
-            record_from_cursor_json(payload, ts, model_fallback.as_deref(), msg_id, session_id)
-        {
+        if let Some(rec) = record_from_cursor_json(
+            payload,
+            ts,
+            model_fallback.as_deref(),
+            msg_id.clone(),
+            session_id.clone(),
+        ) {
             records.push(rec);
+        } else if message_obj.is_some() {
+            if let Some(rec) =
+                record_from_cursor_json(&val, ts, model_fallback.as_deref(), msg_id, session_id)
+            {
+                records.push(rec);
+            }
         }
     }
     Ok(records)
@@ -526,12 +637,55 @@ fn parse_transcript_jsonl(path: &Path) -> Result<Vec<Record>> {
 
 #[must_use]
 fn looks_like_usage_line(line: &str) -> bool {
-    line.contains("usage")
-        || line.contains("tokenCount")
-        || line.contains("tokenUsage")
-        || line.contains("input_tokens")
-        || line.contains("inputTokens")
-        || line.contains("prompt_tokens")
+    [
+        "usage",
+        "tokenCount",
+        "tokenUsage",
+        "tokens",
+        "input_tokens",
+        "inputTokens",
+        "prompt_tokens",
+        "promptTokens",
+        "output_tokens",
+        "outputTokens",
+        "completion_tokens",
+        "completionTokens",
+        "cost_usd",
+        "costUsd",
+        "costUSD",
+    ]
+    .iter()
+    .any(|kw| line.contains(kw))
+}
+
+fn split_csv_row(line: &str) -> Vec<String> {
+    let mut fields = Vec::new();
+    let mut cur = String::new();
+    let mut in_quotes = false;
+    let mut chars = line.chars().peekable();
+    while let Some(c) = chars.next() {
+        if in_quotes {
+            if c == '"' {
+                if chars.peek() == Some(&'"') {
+                    cur.push('"');
+                    chars.next();
+                } else {
+                    in_quotes = false;
+                }
+            } else {
+                cur.push(c);
+            }
+        } else if c == '"' {
+            in_quotes = true;
+        } else if c == ',' {
+            fields.push(cur.trim().to_string());
+            cur.clear();
+        } else {
+            cur.push(c);
+        }
+    }
+    fields.push(cur.trim().to_string());
+    fields
 }
 
 fn parse_csv_file(path: &Path) -> Result<Vec<Record>> {
@@ -543,13 +697,17 @@ fn parse_csv_file(path: &Path) -> Result<Vec<Record>> {
         .skip(1) // Skip header row
         .filter_map(std::result::Result::ok)
         .filter_map(|line| {
-            let fields: Vec<&str> = line.split(',').collect();
+            let fields = split_csv_row(&line);
             if fields.len() < 5 {
                 return None;
             }
 
-            let timestamp = timestamp::parse_timestamp(fields[0].trim())?;
-            let model = fields[1].trim();
+            let timestamp = timestamp::parse_timestamp(fields[0].as_str())?;
+            let model = fields[1].as_str();
+            let cost_usd = fields[4]
+                .parse::<f64>()
+                .ok()
+                .filter(|c| c.is_finite() && *c >= 0.0);
 
             Some(Record {
                 timestamp,
@@ -559,13 +717,13 @@ fn parse_csv_file(path: &Path) -> Result<Vec<Record>> {
                 } else {
                     Some(model.to_string())
                 },
-                input_tokens: fields[2].trim().parse().unwrap_or(0),
-                output_tokens: fields[3].trim().parse().unwrap_or(0),
+                input_tokens: fields[2].parse().unwrap_or(0),
+                output_tokens: fields[3].parse().unwrap_or(0),
                 cache_read_tokens: 0,
                 cache_creation_tokens: 0,
                 cache_creation_1h_tokens: 0,
                 thinking_tokens: 0,
-                cost_usd: fields[4].trim().parse().ok(),
+                cost_usd,
                 message_id: None,
                 request_id: None,
                 session_id: None,
@@ -622,11 +780,11 @@ fn extract_cursor_timestamp(val: &Value) -> Option<DateTime<Utc>> {
 
 #[must_use]
 fn extract_cursor_model(val: &Value) -> Option<String> {
-    if let Some(m) = val
-        .get("modelInfo")
-        .or_else(|| val.get("modelConfig"))
-        .and_then(|obj| sqlite::json_str(obj, &["modelName", "model", "name", "id"]))
-    {
+    if let Some(m) = ["modelInfo", "modelConfig"].iter().find_map(|key| {
+        val.get(*key)
+            .filter(|v| v.is_object())
+            .and_then(|obj| sqlite::json_str(obj, &["modelName", "model", "name", "id"]))
+    }) {
         return Some(m);
     }
     if let Some(m) = val
@@ -829,6 +987,46 @@ mod tests {
         assert_eq!(csv_records.len(), 1);
         assert_eq!(csv_records[0].model.as_deref(), Some("gpt-4o"));
         assert_eq!(csv_records[0].cost_usd, Some(0.002));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn parses_quoted_csv_fields_and_skips_null_usage_and_user_roles() {
+        let root = temp_dir("csv_quotes_and_null_usage");
+        let transcript_dir = root.join("projects/proj-b/agent-transcripts");
+        let csv_dir = root.join("csv");
+        fs::create_dir_all(&transcript_dir).unwrap();
+        fs::create_dir_all(&csv_dir).unwrap();
+
+        let jsonl_path = transcript_dir.join("sess-null.jsonl");
+        fs::write(
+            &jsonl_path,
+            concat!(
+                "{\"message\":{\"role\":\"user\",\"usage\":{\"input_tokens\":999,\"output_tokens\":10}}}\n",
+                "{\"timestamp\":\"2026-03-11T09:00:00Z\",\"message\":{\"role\":\"assistant\",\"usage\":null},\"usage\":{\"inputTokens\":250,\"outputTokens\":60},\"model\":\"claude-opus-4-6\"}\n"
+            ),
+        )
+        .unwrap();
+
+        let csv_path = csv_dir.join("usage-quoted.csv");
+        fs::write(
+            &csv_path,
+            "Date,Model,Input Tokens,Output Tokens,Cost\n\"2026-03-11T10:00:00Z\",\"gpt-4o, custom\",120,30,0.004\n",
+        )
+        .unwrap();
+
+        let src = CursorSource::with_test_dirs(root.clone(), root.join("missing.vscdb"), csv_dir);
+        let jsonl_records = src.parse_file(&jsonl_path).unwrap();
+        assert_eq!(jsonl_records.len(), 1);
+        assert_eq!(jsonl_records[0].input_tokens, 250);
+        assert_eq!(jsonl_records[0].output_tokens, 60);
+
+        let csv_records = src.parse_file(&csv_path).unwrap();
+        assert_eq!(csv_records.len(), 1);
+        assert_eq!(csv_records[0].model.as_deref(), Some("gpt-4o, custom"));
+        assert_eq!(csv_records[0].input_tokens, 120);
+        assert_eq!(csv_records[0].cost_usd, Some(0.004));
 
         let _ = fs::remove_dir_all(&root);
     }

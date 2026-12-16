@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashMap};
 
-use chrono::{Datelike, Duration, NaiveDate, Timelike};
+use chrono::{DateTime, Datelike, Duration, NaiveDate, Utc};
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -123,7 +123,8 @@ struct BreakdownAccum {
 #[must_use]
 pub fn build_bento_data(
     scope_records: &[&Record],
-    all_window_records: &[Record],
+    client_range_records: &[Record],
+    window_records: &[Record],
     disabled_providers: &std::collections::BTreeSet<String>,
     pricing: Option<&PricingEngine>,
     tz: TimezoneMode,
@@ -132,6 +133,9 @@ pub fn build_bento_data(
     scope_until: Option<NaiveDate>,
     today: NaiveDate,
     no_cost: bool,
+    workdays_only: bool,
+    now: DateTime<Utc>,
+    suppress_projection: bool,
     scope_total_cost: f64,
     scope_total_tokens: u64,
     scope_total_requests: u64,
@@ -166,7 +170,7 @@ pub fn build_bento_data(
     // Breakdown by Client (all clients in active date range so dimmed ones stay clickable)
     // and by API Provider (active enabled scope records).
     let mut client_map: BTreeMap<String, BreakdownAccum> = BTreeMap::new();
-    for r in all_window_records {
+    for r in client_range_records {
         let d = timestamp::date_for(r.timestamp, tz);
         if d < scope_since || scope_until.is_some_and(|u| d > u) {
             continue;
@@ -264,7 +268,7 @@ pub fn build_bento_data(
     let mut weekday_tokens = 0_u64;
     let mut weekend_tokens = 0_u64;
 
-    for r in all_window_records {
+    for r in window_records {
         if disabled_providers.contains(r.provider.as_ref()) {
             continue;
         }
@@ -345,10 +349,10 @@ pub fn build_bento_data(
     let best_day_cost = daily_map.values().map(|d| d.0).fold(0.0_f64, f64::max);
     let best_day_tokens = daily_map.values().map(|d| d.1).max().unwrap_or(0);
 
-    let projected_scope_cost = if no_cost {
+    let projected_scope_cost = if no_cost || suppress_projection {
         None
     } else {
-        project_scope_spend(scope, scope_total_cost, today, tz)
+        project_scope_spend(scope, scope_total_cost, today, tz, now, workdays_only)
     };
 
     let insight_hint = compute_insight_hint(&token_mix, &clients, no_cost);
@@ -459,32 +463,29 @@ fn project_scope_spend(
     current_cost: f64,
     today: NaiveDate,
     tz: TimezoneMode,
+    now: DateTime<Utc>,
+    workdays_only: bool,
 ) -> Option<f64> {
     if current_cost <= 1e-9 {
         return None;
     }
-    let elapsed_frac = match scope {
-        Scope::Today => {
-            let now = chrono::Utc::now();
-            let (h, m) = timestamp::hour_minute_in(now, tz);
-            let secs = f64::from(h) * 3600.0 + f64::from(m) * 60.0 + f64::from(now.second());
-            secs / 86_400.0
-        }
+    let (start_date, end_date, use_workdays) = match scope {
+        Scope::Today => (today, today.succ_opt().unwrap_or(today), false),
         Scope::Week => {
-            let day_idx = f64::from(today.weekday().num_days_from_monday());
-            let now = chrono::Utc::now();
-            let (h, _) = timestamp::hour_minute_in(now, tz);
-            (day_idx + f64::from(h) / 24.0) / 7.0
+            let start = today - Duration::days(i64::from(today.weekday().num_days_from_monday()));
+            (start, start + Duration::days(7), workdays_only)
         }
         Scope::Month => {
-            let days_in_month = days_in_month(today.year(), today.month());
-            let now = chrono::Utc::now();
-            let (h, _) = timestamp::hour_minute_in(now, tz);
-            (f64::from(today.day().saturating_sub(1)) + f64::from(h) / 24.0)
-                / f64::from(days_in_month)
+            let start = NaiveDate::from_ymd_opt(today.year(), today.month(), 1).unwrap_or(today);
+            (
+                start,
+                next_month_start(today.year(), today.month()),
+                workdays_only,
+            )
         }
         Scope::AllTime => return None,
     };
+    let elapsed_frac = pacemaker::elapsed_fraction(start_date, end_date, tz, now, use_workdays);
     // Suppress noisy early-window projections before 8% elapsed.
     if elapsed_frac < 0.08 {
         return None;
@@ -492,17 +493,15 @@ fn project_scope_spend(
     Some(current_cost / elapsed_frac)
 }
 
-fn days_in_month(year: i32, month: u32) -> u32 {
+fn next_month_start(year: i32, month: u32) -> NaiveDate {
     let next = if month == 12 {
         NaiveDate::from_ymd_opt(year + 1, 1, 1)
     } else {
         NaiveDate::from_ymd_opt(year, month + 1, 1)
     };
-    let cur = NaiveDate::from_ymd_opt(year, month, 1);
-    match (cur, next) {
-        (Some(a), Some(b)) => (b - a).num_days().max(28) as u32,
-        _ => 30,
-    }
+    next.unwrap_or_else(|| {
+        NaiveDate::from_ymd_opt(year, month, 1).unwrap_or(NaiveDate::MIN) + Duration::days(30)
+    })
 }
 
 fn compute_insight_hint(mix: &TokenMixMetrics, clients: &[BreakdownItem], no_cost: bool) -> String {
@@ -940,7 +939,11 @@ pub(crate) fn breakdown_hit(area: Rect, app: &App, col: u16, row: u16) -> Option
     // Body rows: click a client/API row to toggle filtering by it
     let inner_top = area.y.saturating_add(1);
     let inner_bottom = area.y.saturating_add(area.height.saturating_sub(1));
-    if row >= inner_top && row < inner_bottom && col > area.x && col < area.x + area.width - 1 {
+    if row >= inner_top
+        && row < inner_bottom
+        && col > area.x
+        && col < area.x.saturating_add(area.width).saturating_sub(1)
+    {
         let idx = usize::from(row - inner_top);
         let items = active_breakdown_items(app);
         if let Some(item) = items.get(idx) {
@@ -965,6 +968,18 @@ fn breakdown_bar_color(idx: usize) -> Color {
 
 // ── Tile 3: Pace, Forecast & Insights ─────────────────────────────────────
 
+fn format_bento_burn_rate(rate: &pacemaker::BurnRate, no_cost: bool) -> String {
+    if !rate.is_active() {
+        return "idle".to_string();
+    }
+    if no_cost || rate.cost_per_hour <= 0.0 {
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let rounded_tpm = rate.tokens_per_min.max(0.0).round() as u64;
+        return format!("{}/m", format_tokens_short(rounded_tpm));
+    }
+    pacemaker::format_burn_rate(rate)
+}
+
 fn pace_live_line(app: &App) -> Line<'static> {
     let mut row1 = Vec::new();
     if app.burn_rate.is_active() {
@@ -976,13 +991,13 @@ fn pace_live_line(app: &App) -> Line<'static> {
                 .add_modifier(Modifier::BOLD),
         ));
         row1.push(Span::styled(
-            pacemaker::format_burn_rate(&app.burn_rate),
+            format_bento_burn_rate(&app.burn_rate, app.no_cost),
             theme::text_bold(),
         ));
     } else if app.today_active_pace.is_active() {
         row1.push(Span::styled("Pace ", theme::text_dim()));
         row1.push(Span::styled(
-            pacemaker::format_burn_rate(&app.today_active_pace),
+            format_bento_burn_rate(&app.today_active_pace, app.no_cost),
             theme::text(),
         ));
     } else {
@@ -1139,7 +1154,11 @@ fn render_pace_compact_strip(frame: &mut Frame, inner: Rect, app: &App) {
                     .add_modifier(Modifier::BOLD),
             ),
             Span::styled(
-                format!("{}/hr", format_cost(app.burn_rate.cost_per_hour)),
+                if app.no_cost || app.burn_rate.cost_per_hour <= 0.0 {
+                    format_bento_burn_rate(&app.burn_rate, true)
+                } else {
+                    format!("{}/hr", format_cost(app.burn_rate.cost_per_hour))
+                },
                 theme::text_bold(),
             ),
         ]
@@ -1600,7 +1619,7 @@ fn render_vertical_bars_with_selected(
             } else {
                 color
             };
-            let style = if ch == '·' || ch == ' ' {
+            let style = if ch == ' ' || (ch == '·' && selected_idx != Some(slot_idx)) {
                 Style::default().fg(theme::border_color()).bg(theme::bg())
             } else {
                 Style::default().fg(bar_color).bg(theme::bg())
@@ -1846,19 +1865,21 @@ fn mini_heatmap_grid(points: &[(NaiveDate, u64)], inner_width: u16) -> MiniHeatm
     let label_w = 4_usize;
     let max_weeks = usize::from(inner_width).saturating_sub(label_w) / 2;
     let weeks = max_weeks.clamp(4, 16);
-    let days_needed = weeks * 7;
-    let start_idx = points.len().saturating_sub(days_needed);
-    let slice = &points[start_idx..];
 
     let mut rows = vec![vec![None; weeks]; 7];
-    if let Some(&(first_date, _)) = slice.first() {
-        let first_wd = first_date.weekday().num_days_from_monday() as usize;
+    if let Some(&(last_date, _)) = points.last() {
+        let today_wd = last_date.weekday().num_days_from_monday() as usize;
+        let max_days = (weeks - 1) * 7 + today_wd + 1;
+        let slice = &points[points.len().saturating_sub(max_days)..];
+        let last_slot = (weeks - 1) * 7 + today_wd;
         for (i, &(cell_date, tok)) in slice.iter().enumerate() {
-            let offset = i + first_wd;
-            let w = offset / 7;
-            let d = offset % 7;
-            if w < weeks {
-                rows[d][w] = Some((cell_date, tok));
+            let rev = slice.len() - 1 - i;
+            if let Some(slot) = last_slot.checked_sub(rev) {
+                let w = slot / 7;
+                let d = slot % 7;
+                if w < weeks {
+                    rows[d][w] = Some((cell_date, tok));
+                }
             }
         }
     }
@@ -1867,9 +1888,22 @@ fn mini_heatmap_grid(points: &[(NaiveDate, u64)], inner_width: u16) -> MiniHeatm
 
 fn render_mini_heatmap(frame: &mut Frame, inner: Rect, app: &App) {
     let points = &app.bento.mini_heatmap;
-    let max_tok = points.iter().map(|&(_, t)| t).max().unwrap_or(0);
-    let active_days = points.iter().filter(|&&(_, t)| t > 0).count();
     let grid = mini_heatmap_grid(points, inner.width);
+    let max_tok = grid
+        .rows
+        .iter()
+        .flatten()
+        .flatten()
+        .map(|&(_, t)| t)
+        .max()
+        .unwrap_or(0);
+    let active_days = grid
+        .rows
+        .iter()
+        .flatten()
+        .flatten()
+        .filter(|&&(_, t)| t > 0)
+        .count();
     let selected_date = app
         .custom_range
         .as_ref()
@@ -2006,10 +2040,10 @@ pub(crate) fn bottom_right_hit(area: Rect, app: &App, col: u16, row: u16) -> Opt
         if (1..=10).contains(&rel) {
             return Some(BentoClick::SetBottomRightMode(BottomRightMode::Sessions));
         }
-        if (12..=21).contains(&rel) {
+        if (12..=20).contains(&rel) {
             return Some(BentoClick::SetBottomRightMode(BottomRightMode::Heatmap));
         }
-        if (23..=29).contains(&rel) {
+        if (22..=27).contains(&rel) {
             return Some(BentoClick::SetBottomRightMode(BottomRightMode::Rhythm24x7));
         }
         return None;
@@ -2507,8 +2541,10 @@ mod tests {
         ];
         let refs: Vec<&Record> = records.iter().collect();
         let today = NaiveDate::from_ymd_opt(2026, 7, 15).unwrap();
+        let now = today.and_hms_opt(15, 0, 0).unwrap().and_utc();
         let data = build_bento_data(
             &refs,
+            &records,
             &records,
             &BTreeSet::new(),
             None,
@@ -2517,6 +2553,9 @@ mod tests {
             today,
             Some(today),
             today,
+            false,
+            false,
+            now,
             false,
             8.0,
             19_400,
@@ -2713,5 +2752,66 @@ mod tests {
             bottom_right_hit(br, &app, 12, 3),
             Some(BentoClick::SelectDate(_))
         ));
+    }
+
+    #[test]
+    fn mini_heatmap_anchors_today_to_last_column_and_projection_respects_workdays_and_suppression()
+    {
+        let wed = NaiveDate::from_ymd_opt(2026, 7, 15).unwrap(); // Wednesday (weekday = 2)
+        let points: Vec<(NaiveDate, u64)> = (0..112)
+            .rev()
+            .map(|days_ago| {
+                let d = wed - Duration::days(days_ago);
+                let toks = if d == wed { 999_999 } else { 100 };
+                (d, toks)
+            })
+            .collect();
+        let grid = mini_heatmap_grid(&points, 36);
+        let wed_row = wed.weekday().num_days_from_monday() as usize;
+        assert_eq!(wed_row, 2);
+        assert_eq!(grid.rows[wed_row][grid.weeks - 1], Some((wed, 999_999)));
+        for future_row in (wed_row + 1)..7 {
+            assert_eq!(grid.rows[future_row][grid.weeks - 1], None);
+        }
+
+        let wed_noon = wed.and_hms_opt(12, 0, 0).unwrap().and_utc();
+        let proj_workdays =
+            project_scope_spend(Scope::Week, 50.0, wed, TimezoneMode::Utc, wed_noon, true)
+                .expect("workday weekly projection");
+        assert!((proj_workdays - 100.0).abs() < 1e-6);
+
+        let proj_all_days =
+            project_scope_spend(Scope::Week, 50.0, wed, TimezoneMode::Utc, wed_noon, false)
+                .expect("7-day weekly projection");
+        assert!((proj_all_days - 140.0).abs() < 1e-6);
+
+        let rec = make_record("claude-code", "claude-sonnet-4", 11, 50.0, 1_000);
+        let refs = [&rec];
+        let suppressed = build_bento_data(
+            &refs,
+            std::slice::from_ref(&rec),
+            std::slice::from_ref(&rec),
+            &BTreeSet::new(),
+            None,
+            TimezoneMode::Utc,
+            Scope::Week,
+            wed,
+            Some(wed),
+            wed,
+            false,
+            true,
+            wed_noon,
+            true,
+            50.0,
+            1_000,
+            1,
+            0,
+            500,
+            500,
+            0,
+            0,
+            0,
+        );
+        assert_eq!(suppressed.projected_scope_cost, None);
     }
 }

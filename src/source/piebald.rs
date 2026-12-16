@@ -68,13 +68,8 @@ impl PiebaldSource {
 
 #[must_use]
 fn default_db_path() -> PathBuf {
-    if cfg!(target_os = "macos") {
-        paths::home_dir().join("Library/Application Support/piebald/app.db")
-    } else if cfg!(target_os = "windows") {
-        directories::BaseDirs::new().map_or_else(
-            || paths::home_dir().join("AppData/Roaming/piebald/app.db"),
-            |d| d.data_dir().join("piebald/app.db"),
-        )
+    if cfg!(target_os = "macos") || cfg!(target_os = "windows") {
+        paths::app_support_dir().join("piebald/app.db")
     } else {
         paths::home_dir().join(".local/share/piebald/app.db")
     }
@@ -128,6 +123,7 @@ impl super::Source for PiebaldSource {
         if let Some(parent) = self.db_path.parent() {
             files.extend(super::discover::collect_by_ext(parent, "db"));
             files.extend(super::discover::collect_by_ext(parent, "sqlite"));
+            files.extend(super::discover::collect_by_ext(parent, "sqlite3"));
         }
         files.sort();
         files.dedup();
@@ -137,7 +133,7 @@ impl super::Source for PiebaldSource {
     fn parse_file(&self, path: &Path) -> Result<Vec<Record>> {
         let conn = sqlite::open_readonly(path)?;
         let mut records = Vec::new();
-        let mut seen_ids = HashSet::new();
+        let mut seen_keys: HashSet<(String, i64)> = HashSet::new();
 
         for table in CANDIDATE_TABLES {
             if !sqlite::table_exists(&conn, table) {
@@ -147,7 +143,7 @@ impl super::Source for PiebaldSource {
                 Ok(rows) => {
                     for rec in rows {
                         if let Some(ref id) = rec.message_id {
-                            if !seen_ids.insert(id.clone()) {
+                            if !seen_keys.insert((id.clone(), rec.timestamp.timestamp_millis())) {
                                 continue;
                             }
                         }
@@ -195,7 +191,10 @@ fn query_candidate_table(conn: &rusqlite::Connection, table: &str) -> Result<Vec
         return Ok(Vec::new());
     }
 
-    let sql = build_candidate_select_sql(&cols, table, json_col);
+    let has_rowid = conn
+        .prepare(&format!("SELECT rowid FROM \"{table}\" LIMIT 0"))
+        .is_ok();
+    let sql = build_candidate_select_sql(&cols, table, json_col, has_rowid);
     let mut stmt = conn.prepare(&sql)?;
     let rows = stmt.query_map([], row_to_piebald_record)?;
     Ok(rows.filter_map(std::result::Result::ok).flatten().collect())
@@ -249,7 +248,12 @@ fn pick_usage_col_exprs(cols: &HashSet<String>) -> [&'static str; 7] {
     ]
 }
 
-fn build_candidate_select_sql(cols: &HashSet<String>, table: &str, json_col: &str) -> String {
+fn build_candidate_select_sql(
+    cols: &HashSet<String>,
+    table: &str,
+    json_col: &str,
+    has_rowid: bool,
+) -> String {
     let ts_col = sqlite::pick_col(
         cols,
         &[
@@ -261,7 +265,12 @@ fn build_candidate_select_sql(cols: &HashSet<String>, table: &str, json_col: &st
         ],
         "NULL",
     );
-    let id_col = sqlite::pick_col(cols, &["message_id", "msg_id", "id"], "CAST(rowid AS TEXT)");
+    let id_default = if has_rowid {
+        "CAST(rowid AS TEXT)"
+    } else {
+        "NULL"
+    };
+    let id_col = sqlite::pick_col(cols, &["message_id", "msg_id", "id"], id_default);
     let req_col = sqlite::pick_col(cols, &["request_id", "req_id"], "NULL");
     let session_col = sqlite::pick_col(
         cols,
@@ -282,7 +291,7 @@ fn build_candidate_select_sql(cols: &HashSet<String>, table: &str, json_col: &st
         pick_usage_col_exprs(cols);
 
     let where_clause = if cols.contains("role") {
-        "WHERE (role IS NULL OR lower(role) = 'assistant')"
+        "WHERE (role IS NULL OR lower(role) IN ('assistant', 'model'))"
     } else {
         ""
     };
@@ -313,20 +322,13 @@ fn row_to_piebald_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<Option<Rec
     let prov_col = sqlite::value_ref_to_string(row.get_ref(5)?);
 
     let structured = sqlite::ExtractedUsage {
-        input_tokens: u64::try_from(row.get::<_, Option<i64>>(6)?.unwrap_or(0).max(0)).unwrap_or(0),
-        output_tokens: u64::try_from(row.get::<_, Option<i64>>(7)?.unwrap_or(0).max(0))
-            .unwrap_or(0),
-        cache_read_tokens: u64::try_from(row.get::<_, Option<i64>>(8)?.unwrap_or(0).max(0))
-            .unwrap_or(0),
-        cache_creation_tokens: u64::try_from(row.get::<_, Option<i64>>(9)?.unwrap_or(0).max(0))
-            .unwrap_or(0),
-        cache_creation_1h_tokens: u64::try_from(row.get::<_, Option<i64>>(10)?.unwrap_or(0).max(0))
-            .unwrap_or(0),
-        thinking_tokens: u64::try_from(row.get::<_, Option<i64>>(11)?.unwrap_or(0).max(0))
-            .unwrap_or(0),
-        cost_usd: row
-            .get::<_, Option<f64>>(12)?
-            .filter(|c| c.is_finite() && *c >= 0.0),
+        input_tokens: sqlite::value_ref_to_u64(row.get_ref(6)?),
+        output_tokens: sqlite::value_ref_to_u64(row.get_ref(7)?),
+        cache_read_tokens: sqlite::value_ref_to_u64(row.get_ref(8)?),
+        cache_creation_tokens: sqlite::value_ref_to_u64(row.get_ref(9)?),
+        cache_creation_1h_tokens: sqlite::value_ref_to_u64(row.get_ref(10)?),
+        thinking_tokens: sqlite::value_ref_to_u64(row.get_ref(11)?),
+        cost_usd: sqlite::value_ref_to_f64(row.get_ref(12)?),
     };
 
     let json_val = sqlite::value_ref_to_string(row.get_ref(13)?)
@@ -337,10 +339,30 @@ fn row_to_piebald_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<Option<Rec
         .map(sqlite::extract_usage_fields)
         .unwrap_or_default();
 
+    let nonzero_or = |primary: u64, fallback: u64| if primary > 0 { primary } else { fallback };
     let usage = if structured.has_signal() {
         sqlite::ExtractedUsage {
-            cost_usd: structured.cost_usd.or(from_json.cost_usd),
-            ..structured
+            input_tokens: nonzero_or(structured.input_tokens, from_json.input_tokens),
+            output_tokens: nonzero_or(structured.output_tokens, from_json.output_tokens),
+            cache_read_tokens: nonzero_or(
+                structured.cache_read_tokens,
+                from_json.cache_read_tokens,
+            ),
+            cache_creation_tokens: nonzero_or(
+                structured.cache_creation_tokens,
+                from_json.cache_creation_tokens,
+            ),
+            cache_creation_1h_tokens: nonzero_or(
+                structured.cache_creation_1h_tokens,
+                from_json.cache_creation_1h_tokens,
+            ),
+            thinking_tokens: nonzero_or(structured.thinking_tokens, from_json.thinking_tokens),
+            cost_usd: structured
+                .cost_usd
+                .filter(|&c| c > 0.0)
+                .or_else(|| from_json.cost_usd.filter(|&c| c > 0.0))
+                .or(structured.cost_usd)
+                .or(from_json.cost_usd),
         }
     } else {
         from_json
@@ -530,6 +552,44 @@ mod tests {
         assert_eq!(records[0].session_id.as_deref(), Some("chat-9"));
         assert_eq!(records[0].thinking_tokens, 40);
         assert_eq!(records[0].cost_usd, Some(0.025));
+
+        let _ = std::fs::remove_dir_all(db_path.parent().unwrap());
+    }
+
+    #[test]
+    fn parses_without_rowid_table_and_model_role() {
+        let db_path = temp_db("without_rowid");
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE messages (
+                id TEXT PRIMARY KEY,
+                session_id TEXT,
+                role TEXT,
+                created_at TEXT,
+                model TEXT,
+                input_tokens INTEGER,
+                output_tokens INTEGER
+             ) WITHOUT ROWID;",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO messages VALUES ('pm1', 'sess-wr', 'model', '2026-03-11T08:00:00Z', 'gemini-2.5-pro', 420, 90)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO messages VALUES ('pm2', 'sess-wr', 'system', '2026-03-11T08:01:00Z', 'gemini-2.5-pro', 100, 10)",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+
+        let src = PiebaldSource::with_db_path(db_path.clone());
+        let records = src.parse_file(&db_path).unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].message_id.as_deref(), Some("pm1"));
+        assert_eq!(records[0].model.as_deref(), Some("gemini-2.5-pro"));
+        assert_eq!(records[0].input_tokens, 420);
 
         let _ = std::fs::remove_dir_all(db_path.parent().unwrap());
     }

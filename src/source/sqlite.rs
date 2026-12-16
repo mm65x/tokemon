@@ -94,6 +94,63 @@ pub(super) fn value_ref_to_string(val: rusqlite::types::ValueRef<'_>) -> Option<
 }
 
 #[must_use]
+pub(super) fn value_ref_to_utf8_text(val: rusqlite::types::ValueRef<'_>) -> Option<String> {
+    match val {
+        rusqlite::types::ValueRef::Text(bytes) | rusqlite::types::ValueRef::Blob(bytes) => {
+            std::str::from_utf8(bytes)
+                .ok()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        }
+        rusqlite::types::ValueRef::Integer(i) => Some(i.to_string()),
+        rusqlite::types::ValueRef::Real(f) if f.is_finite() => Some(f.to_string()),
+        rusqlite::types::ValueRef::Null | rusqlite::types::ValueRef::Real(_) => None,
+    }
+}
+
+#[must_use]
+pub(super) fn value_ref_to_u64(val: rusqlite::types::ValueRef<'_>) -> u64 {
+    match val {
+        rusqlite::types::ValueRef::Integer(i) => u64::try_from(i.max(0)).unwrap_or(0),
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        rusqlite::types::ValueRef::Real(f) if f.is_finite() && f >= 0.0 => f.round() as u64,
+        rusqlite::types::ValueRef::Text(bytes) => std::str::from_utf8(bytes)
+            .ok()
+            .map(str::trim)
+            .and_then(|s| {
+                s.parse::<u64>().ok().or_else(|| {
+                    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                    s.parse::<f64>()
+                        .ok()
+                        .filter(|f| f.is_finite() && *f >= 0.0)
+                        .map(|f| f.round() as u64)
+                })
+            })
+            .unwrap_or(0),
+        _ => 0,
+    }
+}
+
+#[must_use]
+pub(super) fn value_ref_to_f64(val: rusqlite::types::ValueRef<'_>) -> Option<f64> {
+    match val {
+        rusqlite::types::ValueRef::Real(f) if f.is_finite() && f >= 0.0 => Some(f),
+        rusqlite::types::ValueRef::Integer(i) if i >= 0 =>
+        {
+            #[allow(clippy::cast_precision_loss)]
+            Some(i as f64)
+        }
+        rusqlite::types::ValueRef::Text(bytes) => std::str::from_utf8(bytes)
+            .ok()
+            .map(str::trim)
+            .and_then(|s| s.parse::<f64>().ok())
+            .filter(|f| f.is_finite() && *f >= 0.0),
+        _ => None,
+    }
+}
+
+#[must_use]
 pub(super) fn value_ref_to_timestamp(val: rusqlite::types::ValueRef<'_>) -> Option<DateTime<Utc>> {
     match val {
         rusqlite::types::ValueRef::Integer(n) => timestamp::parse_timestamp_numeric(n),
@@ -179,16 +236,22 @@ fn extract_cache_read(usage: &Value) -> (u64, bool) {
             "cachedTokens",
         ],
     );
-    let nested_cached = usage
-        .get("input_tokens_details")
-        .or_else(|| usage.get("prompt_tokens_details"))
-        .and_then(|d| json_u64(d, &["cached_tokens", "cachedTokens"]));
+    let nested_cached = ["input_tokens_details", "prompt_tokens_details"]
+        .iter()
+        .find_map(|key| {
+            usage
+                .get(*key)
+                .filter(|v| v.is_object())
+                .and_then(|d| json_u64(d, &["cached_tokens", "cachedTokens"]))
+        });
     match (explicit_cache_read, nested_cached) {
-        (Some(v), _) => (v, false),
-        (None, Some(v)) => (v, true),
-        (None, None) => (
+        (Some(v), _) if v > 0 => (v, false),
+        (_, Some(v)) if v > 0 => (v, explicit_cache_read.is_none()),
+        (Some(0), _) => (0, false),
+        _ => (
             usage
                 .get("cache")
+                .filter(|v| v.is_object())
                 .and_then(|c| json_u64(c, &["read"]))
                 .unwrap_or(0),
             false,
@@ -199,36 +262,93 @@ fn extract_cache_read(usage: &Value) -> (u64, bool) {
 /// Extract normalized token usage and cost from a JSON envelope or direct usage object.
 #[must_use]
 pub(super) fn extract_usage_fields(root: &Value) -> ExtractedUsage {
-    let usage = root
-        .get("usage")
-        .or_else(|| root.get("tokenCount"))
-        .or_else(|| root.get("tokenUsage"))
-        .or_else(|| root.get("tokens"))
-        .filter(|v| v.is_object())
-        .unwrap_or(root);
+    for container_key in ["usage", "tokenCount", "tokenUsage", "tokens"] {
+        if let Some(obj) = root.get(container_key).filter(|v| v.is_object()) {
+            let parsed = extract_usage_from_obj(obj, root, true);
+            if parsed.has_signal() {
+                return parsed;
+            }
+        }
+    }
+    extract_usage_from_obj(root, root, false)
+}
 
-    let raw_input = json_u64(
-        usage,
-        &[
-            "input_tokens",
-            "inputTokens",
-            "prompt_tokens",
-            "promptTokens",
-            "input",
-        ],
-    )
-    .unwrap_or(0);
-    let output = json_u64(
-        usage,
-        &[
-            "output_tokens",
-            "outputTokens",
-            "completion_tokens",
-            "completionTokens",
-            "output",
-        ],
-    )
-    .unwrap_or(0);
+const INPUT_KEYS_SHORT: &[&str] = &[
+    "input_tokens",
+    "inputTokens",
+    "prompt_tokens",
+    "promptTokens",
+    "input",
+];
+const INPUT_KEYS_STRICT: &[&str] = &[
+    "input_tokens",
+    "inputTokens",
+    "prompt_tokens",
+    "promptTokens",
+];
+const OUTPUT_KEYS_SHORT: &[&str] = &[
+    "output_tokens",
+    "outputTokens",
+    "completion_tokens",
+    "completionTokens",
+    "output",
+];
+const OUTPUT_KEYS_STRICT: &[&str] = &[
+    "output_tokens",
+    "outputTokens",
+    "completion_tokens",
+    "completionTokens",
+];
+const THINKING_KEYS_SHORT: &[&str] = &[
+    "thinking_tokens",
+    "thinkingTokens",
+    "reasoning_tokens",
+    "reasoningTokens",
+    "reasoning",
+];
+const THINKING_KEYS_STRICT: &[&str] = &[
+    "thinking_tokens",
+    "thinkingTokens",
+    "reasoning_tokens",
+    "reasoningTokens",
+];
+const COST_KEYS_SHORT: &[&str] = &[
+    "cost_usd",
+    "costUsd",
+    "costUSD",
+    "total_cost_usd",
+    "totalCostUsd",
+    "total_cost",
+    "cost",
+];
+const COST_KEYS_STRICT: &[&str] = &[
+    "cost_usd",
+    "costUsd",
+    "costUSD",
+    "total_cost_usd",
+    "totalCostUsd",
+    "total_cost",
+];
+
+fn extract_usage_from_obj(usage: &Value, root: &Value, allow_short_keys: bool) -> ExtractedUsage {
+    let (input_keys, output_keys, thinking_keys, cost_keys) = if allow_short_keys {
+        (
+            INPUT_KEYS_SHORT,
+            OUTPUT_KEYS_SHORT,
+            THINKING_KEYS_SHORT,
+            COST_KEYS_SHORT,
+        )
+    } else {
+        (
+            INPUT_KEYS_STRICT,
+            OUTPUT_KEYS_STRICT,
+            THINKING_KEYS_STRICT,
+            COST_KEYS_STRICT,
+        )
+    };
+
+    let raw_input = json_u64(usage, input_keys).unwrap_or(0);
+    let output = json_u64(usage, output_keys).unwrap_or(0);
 
     let (cache_read, subtracted_from_input) = extract_cache_read(usage);
     let input = if subtracted_from_input {
@@ -253,6 +373,7 @@ pub(super) fn extract_usage_fields(root: &Value) -> ExtractedUsage {
     .or_else(|| {
         usage
             .get("cache")
+            .filter(|v| v.is_object())
             .and_then(|c| json_u64(c, &["write", "creation"]))
     })
     .unwrap_or(0);
@@ -261,38 +382,25 @@ pub(super) fn extract_usage_fields(root: &Value) -> ExtractedUsage {
         .or_else(|| {
             usage
                 .get("cache_creation")
+                .filter(|v| v.is_object())
                 .and_then(|c| json_u64(c, &["ephemeral_1h_input_tokens"]))
         })
         .unwrap_or(0);
 
-    let thinking = json_u64(
-        usage,
-        &[
-            "thinking_tokens",
-            "thinkingTokens",
-            "reasoning_tokens",
-            "reasoningTokens",
-            "reasoning",
-        ],
-    )
-    .or_else(|| {
-        usage
-            .get("output_tokens_details")
-            .or_else(|| usage.get("completion_tokens_details"))
-            .and_then(|d| json_u64(d, &["reasoning_tokens", "reasoningTokens"]))
-    })
-    .unwrap_or(0);
+    let thinking = json_u64(usage, thinking_keys)
+        .or_else(|| {
+            ["output_tokens_details", "completion_tokens_details"]
+                .iter()
+                .find_map(|key| {
+                    usage
+                        .get(*key)
+                        .filter(|v| v.is_object())
+                        .and_then(|d| json_u64(d, &["reasoning_tokens", "reasoningTokens"]))
+                })
+        })
+        .unwrap_or(0);
 
-    let cost_keys = [
-        "cost_usd",
-        "costUsd",
-        "costUSD",
-        "total_cost_usd",
-        "totalCostUsd",
-        "total_cost",
-        "cost",
-    ];
-    let cost_usd = json_f64(usage, &cost_keys).or_else(|| json_f64(root, &cost_keys));
+    let cost_usd = json_f64(usage, cost_keys).or_else(|| json_f64(root, cost_keys));
 
     ExtractedUsage {
         input_tokens: input,

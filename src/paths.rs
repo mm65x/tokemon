@@ -82,8 +82,75 @@ pub fn config_dir() -> PathBuf {
     resolve_config_dir(env_config.as_deref(), env_home.as_deref())
 }
 
+/// Return `path` with `suffix` appended cleanly at the `OsString` level (e.g. `usage.db-wal`).
 #[must_use]
-fn app_support_dir() -> PathBuf {
+pub(crate) fn sqlite_sidecar_path(path: &std::path::Path, suffix: &str) -> PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(suffix);
+    PathBuf::from(os)
+}
+
+/// Atomically write `bytes` to `path` with `0600` Unix permissions on the target file.
+///
+/// When `harden_parent_dir` is `true`, creates parent directories with `0700` permissions
+/// (for tokemon-owned config/cache directories). When `false`, creates missing parents
+/// with default permissions without mutating existing parent directory permissions.
+pub(crate) fn write_file_atomic_private(
+    path: &std::path::Path,
+    bytes: &[u8],
+    harden_parent_dir: bool,
+) -> std::io::Result<()> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            if harden_parent_dir {
+                ensure_private_dir(parent)?;
+            } else {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+    }
+
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("tokemon.tmp");
+    let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = path.with_file_name(format!(".{file_name}.{}.{seq}.tmp", std::process::id()));
+
+    std::fs::write(&tmp_path, bytes)?;
+    let _ = set_private_file_permissions(&tmp_path);
+
+    match std::fs::rename(&tmp_path, path) {
+        Ok(()) => Ok(()),
+        Err(err)
+            if matches!(
+                err.kind(),
+                std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::PermissionDenied
+            ) && path.exists() =>
+        {
+            if let Err(rm_err) = std::fs::remove_file(path) {
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(rm_err);
+            }
+            if let Err(rename_err) = std::fs::rename(&tmp_path, path) {
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(rename_err);
+            }
+            Ok(())
+        }
+        Err(err) => {
+            let _ = std::fs::remove_file(&tmp_path);
+            Err(err)
+        }
+    }
+}
+
+#[must_use]
+pub(crate) fn app_support_dir() -> PathBuf {
     if cfg!(target_os = "macos") {
         home_dir().join("Library/Application Support")
     } else if cfg!(target_os = "linux") {

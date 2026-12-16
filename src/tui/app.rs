@@ -809,6 +809,9 @@ impl App {
         }
         app.try_refresh_all_time_base("History unavailable");
         app.reload_from_cache();
+        if app.inline_profile_mode == InlineProfileMode::Shown {
+            app.recompute_activity_profile();
+        }
         app
     }
 
@@ -827,6 +830,9 @@ impl App {
         app.rebuild_sample_records();
         app.recompute_cards();
         app.recompute_detail();
+        if app.inline_profile_mode == InlineProfileMode::Shown {
+            app.recompute_activity_profile();
+        }
         app.initial_load_done = true;
         app.prev_models = app.detail_models.clone();
         app
@@ -868,7 +874,10 @@ impl App {
     /// client/text filters don't shift tiles vertically underneath the pointer.
     #[must_use]
     pub(crate) fn layout_table_row_hint(&self) -> usize {
-        if self.applied_filter.is_empty() && self.disabled_providers.is_empty() {
+        if self.applied_filter.is_empty()
+            && self.disabled_providers.is_empty()
+            && self.custom_range.is_none()
+        {
             self.selectable_row_count()
         } else {
             self.unfiltered_table_rows.max(self.selectable_row_count())
@@ -909,75 +918,7 @@ impl App {
                 self.dirty |= changed;
                 changed
             }
-            Event::Tick => {
-                // Background polling runs in `watcher`; on Tick we check whether a
-                // calendar day rollover or another writer changed `PRAGMA data_version`.
-                let today = timestamp::today_in(self.config.timezone);
-                let day_rolled_over = self.check_day_rollover(today);
-                let mut base_recovered = false;
-
-                if day_rolled_over {
-                    self.invalidate_visual_bases();
-                    if self.cache_enabled && !self.sample_mode {
-                        self.try_refresh_all_time_base("History unavailable");
-                    }
-                } else if self.all_time_base_dirty && self.cache_enabled && !self.sample_mode {
-                    self.try_refresh_all_time_base("History unavailable");
-                    base_recovered = !self.all_time_base_dirty;
-                }
-
-                if self.cache_enabled
-                    && !self.sample_mode
-                    && (day_rolled_over || self.check_cache_data_version_changed())
-                {
-                    let data_changed = self.reload_from_cache();
-                    if data_changed || day_rolled_over {
-                        self.refresh_active_visual();
-                    }
-                    self.dirty |= data_changed || day_rolled_over;
-                } else if day_rolled_over || base_recovered {
-                    self.recompute_cards();
-                    self.recompute_detail();
-                    self.refresh_active_visual();
-                    self.dirty = true;
-                } else {
-                    let (next_rate, next_pace, next_active_sessions, next_warmth) =
-                        self.compute_live_pacemaker();
-                    if next_rate != self.burn_rate
-                        || next_pace != self.today_active_pace
-                        || next_active_sessions != self.active_session_count
-                        || next_warmth != self.cache_warmth
-                    {
-                        self.burn_rate = next_rate;
-                        self.today_active_pace = next_pace;
-                        self.active_session_count = next_active_sessions;
-                        self.cache_warmth = next_warmth;
-                        self.dirty = true;
-                    }
-                }
-                // Expire old warnings
-                if let Some((_, t)) = &self.last_warning {
-                    if t.elapsed().as_secs_f64() >= WARNING_DISPLAY_SECS {
-                        self.last_warning = None;
-                        self.dirty = true;
-                    }
-                }
-                // Expire old notices
-                if let Some((_, t)) = &self.last_notice {
-                    if t.elapsed().as_secs_f64() >= WARNING_DISPLAY_SECS {
-                        self.last_notice = None;
-                        self.dirty = true;
-                    }
-                }
-                // Expire settings flash message
-                if self.settings_state.flash_message.is_some() {
-                    self.settings_state.expire_flash();
-                    if self.settings_state.flash_message.is_none() {
-                        self.dirty = true;
-                    }
-                }
-                self.dirty
-            }
+            Event::Tick => self.handle_tick(),
             Event::DataChanged => {
                 if self.sample_mode {
                     return false;
@@ -1002,6 +943,84 @@ impl App {
                 true
             }
         }
+    }
+
+    fn handle_tick(&mut self) -> bool {
+        // Background polling runs in `watcher`; on Tick we check whether a
+        // calendar day rollover or another writer changed `PRAGMA data_version`.
+        let today = timestamp::today_in(self.config.timezone);
+        let day_rolled_over = self.check_day_rollover(today);
+        let mut base_recovered = false;
+        let had_inline_profile =
+            self.activity_profile.is_some() || self.inline_profile_mode == InlineProfileMode::Shown;
+
+        if day_rolled_over {
+            self.invalidate_visual_bases();
+            if self.cache_enabled && !self.sample_mode {
+                self.try_refresh_all_time_base("History unavailable");
+            }
+        } else if self.all_time_base_dirty && self.cache_enabled && !self.sample_mode {
+            self.try_refresh_all_time_base("History unavailable");
+            base_recovered = !self.all_time_base_dirty;
+        }
+
+        if self.cache_enabled
+            && !self.sample_mode
+            && (day_rolled_over || self.check_cache_data_version_changed())
+        {
+            let data_changed = self.reload_from_cache();
+            if data_changed || day_rolled_over {
+                self.refresh_active_visual();
+            }
+            self.dirty |= data_changed || day_rolled_over;
+        } else if day_rolled_over || base_recovered {
+            self.recompute_cards();
+            self.recompute_detail();
+            self.refresh_active_visual();
+            self.dirty = true;
+        } else {
+            let (next_rate, next_pace, next_active_sessions, next_warmth) =
+                self.compute_live_pacemaker();
+            if next_rate != self.burn_rate
+                || next_pace != self.today_active_pace
+                || next_active_sessions != self.active_session_count
+                || next_warmth != self.cache_warmth
+            {
+                self.burn_rate = next_rate;
+                self.today_active_pace = next_pace;
+                self.active_session_count = next_active_sessions;
+                self.cache_warmth = next_warmth;
+                self.dirty = true;
+            }
+        }
+        if had_inline_profile
+            && self.fullscreen == FullscreenView::None
+            && self.activity_profile.is_none()
+        {
+            self.recompute_activity_profile();
+        }
+        // Expire old warnings
+        if let Some((_, t)) = &self.last_warning {
+            if t.elapsed().as_secs_f64() >= WARNING_DISPLAY_SECS {
+                self.last_warning = None;
+                self.dirty = true;
+            }
+        }
+        // Expire old notices
+        if let Some((_, t)) = &self.last_notice {
+            if t.elapsed().as_secs_f64() >= WARNING_DISPLAY_SECS {
+                self.last_notice = None;
+                self.dirty = true;
+            }
+        }
+        // Expire settings flash message
+        if self.settings_state.flash_message.is_some() {
+            self.settings_state.expire_flash();
+            if self.settings_state.flash_message.is_none() {
+                self.dirty = true;
+            }
+        }
+        self.dirty
     }
 
     fn handle_mouse(&mut self, mouse: MouseEvent, terminal_area: Rect) -> bool {
@@ -1370,12 +1389,13 @@ impl App {
             KeyCode::Char('3') => self.cycle_bottom_right_mode(),
             KeyCode::Char('z') => {
                 self.bento_enabled = !self.bento_enabled;
-                self.persist_bento_prefs();
-                self.set_notice(if self.bento_enabled {
-                    "Multi-tile dashboard enabled".to_string()
-                } else {
-                    "Zen mode (single pane)".to_string()
-                });
+                if self.persist_bento_prefs() {
+                    self.set_notice(if self.bento_enabled {
+                        "Multi-tile dashboard enabled".to_string()
+                    } else {
+                        "Zen mode (single pane)".to_string()
+                    });
+                }
                 true
             }
             KeyCode::Char('j') | KeyCode::Down => self.move_selection_down(),
@@ -1424,7 +1444,7 @@ impl App {
         true
     }
 
-    fn persist_bento_prefs(&mut self) {
+    fn persist_bento_prefs(&mut self) -> bool {
         self.config.bento = crate::config::BentoConfig {
             enabled: self.bento_enabled,
             inline_profile: self.inline_profile_mode,
@@ -1435,8 +1455,10 @@ impl App {
         if self.persist_config {
             if let Err(err) = Config::save_bento(self.config.bento) {
                 self.set_warning(format!("Saved layout failed: {err}"));
+                return false;
             }
         }
+        true
     }
 
     fn cycle_breakdown_mode(&mut self) -> bool {
@@ -1444,11 +1466,12 @@ impl App {
             BreakdownMode::Clients => BreakdownMode::ApiProviders,
             BreakdownMode::ApiProviders => BreakdownMode::Clients,
         };
-        self.persist_bento_prefs();
-        self.set_notice(match self.breakdown_mode {
-            BreakdownMode::Clients => "Tile [1]: Clients breakdown".to_string(),
-            BreakdownMode::ApiProviders => "Tile [1]: APIs breakdown".to_string(),
-        });
+        if self.persist_bento_prefs() {
+            self.set_notice(match self.breakdown_mode {
+                BreakdownMode::Clients => "Tile [1]: Clients breakdown".to_string(),
+                BreakdownMode::ApiProviders => "Tile [1]: APIs breakdown".to_string(),
+            });
+        }
         true
     }
 
@@ -1457,11 +1480,12 @@ impl App {
             VelocityMode::Today => VelocityMode::Daily14d,
             VelocityMode::Daily14d => VelocityMode::Today,
         };
-        self.persist_bento_prefs();
-        self.set_notice(match self.velocity_mode {
-            VelocityMode::Today => "Tile [2]: Today hourly".to_string(),
-            VelocityMode::Daily14d => "Tile [2]: 14d Trend".to_string(),
-        });
+        if self.persist_bento_prefs() {
+            self.set_notice(match self.velocity_mode {
+                VelocityMode::Today => "Tile [2]: Today hourly".to_string(),
+                VelocityMode::Daily14d => "Tile [2]: 14d Trend".to_string(),
+            });
+        }
         true
     }
 
@@ -1471,12 +1495,13 @@ impl App {
             BottomRightMode::Heatmap => BottomRightMode::Rhythm24x7,
             BottomRightMode::Rhythm24x7 => BottomRightMode::Sessions,
         };
-        self.persist_bento_prefs();
-        self.set_notice(match self.bottom_right_mode {
-            BottomRightMode::Sessions => "Tile [3]: Top sessions".to_string(),
-            BottomRightMode::Heatmap => "Tile [3]: Mini heatmap".to_string(),
-            BottomRightMode::Rhythm24x7 => "Tile [3]: 24×7 rhythm".to_string(),
-        });
+        if self.persist_bento_prefs() {
+            self.set_notice(match self.bottom_right_mode {
+                BottomRightMode::Sessions => "Tile [3]: Top sessions".to_string(),
+                BottomRightMode::Heatmap => "Tile [3]: Mini heatmap".to_string(),
+                BottomRightMode::Rhythm24x7 => "Tile [3]: 24×7 rhythm".to_string(),
+            });
+        }
         true
     }
 
@@ -1511,17 +1536,22 @@ impl App {
                 .is_some();
             if currently_visible {
                 self.inline_profile_mode = InlineProfileMode::Hidden;
-                self.persist_bento_prefs();
-                self.set_notice("Inline profile hidden (i to show · I for fullscreen)".to_string());
+                if self.persist_bento_prefs() {
+                    self.set_notice(
+                        "Inline profile hidden (i to show · I for fullscreen)".to_string(),
+                    );
+                }
             } else {
                 self.inline_profile_mode = InlineProfileMode::Shown;
-                self.persist_bento_prefs();
+                let saved = self.persist_bento_prefs();
                 if self.activity_profile.is_none() {
                     self.recompute_activity_profile();
                 }
-                self.set_notice(
-                    "Inline 24×7 profile shown (i to hide · I for fullscreen)".to_string(),
-                );
+                if saved {
+                    self.set_notice(
+                        "Inline 24×7 profile shown (i to hide · I for fullscreen)".to_string(),
+                    );
+                }
             }
             true
         } else {
@@ -1587,7 +1617,7 @@ impl App {
                     false
                 } else {
                     self.breakdown_mode = mode;
-                    self.persist_bento_prefs();
+                    let _ = self.persist_bento_prefs();
                     true
                 }
             }
@@ -1612,7 +1642,7 @@ impl App {
                     false
                 } else {
                     self.velocity_mode = mode;
-                    self.persist_bento_prefs();
+                    let _ = self.persist_bento_prefs();
                     true
                 }
             }
@@ -1621,7 +1651,7 @@ impl App {
                     false
                 } else {
                     self.bottom_right_mode = mode;
-                    self.persist_bento_prefs();
+                    let _ = self.persist_bento_prefs();
                     true
                 }
             }
@@ -1637,8 +1667,11 @@ impl App {
             }
             BentoClick::CloseInlineProfile => {
                 self.inline_profile_mode = InlineProfileMode::Hidden;
-                self.persist_bento_prefs();
-                self.set_notice("Inline profile hidden (i to show · I for fullscreen)".to_string());
+                if self.persist_bento_prefs() {
+                    self.set_notice(
+                        "Inline profile hidden (i to show · I for fullscreen)".to_string(),
+                    );
+                }
                 true
             }
             BentoClick::ShowSessionsView => self.switch_table_tab(TableTab::Sessions),
@@ -2360,6 +2393,8 @@ impl App {
     }
 
     fn apply_provider_filter_change(&mut self) {
+        let had_inline_profile =
+            self.activity_profile.is_some() || self.inline_profile_mode == InlineProfileMode::Shown;
         self.invalidate_visual_bases();
         if self.cache_enabled && !self.sample_mode {
             self.try_refresh_all_time_base("History refresh failed");
@@ -2367,6 +2402,12 @@ impl App {
         self.recompute_cards();
         self.reset_view_state();
         self.refresh_active_visual();
+        if had_inline_profile
+            && self.fullscreen == FullscreenView::None
+            && self.activity_profile.is_none()
+        {
+            self.recompute_activity_profile();
+        }
     }
 
     fn handle_date_range_edit_key(&mut self, key: KeyEvent) -> bool {
@@ -2560,6 +2601,7 @@ impl App {
     }
 
     fn apply_custom_range(&mut self, range: CustomDateRange) {
+        self.clear_drill_state();
         self.custom_range = Some(range);
         self.custom_range_loaded_bounds = None;
         self.refresh_custom_range_records(true);
@@ -2567,6 +2609,7 @@ impl App {
     }
 
     fn clear_custom_range(&mut self) {
+        self.clear_drill_state();
         self.custom_range = None;
         self.custom_range_records = None;
         self.custom_range_loaded_bounds = None;
@@ -2890,6 +2933,8 @@ impl App {
             || self.no_cost != old_config.no_cost
             || self.config.reparse != old_config.reparse;
 
+        let had_inline_profile =
+            self.activity_profile.is_some() || self.inline_profile_mode == InlineProfileMode::Shown;
         if cache_filter_changed {
             self.invalidate_visual_bases();
             self.custom_range_loaded_bounds = None;
@@ -2905,8 +2950,12 @@ impl App {
             self.recompute_detail();
             self.dirty = true;
         }
-        if (allow_io || self.sample_mode) && self.fullscreen != FullscreenView::None {
-            self.refresh_active_visual();
+        if allow_io || self.sample_mode {
+            if self.fullscreen != FullscreenView::None {
+                self.refresh_active_visual();
+            } else if cache_filter_changed && had_inline_profile {
+                self.recompute_activity_profile();
+            }
         }
     }
 
@@ -3060,6 +3109,17 @@ impl App {
         }
 
         let _ = cache.mark_preserved(&discovered_files);
+        if !self.no_cost
+            && cache
+                .preserved_stats()
+                .is_ok_and(|s| s.unfrozen_preserved_entries > 0)
+        {
+            if let Ok(engine) = crate::cost::PricingEngine::load(true) {
+                if engine.has_prices() {
+                    let _ = cache.freeze_preserved_costs(&engine);
+                }
+            }
+        }
 
         if files_to_parse.is_empty() {
             return Ok(());
@@ -3612,6 +3672,7 @@ impl App {
         self.bento = bento::build_bento_data(
             &period_filtered,
             source_slice,
+            &self.cached_records,
             &self.disabled_providers,
             self.pricing.as_ref(),
             tz,
@@ -3620,6 +3681,9 @@ impl App {
             until,
             today,
             self.no_cost,
+            self.config.budget.workdays_only,
+            self.sample_anchor.unwrap_or_else(Utc::now),
+            self.custom_range.is_some() || self.drill_period.is_some(),
             self.detail_total_cost,
             self.detail_total_tokens,
             self.detail_total_requests,
@@ -3697,7 +3761,10 @@ impl App {
         }
 
         self.cached_column_widths = ColumnWidths::from_app(self);
-        if self.applied_filter.is_empty() && self.disabled_providers.is_empty() {
+        if self.applied_filter.is_empty()
+            && self.disabled_providers.is_empty()
+            && self.custom_range.is_none()
+        {
             self.unfiltered_table_rows = self.selectable_row_count();
         }
         self.validate_selection();

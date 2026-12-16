@@ -334,10 +334,10 @@ fn row_to_piebald_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<Option<Rec
     let json_val = sqlite::value_ref_to_string(row.get_ref(13)?)
         .and_then(|raw| serde_json::from_str::<Value>(&raw).ok());
 
-    let from_json = json_val
-        .as_ref()
-        .map(sqlite::extract_usage_fields)
-        .unwrap_or_default();
+    let from_json = match json_val.as_ref() {
+        Some(val) => sqlite::extract_usage_fields(val),
+        None => sqlite::ExtractedUsage::default(),
+    };
 
     let nonzero_or = |primary: u64, fallback: u64| if primary > 0 { primary } else { fallback };
     let usage = if structured.has_signal() {

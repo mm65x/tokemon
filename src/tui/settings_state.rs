@@ -26,6 +26,7 @@ pub(crate) enum SettingField {
     BudgetDaily,
     BudgetWeekly,
     BudgetMonthly,
+    BudgetWorkdaysOnly,
     Providers,
     ColDate,
     ColModel,
@@ -44,7 +45,7 @@ pub(crate) enum SettingField {
 
 impl SettingField {
     /// Total number of settings fields.
-    pub const COUNT: usize = 33;
+    pub const COUNT: usize = 34;
 
     /// All fields in display order.
     pub const ALL: [Self; Self::COUNT] = [
@@ -67,6 +68,7 @@ impl SettingField {
         Self::BudgetDaily,
         Self::BudgetWeekly,
         Self::BudgetMonthly,
+        Self::BudgetWorkdaysOnly,
         Self::Providers,
         Self::ColDate,
         Self::ColModel,
@@ -106,6 +108,7 @@ impl SettingField {
             Self::BudgetDaily => "Daily Budget ($)",
             Self::BudgetWeekly => "Weekly Budget ($)",
             Self::BudgetMonthly => "Monthly Budget ($)",
+            Self::BudgetWorkdaysOnly => "Workdays-Only Pacing",
             Self::Providers => "Providers (comma-separated)",
             Self::ColDate => "Date",
             Self::ColModel => "Model",
@@ -148,6 +151,7 @@ impl SettingField {
                 | Self::Refresh
                 | Self::Reparse
                 | Self::ShowSparklines
+                | Self::BudgetWorkdaysOnly
                 | Self::ColDate
                 | Self::ColModel
                 | Self::ColApiProvider
@@ -223,6 +227,7 @@ impl SettingField {
                 .budget
                 .monthly
                 .map_or("--".to_string(), |v| format!("{v:.2}")),
+            Self::BudgetWorkdaysOnly => bool_display(config.budget.workdays_only),
             Self::Providers => {
                 if config.providers.is_empty() {
                     "(all)".to_string()
@@ -255,6 +260,9 @@ impl SettingField {
             Self::Refresh => config.refresh = !config.refresh,
             Self::Reparse => config.reparse = !config.reparse,
             Self::ShowSparklines => config.show_sparklines = !config.show_sparklines,
+            Self::BudgetWorkdaysOnly => {
+                config.budget.workdays_only = !config.budget.workdays_only;
+            }
             Self::ColDate => config.columns.date = !config.columns.date,
             Self::ColModel => config.columns.model = !config.columns.model,
             Self::ColApiProvider => config.columns.api_provider = !config.columns.api_provider,

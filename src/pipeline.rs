@@ -184,7 +184,7 @@ fn parse_with_cache_inner(
     // local calendar-date filtering in Rust so UTC midnight boundaries match.
     let (query_since, query_until) = match opts.timezone {
         TimezoneMode::Utc => (opts.since, opts.until),
-        TimezoneMode::Local => (
+        TimezoneMode::Local | TimezoneMode::Iana(_) => (
             opts.since.and_then(|d| d.pred_opt()),
             opts.until.and_then(|d| d.succ_opt()),
         ),
@@ -197,7 +197,7 @@ fn parse_with_cache_inner(
         } else {
             cache.load_all_entries_with_stats()?
         };
-        if opts.timezone == TimezoneMode::Local && (opts.since.is_some() || opts.until.is_some()) {
+        if opts.timezone != TimezoneMode::Utc && (opts.since.is_some() || opts.until.is_some()) {
             entries =
                 crate::rollup::filter_by_date_in(entries, opts.since, opts.until, opts.timezone);
         }
@@ -335,8 +335,7 @@ fn parse_with_cache_inner(
         let (deduped, extra_dropped) = dedup::deduplicate_with_stats(entries);
         entries = crate::rollup::filter_by_date_in(deduped, opts.since, opts.until, opts.timezone);
         dedup_dropped = dedup_dropped.saturating_add(extra_dropped);
-    } else if opts.timezone == TimezoneMode::Local && (opts.since.is_some() || opts.until.is_some())
-    {
+    } else if opts.timezone != TimezoneMode::Utc && (opts.since.is_some() || opts.until.is_some()) {
         entries = crate::rollup::filter_by_date_in(entries, opts.since, opts.until, opts.timezone);
     }
 

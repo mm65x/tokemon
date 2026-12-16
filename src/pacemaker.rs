@@ -460,6 +460,7 @@ pub struct BudgetStatus {
     pub daily: Option<BudgetPeriod>,
     pub weekly: Option<BudgetPeriod>,
     pub monthly: Option<BudgetPeriod>,
+    pub workdays_only: bool,
 }
 
 /// Evaluate spending against budget limits in UTC.
@@ -484,13 +485,21 @@ pub fn evaluate_in_at(
 
     let daily = budget.daily.map(|limit| {
         let end_date = today.succ_opt().unwrap_or(today);
-        build_budget_period(entries, limit, today, end_date, tz, now)
+        build_budget_period(entries, limit, today, end_date, tz, now, false)
     });
 
     let weekly = budget.weekly.map(|limit| {
         let start_date = today - Duration::days(i64::from(today.weekday().num_days_from_monday()));
         let end_date = start_date + Duration::days(7);
-        build_budget_period(entries, limit, start_date, end_date, tz, now)
+        build_budget_period(
+            entries,
+            limit,
+            start_date,
+            end_date,
+            tz,
+            now,
+            budget.workdays_only,
+        )
     });
 
     let monthly = budget.monthly.map(|limit| {
@@ -501,43 +510,62 @@ pub fn evaluate_in_at(
             NaiveDate::from_ymd_opt(today.year(), today.month() + 1, 1)
         }
         .unwrap_or_else(|| start_date + Duration::days(30));
-        build_budget_period(entries, limit, start_date, end_date, tz, now)
+        build_budget_period(
+            entries,
+            limit,
+            start_date,
+            end_date,
+            tz,
+            now,
+            budget.workdays_only,
+        )
     });
 
     BudgetStatus {
         daily,
         weekly,
         monthly,
+        workdays_only: budget.workdays_only,
     }
 }
 
-fn day_start_with_resolver<F>(date: NaiveDate, mut resolve: F) -> DateTime<Utc>
-where
-    F: FnMut(chrono::NaiveDateTime) -> Option<DateTime<Utc>>,
-{
-    for hour in 0..=2 {
-        if let Some(naive) = date.and_hms_opt(hour, 0, 0) {
-            if let Some(dt) = resolve(naive) {
-                return dt;
-            }
-        }
+fn elapsed_fraction(
+    start_date: NaiveDate,
+    end_date: NaiveDate,
+    tz: TimezoneMode,
+    now: DateTime<Utc>,
+    workdays_only: bool,
+) -> f64 {
+    if !workdays_only {
+        let period_start = timestamp::day_start_utc(start_date, tz);
+        let period_end = timestamp::day_start_utc(end_date, tz);
+        let total_secs = (period_end - period_start).num_seconds().max(1);
+        let elapsed_secs = (now - period_start).num_seconds().clamp(0, total_secs);
+        return elapsed_secs as f64 / total_secs as f64;
     }
-    date.and_hms_opt(0, 0, 0).unwrap_or_default().and_utc()
-}
 
-fn day_start_utc(date: NaiveDate, tz: TimezoneMode) -> DateTime<Utc> {
-    match tz {
-        TimezoneMode::Utc => date.and_hms_opt(0, 0, 0).unwrap_or_default().and_utc(),
-        TimezoneMode::Local => {
-            use chrono::{Local, TimeZone};
-            day_start_with_resolver(date, |naive| {
-                Local
-                    .from_local_datetime(&naive)
-                    .earliest()
-                    .map(|dt| dt.to_utc())
-            })
+    let mut total_secs = 0_i64;
+    let mut elapsed_secs = 0_i64;
+    let mut day = start_date;
+    while day < end_date {
+        let next_day = day.succ_opt().unwrap_or(end_date);
+        if !matches!(day.weekday(), chrono::Weekday::Sat | chrono::Weekday::Sun) {
+            let d_start = timestamp::day_start_utc(day, tz);
+            let d_end = timestamp::day_start_utc(next_day, tz);
+            let day_secs = (d_end - d_start).num_seconds().max(0);
+            total_secs = total_secs.saturating_add(day_secs);
+            elapsed_secs =
+                elapsed_secs.saturating_add((now - d_start).num_seconds().clamp(0, day_secs));
         }
+        if next_day <= day {
+            break;
+        }
+        day = next_day;
     }
+    if total_secs <= 0 {
+        return 0.0;
+    }
+    elapsed_secs as f64 / total_secs as f64
 }
 
 fn build_budget_period(
@@ -547,14 +575,10 @@ fn build_budget_period(
     end_date: NaiveDate,
     tz: TimezoneMode,
     now: DateTime<Utc>,
+    workdays_only: bool,
 ) -> BudgetPeriod {
     let spent = sum_cost_in_range(entries, start_date, end_date, tz);
-    let period_start = day_start_utc(start_date, tz);
-    let period_end = day_start_utc(end_date, tz);
-
-    let total_secs = (period_end - period_start).num_seconds().max(1);
-    let elapsed_secs = (now - period_start).num_seconds().clamp(0, total_secs);
-    let elapsed_frac = elapsed_secs as f64 / total_secs as f64;
+    let elapsed_frac = elapsed_fraction(start_date, end_date, tz, now, workdays_only);
 
     let (projected_spend, pace_status) = if elapsed_frac < EARLY_WINDOW_MIN_ELAPSED {
         (None, PaceStatus::EarlyWindow)
@@ -671,6 +695,7 @@ mod tests {
             daily: Some(20.0),
             weekly: Some(100.0),
             monthly: Some(500.0),
+            workdays_only: false,
         };
         let status = evaluate(&entries, &budget);
 
@@ -810,6 +835,7 @@ mod tests {
             daily: Some(100.0),
             weekly: Some(700.0),
             monthly: Some(3000.0),
+            workdays_only: false,
         };
 
         // 01:00 UTC => 1/24 = 4.17% < 8% => EarlyWindow with projected_spend = None
@@ -852,7 +878,7 @@ mod tests {
 
         let date = NaiveDate::from_ymd_opt(2026, 10, 18).unwrap();
         let expected_0100 = date.and_hms_opt(4, 0, 0).unwrap().and_utc(); // e.g. 01:00 UTC-3
-        let resolved_1h = day_start_with_resolver(date, |naive| {
+        let resolved_1h = timestamp::resolve_midnight_with_resolver(date, |naive| {
             if naive.hour() == 0 {
                 None // spring-forward gap at 00:00
             } else {
@@ -862,7 +888,7 @@ mod tests {
         assert_eq!(resolved_1h, expected_0100);
 
         let expected_0200 = date.and_hms_opt(5, 0, 0).unwrap().and_utc();
-        let resolved_2h = day_start_with_resolver(date, |naive| {
+        let resolved_2h = timestamp::resolve_midnight_with_resolver(date, |naive| {
             if naive.hour() < 2 {
                 None
             } else {
@@ -911,5 +937,49 @@ mod tests {
         assert_eq!(warmth_b.ttl_tier, CacheTtlTier::OneHour);
         assert_eq!(warmth_b.ttl_secs, 3600);
         assert_eq!(warmth_b.remaining_secs, 2400);
+    }
+
+    #[test]
+    fn workdays_only_pacing_scales_over_mon_fri_and_caps_on_weekend() {
+        // 2026-06-17 is a Wednesday (Mon 15 .. Fri 19 = 5 workdays, 120h total)
+        let wed_noon = NaiveDate::from_ymd_opt(2026, 6, 17)
+            .unwrap()
+            .and_hms_opt(12, 0, 0)
+            .unwrap()
+            .and_utc();
+        let mut rec = create_dummy_record(50.0, 0);
+        rec.timestamp = wed_noon;
+
+        let workday_budget = BudgetConfig {
+            daily: None,
+            weekly: Some(100.0),
+            monthly: None,
+            workdays_only: true,
+        };
+        let status = evaluate_in_at(&[rec.clone()], &workday_budget, TimezoneMode::Utc, wed_noon);
+        assert!(status.workdays_only);
+        let weekly = status.weekly.unwrap();
+        // Wed 12:00 is 60h / 120h = 50% -> $50 projects to $100 OnPace!
+        let proj = weekly.projected_spend.expect("projected");
+        assert!((proj - 100.0).abs() < 1e-6, "proj={proj}");
+        assert_eq!(weekly.pace_status, PaceStatus::OnPace);
+
+        // Weekend (Saturday 2026-06-20): all 5 workdays completed -> elapsed = 100%, no div-by-zero
+        let sat_afternoon = NaiveDate::from_ymd_opt(2026, 6, 20)
+            .unwrap()
+            .and_hms_opt(15, 0, 0)
+            .unwrap()
+            .and_utc();
+        let sat_status = evaluate_in_at(&[rec], &workday_budget, TimezoneMode::Utc, sat_afternoon);
+        let sat_proj = sat_status.weekly.unwrap().projected_spend.unwrap();
+        assert!((sat_proj - 50.0).abs() < 1e-6, "sat_proj={sat_proj}");
+
+        // Pure weekend slice with 0 workdays returns 0.0 safely
+        let sat_d = NaiveDate::from_ymd_opt(2026, 6, 20).unwrap();
+        let sun_d = NaiveDate::from_ymd_opt(2026, 6, 22).unwrap();
+        assert_eq!(
+            elapsed_fraction(sat_d, sun_d, TimezoneMode::Utc, sat_afternoon, true),
+            0.0
+        );
     }
 }

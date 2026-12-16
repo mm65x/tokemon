@@ -1592,11 +1592,13 @@ fn build_budget_status_json(
     let tz_label = match tz {
         TimezoneMode::Utc => "utc",
         TimezoneMode::Local => "local",
+        TimezoneMode::Iana(iana) => iana.name(),
     };
     json!({
         "daily": status.daily.as_ref().map(to_json),
         "weekly": status.weekly.as_ref().map(to_json),
         "monthly": status.monthly.as_ref().map(to_json),
+        "workdays_only": status.workdays_only,
         "timezone": tz_label,
         "pricing_available": pricing_available,
     })
@@ -2031,6 +2033,7 @@ mod tests {
             daily: Some(10.0),
             weekly: Some(50.0),
             monthly: None,
+            workdays_only: false,
         };
         let budget_json = build_budget_status_json(&records, &budget_cfg, TimezoneMode::Utc, true);
         assert_eq!(budget_json["daily"]["spent"], 2.5042);
@@ -2043,6 +2046,7 @@ mod tests {
             daily: Some(2.5042),
             weekly: None,
             monthly: None,
+            workdays_only: false,
         };
         let exact_budget_json =
             build_budget_status_json(&records, &exact_budget_cfg, TimezoneMode::Utc, true);

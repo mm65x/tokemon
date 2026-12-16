@@ -189,6 +189,10 @@ pub fn generate_sample_records_in(anchor: DateTime<Utc>, tz: TimezoneMode) -> Ve
                     .from_local_datetime(&naive_dt)
                     .earliest()
                     .map_or_else(|| Utc.from_utc_datetime(&naive_dt), |dt| dt.to_utc()),
+                TimezoneMode::Iana(iana) => iana
+                    .from_local_datetime(&naive_dt)
+                    .earliest()
+                    .map_or_else(|| Utc.from_utc_datetime(&naive_dt), |dt| dt.to_utc()),
             }
             .min(anchor);
             let spec_idx = (day_offset as usize + slot * 3) % SPECS.len();

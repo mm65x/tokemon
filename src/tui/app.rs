@@ -264,7 +264,7 @@ pub(crate) fn sqlite_date_bounds(
 ) -> (Option<NaiveDate>, Option<NaiveDate>) {
     match tz {
         crate::config::TimezoneMode::Utc => (since, until),
-        crate::config::TimezoneMode::Local => (
+        crate::config::TimezoneMode::Local | crate::config::TimezoneMode::Iana(_) => (
             since.and_then(|d| d.pred_opt()).or(since),
             until.and_then(|d| d.succ_opt()).or(until),
         ),
@@ -1722,6 +1722,10 @@ impl App {
         let stamp = match self.config.timezone {
             TimezoneMode::Utc => Utc::now().format("%Y%m%d-%H%M%S").to_string(),
             TimezoneMode::Local => Local::now().format("%Y%m%d-%H%M%S").to_string(),
+            TimezoneMode::Iana(iana) => Utc::now()
+                .with_timezone(&iana)
+                .format("%Y%m%d-%H%M%S")
+                .to_string(),
         };
         let payload = self.build_export_payload();
         let json = serde_json::to_string_pretty(&payload).map_err(std::io::Error::other)?;

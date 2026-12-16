@@ -16,7 +16,7 @@ use std::io::Write as _;
 use std::path::Path;
 
 use chrono::{Datelike, Duration, NaiveDate, Utc};
-use clap::Parser;
+use clap::{CommandFactory, Parser};
 
 mod archive;
 mod cache;
@@ -41,7 +41,7 @@ mod types;
 mod update;
 
 use cache::Cache;
-use cli::{Cli, Commands, Frequency, McpCommands, OutputFormat, SourceCommands};
+use cli::{Cli, Commands, ConfigCommands, Frequency, McpCommands, OutputFormat, SourceCommands};
 use config::{Config, TimezoneMode};
 use pipeline::load_and_price;
 use source::{Source, SourceSet};
@@ -52,7 +52,7 @@ use types::{
 
 fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
-    let config = Config::load();
+    let mut config = Config::load();
 
     match &cli.command {
         Commands::Report {
@@ -82,7 +82,14 @@ fn main() -> anyhow::Result<()> {
         Commands::Doctor => cmd_doctor(&cli, &config),
         Commands::Init => cmd_init(),
         Commands::Source { command } => cmd_source(command, &config),
-        Commands::Config => tui::run_config(&config, cli.offline || config.offline),
+        Commands::Config { command } => match command {
+            Some(sub) => cmd_config(&cli, &mut config, sub),
+            None => tui::run_config(&config, cli.offline || config.offline),
+        },
+        Commands::Completions { shell } => {
+            cmd_completions(*shell);
+            Ok(())
+        }
         Commands::Budget => cmd_budget(&cli, &config),
         Commands::Sessions { top } => cmd_sessions(&cli, &config, *top),
         Commands::Prune { before } => cmd_prune(*before),
@@ -120,34 +127,42 @@ fn main() -> anyhow::Result<()> {
                 resolve_top_config(&cli, &config, *interval, *sample);
             tui::run(&effective_config, view, tick, offline, *sample)
         }
-        Commands::Tray {
-            scope,
-            metric,
-            style,
-            interval,
-            no_notifications,
-            once,
-            waybar,
-            install_autostart,
-            uninstall_autostart,
-            detach,
-        } => tray::run(
-            &cli,
-            &config,
-            &tray::TrayOptions {
-                scope: *scope,
-                metric: *metric,
-                style: *style,
-                interval: *interval,
-                no_notifications: *no_notifications,
-                once: *once,
-                waybar: *waybar,
-                install_autostart: *install_autostart,
-                uninstall_autostart: *uninstall_autostart,
-                detach: *detach,
-            },
-        ),
+        cmd @ Commands::Tray { .. } => cmd_tray(&cli, &config, cmd),
     }
+}
+
+fn cmd_tray(cli: &Cli, config: &Config, cmd: &Commands) -> anyhow::Result<()> {
+    let Commands::Tray {
+        scope,
+        metric,
+        style,
+        interval,
+        no_notifications,
+        once,
+        waybar,
+        install_autostart,
+        uninstall_autostart,
+        detach,
+    } = cmd
+    else {
+        unreachable!();
+    };
+    tray::run(
+        cli,
+        config,
+        &tray::TrayOptions {
+            scope: *scope,
+            metric: *metric,
+            style: *style,
+            interval: *interval,
+            no_notifications: *no_notifications,
+            once: *once,
+            waybar: *waybar,
+            install_autostart: *install_autostart,
+            uninstall_autostart: *uninstall_autostart,
+            detach: *detach,
+        },
+    )
 }
 
 fn cmd_discover(as_json: bool) {
@@ -1227,6 +1242,60 @@ fn cmd_import(cli: &Cli, config: &Config, input: &Path, dry_run: bool) -> anyhow
     Ok(())
 }
 
+fn cmd_config(cli: &Cli, config: &mut Config, command: &ConfigCommands) -> anyhow::Result<()> {
+    match command {
+        ConfigCommands::Path => {
+            let path = Config::config_path();
+            if cli.json {
+                let out = serde_json::json!({ "path": path.display().to_string() });
+                println!("{}", serde_json::to_string_pretty(&out)?);
+            } else {
+                println!("{}", path.display());
+            }
+        }
+        ConfigCommands::Get { key } => {
+            let value = config.get_key(key)?;
+            if cli.json {
+                let out = serde_json::json!({ "key": key.trim(), "value": value });
+                println!("{}", serde_json::to_string_pretty(&out)?);
+            } else {
+                println!("{value}");
+            }
+        }
+        ConfigCommands::Set { key, value } => {
+            let canonical = config.set_key(key, value)?;
+            if cli.json {
+                let out = serde_json::json!({
+                    "key": key.trim(),
+                    "value": canonical,
+                    "path": Config::config_path().display().to_string(),
+                });
+                println!("{}", serde_json::to_string_pretty(&out)?);
+            } else {
+                println!("{} = {canonical}", key.trim());
+            }
+        }
+        ConfigCommands::List => {
+            let entries = config.list_entries();
+            if cli.json {
+                let map: std::collections::BTreeMap<_, _> = entries.into_iter().collect();
+                println!("{}", serde_json::to_string_pretty(&map)?);
+            } else {
+                for (k, v) in entries {
+                    println!("{k} = {v}");
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn cmd_completions(shell: clap_complete::Shell) {
+    let mut cmd = Cli::command();
+    clap_complete::generate(shell, &mut cmd, "tokemon", &mut std::io::stdout());
+    let _ = std::io::stdout().flush();
+}
+
 // --- Formatting helpers ---
 
 fn format_budget_short(spent: f64, limit: f64) -> String {
@@ -1545,6 +1614,7 @@ mod tests {
             }),
             weekly: None,
             monthly: None,
+            workdays_only: false,
         };
         assert_eq!(compute_status_exit_code(false, Some(&ok_budget)), 0);
 
@@ -1557,6 +1627,7 @@ mod tests {
             }),
             weekly: None,
             monthly: None,
+            workdays_only: false,
         };
         assert_eq!(compute_status_exit_code(false, Some(&near_budget)), 10);
 
@@ -1574,6 +1645,7 @@ mod tests {
                 pace_status: pacemaker::PaceStatus::Ahead,
             }),
             monthly: None,
+            workdays_only: false,
         };
         assert_eq!(compute_status_exit_code(false, Some(&over_budget)), 11);
         // Budget breaches take precedence over empty today (20)

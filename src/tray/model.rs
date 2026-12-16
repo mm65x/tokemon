@@ -564,6 +564,9 @@ fn build_trend_sparkline(
                     crate::config::TimezoneMode::Local => {
                         rec.timestamp.with_timezone(&chrono::Local).hour()
                     }
+                    crate::config::TimezoneMode::Iana(iana) => {
+                        rec.timestamp.with_timezone(&iana).hour()
+                    }
                 };
                 let idx = ((hour / 2) as usize).min(11);
                 buckets[idx] += if use_cost {

@@ -186,7 +186,7 @@ pub enum Commands {
         /// Include rolling 60-minute burn rate ($/hr and tok/min)
         #[arg(long)]
         burn_rate: bool,
-        /// Custom output template using {cost}, {tokens}, {providers}, {period}, {budget}, {burn}
+        /// Custom output template using {cost}, {tokens}, {providers}, {period}, {budget}, {burn}, {cache}
         #[arg(long, value_name = "TEMPLATE", conflicts_with = "json")]
         format: Option<String>,
         /// Exit with status code: 0=ok, 10=near budget (>=80%), 11=over budget (>=100%), 20=empty
@@ -209,8 +209,17 @@ pub enum Commands {
         #[command(subcommand)]
         command: SourceCommands,
     },
-    /// Open the interactive configuration editor
-    Config,
+    /// Open interactive config editor, or get/set/list/path keys from the CLI
+    Config {
+        #[command(subcommand)]
+        command: Option<ConfigCommands>,
+    },
+    /// Generate shell completion scripts
+    Completions {
+        /// Target shell (bash, zsh, fish, powershell, elvish)
+        #[arg(value_enum)]
+        shell: clap_complete::Shell,
+    },
     /// Show per-session cost breakdown
     Sessions {
         /// Show top N sessions by cost
@@ -222,6 +231,19 @@ pub enum Commands {
         /// Delete preserved entries before this date (YYYY-MM-DD)
         #[arg(long)]
         before: NaiveDate,
+    },
+    /// Export usage records to a portable checksummed JSON archive (or stdout)
+    Export {
+        /// Output archive file path (prints JSON archive to stdout when omitted)
+        output: Option<PathBuf>,
+    },
+    /// Import usage records from a portable tokemon JSON archive as preserved entries
+    Import {
+        /// Archive JSON file created by `tokemon export`
+        input: PathBuf,
+        /// Verify checksum and preview import counts without modifying the cache
+        #[arg(long)]
+        dry_run: bool,
     },
     /// Start MCP (Model Context Protocol) server over stdio, or print client setup config
     Mcp {
@@ -309,6 +331,26 @@ pub enum Commands {
         #[arg(long)]
         detach: bool,
     },
+}
+
+#[derive(Subcommand, Debug, Clone)]
+pub enum ConfigCommands {
+    /// Get the effective value of a configuration key
+    Get {
+        /// Key name (e.g. `timezone`, `budget.weekly`, `bento.enabled`)
+        key: String,
+    },
+    /// Validate and save a configuration key to `config.toml`
+    Set {
+        /// Key name (e.g. `timezone`, `budget.workdays_only`, `budget.weekly`)
+        key: String,
+        /// New value (use `unset` to clear optional budget limits)
+        value: String,
+    },
+    /// List all configuration keys and their effective values
+    List,
+    /// Print the resolved configuration file path
+    Path,
 }
 
 #[derive(Subcommand, Debug, Clone)]
@@ -577,5 +619,65 @@ mod tests {
                 ..
             } if view == "month"
         ));
+    }
+
+    #[test]
+    fn cli_parses_completions_config_and_archive_subcommands() {
+        let comp = Cli::try_parse_from(["tokemon", "completions", "zsh"]).expect("completions");
+        assert!(matches!(
+            comp.command,
+            Commands::Completions {
+                shell: clap_complete::Shell::Zsh
+            }
+        ));
+
+        let bare_cfg = Cli::try_parse_from(["tokemon", "config"]).expect("bare config");
+        assert!(matches!(
+            bare_cfg.command,
+            Commands::Config { command: None }
+        ));
+
+        let get_cfg =
+            Cli::try_parse_from(["tokemon", "config", "get", "timezone"]).expect("config get");
+        assert!(matches!(
+            get_cfg.command,
+            Commands::Config {
+                command: Some(ConfigCommands::Get { ref key })
+            } if key == "timezone"
+        ));
+
+        let set_cfg =
+            Cli::try_parse_from(["tokemon", "config", "set", "budget.workdays_only", "true"])
+                .expect("config set");
+        assert!(matches!(
+            set_cfg.command,
+            Commands::Config {
+                command: Some(ConfigCommands::Set { ref key, ref value })
+            } if key == "budget.workdays_only" && value == "true"
+        ));
+
+        let imp = Cli::try_parse_from(["tokemon", "import", "backup.json", "--dry-run"])
+            .expect("import dry run");
+        assert!(matches!(
+            imp.command,
+            Commands::Import {
+                ref input,
+                dry_run: true
+            } if input == std::path::Path::new("backup.json")
+        ));
+
+        let exp = Cli::try_parse_from(["tokemon", "export", "out.json"]).expect("export");
+        assert!(matches!(
+            exp.command,
+            Commands::Export {
+                output: Some(ref path)
+            } if path == std::path::Path::new("out.json")
+        ));
+
+        let mut cmd = <Cli as clap::CommandFactory>::command();
+        let mut buf = Vec::new();
+        clap_complete::generate(clap_complete::Shell::Zsh, &mut cmd, "tokemon", &mut buf);
+        let script = String::from_utf8(buf).expect("utf8 completion script");
+        assert!(script.contains("#compdef tokemon"), "{script}");
     }
 }

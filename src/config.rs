@@ -96,23 +96,12 @@ impl std::fmt::Display for SparklineMetric {
 }
 
 /// Timezone used for calendar-day, week, and month boundaries.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum TimezoneMode {
     #[default]
     Utc,
     Local,
-}
-
-impl TimezoneMode {
-    /// Cycle to the next value (used by the TUI settings editor).
-    #[must_use]
-    pub fn next(self) -> Self {
-        match self {
-            Self::Utc => Self::Local,
-            Self::Local => Self::Utc,
-        }
-    }
+    Iana(chrono_tz::Tz),
 }
 
 impl std::fmt::Display for TimezoneMode {
@@ -120,7 +109,43 @@ impl std::fmt::Display for TimezoneMode {
         match self {
             Self::Utc => f.write_str("utc"),
             Self::Local => f.write_str("local"),
+            Self::Iana(tz) => f.write_str(tz.name()),
         }
+    }
+}
+
+impl std::str::FromStr for TimezoneMode {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let trimmed = s.trim();
+        if trimmed.eq_ignore_ascii_case("utc") {
+            Ok(Self::Utc)
+        } else if trimmed.eq_ignore_ascii_case("local") {
+            Ok(Self::Local)
+        } else {
+            trimmed
+                .parse::<chrono_tz::Tz>()
+                .map(Self::Iana)
+                .map_err(|_| {
+                    format!(
+                        "invalid timezone '{trimmed}'; expected 'utc', 'local', or a valid IANA zone such as 'America/New_York'"
+                    )
+                })
+        }
+    }
+}
+
+impl Serialize for TimezoneMode {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.to_string())
+    }
+}
+
+impl<'de> Deserialize<'de> for TimezoneMode {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        raw.parse().map_err(serde::de::Error::custom)
     }
 }
 
@@ -162,6 +187,160 @@ impl std::fmt::Display for TuiTheme {
             Self::Dark => f.write_str("dark"),
             Self::Light => f.write_str("light"),
             Self::Colorblind => f.write_str("colorblind"),
+        }
+    }
+}
+
+/// Visibility preference for the toggleable inline 24×7 Activity Profile pane.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InlineProfileMode {
+    /// Embed automatically whenever surplus vertical space is available.
+    #[default]
+    Auto,
+    /// Explicitly pinned open whenever the window fits the inline profile pane.
+    Shown,
+    /// Explicitly hidden until toggled back on.
+    Hidden,
+}
+
+impl std::fmt::Display for InlineProfileMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Auto => f.write_str("auto"),
+            Self::Shown => f.write_str("shown"),
+            Self::Hidden => f.write_str("hidden"),
+        }
+    }
+}
+
+impl std::str::FromStr for InlineProfileMode {
+    type Err = &'static str;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "shown" | "show" | "on" => Ok(Self::Shown),
+            "hidden" | "hide" | "off" => Ok(Self::Hidden),
+            _ => Err("expected auto, shown, or hidden"),
+        }
+    }
+}
+
+/// Active mode for the right-sidebar breakdown tile.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BreakdownMode {
+    #[default]
+    Clients,
+    ApiProviders,
+}
+
+impl std::fmt::Display for BreakdownMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Clients => f.write_str("clients"),
+            Self::ApiProviders => f.write_str("api_providers"),
+        }
+    }
+}
+
+impl std::str::FromStr for BreakdownMode {
+    type Err = &'static str;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "clients" => Ok(Self::Clients),
+            "api_providers" | "apis" | "api-providers" => Ok(Self::ApiProviders),
+            _ => Err("expected clients or api_providers"),
+        }
+    }
+}
+
+/// Active timeline mode for the bottom-left velocity chart tile.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VelocityMode {
+    #[default]
+    Today,
+    #[serde(rename = "daily_14d")]
+    Daily14d,
+}
+
+impl std::fmt::Display for VelocityMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Today => f.write_str("today"),
+            Self::Daily14d => f.write_str("daily_14d"),
+        }
+    }
+}
+
+impl std::str::FromStr for VelocityMode {
+    type Err = &'static str;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "today" => Ok(Self::Today),
+            "daily_14d" | "daily-14d" | "14d" => Ok(Self::Daily14d),
+            _ => Err("expected today or daily_14d"),
+        }
+    }
+}
+
+/// Active sub-view for the bottom-right Bento tile.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BottomRightMode {
+    #[default]
+    Sessions,
+    Heatmap,
+    #[serde(rename = "rhythm_24x7")]
+    Rhythm24x7,
+}
+
+impl std::fmt::Display for BottomRightMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Sessions => f.write_str("sessions"),
+            Self::Heatmap => f.write_str("heatmap"),
+            Self::Rhythm24x7 => f.write_str("rhythm_24x7"),
+        }
+    }
+}
+
+impl std::str::FromStr for BottomRightMode {
+    type Err = &'static str;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "sessions" => Ok(Self::Sessions),
+            "heatmap" => Ok(Self::Heatmap),
+            "rhythm_24x7" | "rhythm-24x7" | "24x7" => Ok(Self::Rhythm24x7),
+            _ => Err("expected sessions, heatmap, or rhythm_24x7"),
+        }
+    }
+}
+
+/// Persisted TUI Bento dashboard layout & tile preferences.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BentoConfig {
+    pub enabled: bool,
+    pub inline_profile: InlineProfileMode,
+    pub breakdown: BreakdownMode,
+    pub velocity: VelocityMode,
+    pub bottom_right: BottomRightMode,
+}
+
+impl Default for BentoConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            inline_profile: InlineProfileMode::Auto,
+            breakdown: BreakdownMode::Clients,
+            velocity: VelocityMode::Today,
+            bottom_right: BottomRightMode::Sessions,
         }
     }
 }
@@ -227,12 +406,15 @@ pub struct Config {
     /// Color theme preset for `tokemon top`
     #[serde(default)]
     pub theme: TuiTheme,
+
+    /// Persisted multi-tile Bento dashboard & inline profile preferences
+    #[serde(default)]
+    pub bento: BentoConfig,
 }
 
 /// Budget limits for the pacemaker system (all in USD)
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default)]
-#[derive(Default)]
 pub struct BudgetConfig {
     /// Daily spending limit
     pub daily: Option<f64>,
@@ -240,6 +422,8 @@ pub struct BudgetConfig {
     pub weekly: Option<f64>,
     /// Monthly spending limit
     pub monthly: Option<f64>,
+    /// Pace weekly and monthly budgets over Mon–Fri workdays only
+    pub workdays_only: bool,
 }
 
 /// Which columns to display in table output
@@ -283,6 +467,7 @@ impl Default for Config {
             week_bucket_hours: 4,
             month_bucket_days: 1,
             theme: TuiTheme::Dark,
+            bento: BentoConfig::default(),
         }
     }
 }
@@ -335,12 +520,28 @@ impl Config {
     fn validated(mut self) -> Self {
         let defaults = Self::default();
 
-        if !matches!(self.default_format.as_str(), "table" | "json") {
+        let normalized_fmt = self.default_format.trim().to_ascii_lowercase();
+        if matches!(normalized_fmt.as_str(), "table" | "json") {
+            self.default_format = normalized_fmt;
+        } else {
             eprintln!(
                 "[tokemon] Warning: invalid default_format '{}'; using '{}'",
                 self.default_format, defaults.default_format
             );
             self.default_format = defaults.default_format;
+        }
+
+        for (label, slot) in [
+            ("budget.daily", &mut self.budget.daily),
+            ("budget.weekly", &mut self.budget.weekly),
+            ("budget.monthly", &mut self.budget.monthly),
+        ] {
+            if let Some(limit) = *slot {
+                if !limit.is_finite() || limit <= 0.0 {
+                    eprintln!("[tokemon] Warning: invalid {label} ({limit}); ignoring limit");
+                    *slot = None;
+                }
+            }
         }
 
         // Clamp bucket sizes to sensible ranges
@@ -369,7 +570,7 @@ impl Config {
     pub fn write_default() -> anyhow::Result<PathBuf> {
         let path = Self::config_path();
         if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
+            paths::ensure_private_dir(parent)?;
         }
         let default = Self::default();
         let content = toml::to_string_pretty(&default)?;
@@ -379,6 +580,7 @@ impl Config {
                       # Changes here affect default behavior.\n\
                       # CLI flags always override config values.\n\n";
         fs::write(&path, format!("{header}{content}"))?;
+        let _ = paths::set_private_file_permissions(&path);
         Ok(path)
     }
 
@@ -387,7 +589,7 @@ impl Config {
         let path = Self::config_path();
         let mut document = match fs::read_to_string(&path) {
             Ok(existing) => toml::from_str::<toml::Value>(&existing)
-                .unwrap_or_else(|_| toml::Value::Table(toml::map::Map::new())),
+                .map_err(|e| anyhow::anyhow!("failed to parse {}: {e}", path.display()))?,
             Err(error) if error.kind() == ErrorKind::NotFound => {
                 toml::Value::Table(toml::map::Map::new())
             }
@@ -395,6 +597,21 @@ impl Config {
         };
         let updated = toml::Value::try_from(self)?;
         merge_toml_tables(&mut document, updated);
+        if let Some(budget_table) = document
+            .as_table_mut()
+            .and_then(|t| t.get_mut("budget"))
+            .and_then(toml::Value::as_table_mut)
+        {
+            if self.budget.daily.is_none() {
+                budget_table.remove("daily");
+            }
+            if self.budget.weekly.is_none() {
+                budget_table.remove("weekly");
+            }
+            if self.budget.monthly.is_none() {
+                budget_table.remove("monthly");
+            }
+        }
         write_toml_atomic(&path, &document)
     }
 
@@ -405,52 +622,454 @@ impl Config {
         save_theme_to_path(&Self::config_path(), theme)
     }
 
+    /// Persist only the TUI Bento dashboard layout/mode preferences to disk
+    /// without clobbering unrelated settings or ephemeral CLI flags.
+    pub fn save_bento(bento: BentoConfig) -> anyhow::Result<()> {
+        save_bento_to_path(&Self::config_path(), bento)
+    }
+
     pub fn config_path() -> PathBuf {
         paths::config_dir().join(CONFIG_FILENAME)
     }
+
+    /// Return all known config keys and their effective values in display order.
+    #[must_use]
+    pub fn list_entries(&self) -> Vec<(&'static str, String)> {
+        vec![
+            ("default_command", self.default_command.to_string()),
+            ("default_format", self.default_format.clone()),
+            ("breakdown", self.breakdown.to_string()),
+            ("no_cost", self.no_cost.to_string()),
+            ("offline", self.offline.to_string()),
+            ("providers", self.providers.join(",")),
+            ("sort_order", self.sort_order.to_string()),
+            ("refresh", self.refresh.to_string()),
+            ("reparse", self.reparse.to_string()),
+            ("tick_interval", self.tick_interval.to_string()),
+            ("timezone", self.timezone.to_string()),
+            ("show_sparklines", self.show_sparklines.to_string()),
+            ("sparkline_metric", self.sparkline_metric.to_string()),
+            ("today_bucket_mins", self.today_bucket_mins.to_string()),
+            ("week_bucket_hours", self.week_bucket_hours.to_string()),
+            ("month_bucket_days", self.month_bucket_days.to_string()),
+            ("theme", self.theme.to_string()),
+            ("budget.daily", opt_f64_display(self.budget.daily)),
+            ("budget.weekly", opt_f64_display(self.budget.weekly)),
+            ("budget.monthly", opt_f64_display(self.budget.monthly)),
+            (
+                "budget.workdays_only",
+                self.budget.workdays_only.to_string(),
+            ),
+            ("bento.enabled", self.bento.enabled.to_string()),
+            (
+                "bento.inline_profile",
+                self.bento.inline_profile.to_string(),
+            ),
+            ("bento.breakdown", self.bento.breakdown.to_string()),
+            ("bento.velocity", self.bento.velocity.to_string()),
+            ("bento.bottom_right", self.bento.bottom_right.to_string()),
+            ("columns.date", self.columns.date.to_string()),
+            ("columns.model", self.columns.model.to_string()),
+            (
+                "columns.api_provider",
+                self.columns.api_provider.to_string(),
+            ),
+            ("columns.client", self.columns.client.to_string()),
+            ("columns.input", self.columns.input.to_string()),
+            ("columns.output", self.columns.output.to_string()),
+            ("columns.cache_write", self.columns.cache_write.to_string()),
+            ("columns.cache_read", self.columns.cache_read.to_string()),
+            ("columns.cache_hit", self.columns.cache_hit.to_string()),
+            ("columns.thinking", self.columns.thinking.to_string()),
+            ("columns.requests", self.columns.requests.to_string()),
+            (
+                "columns.total_tokens",
+                self.columns.total_tokens.to_string(),
+            ),
+            ("columns.cost", self.columns.cost.to_string()),
+        ]
+    }
+
+    /// Look up the effective string representation of a single config key.
+    pub fn get_key(&self, key: &str) -> anyhow::Result<String> {
+        let normalized = key.trim();
+        self.list_entries()
+            .into_iter()
+            .find(|(k, _)| *k == normalized)
+            .map(|(_, v)| v)
+            .ok_or_else(|| anyhow::anyhow!("Unknown config key '{normalized}'. Run `tokemon config list` to see available keys."))
+    }
+
+    /// Update a single config key in-memory and persist only that key to the config file.
+    pub fn set_key(&mut self, key: &str, value: &str) -> anyhow::Result<String> {
+        let path = Self::config_path();
+        self.set_key_at_path(&path, key, value)
+    }
+
+    /// Update a single config key and atomically persist the change to `path`.
+    pub fn set_key_at_path(
+        &mut self,
+        path: &Path,
+        key: &str,
+        value: &str,
+    ) -> anyhow::Result<String> {
+        let normalized = key.trim();
+        let update = self.apply_key_value(normalized, value)?;
+        let mut document = load_or_default_toml_doc(path)?;
+        apply_toml_patch(&mut document, update);
+        write_toml_atomic(path, &document)?;
+        self.get_key(normalized)
+    }
+
+    fn apply_key_value(&mut self, key: &str, value: &str) -> anyhow::Result<TomlPatch> {
+        if let Some((section, subkey)) = key.split_once('.') {
+            return match section {
+                "budget" => self.apply_budget_key(subkey, value),
+                "bento" => self.apply_bento_key(subkey, value),
+                "columns" => self.apply_columns_key(subkey, value),
+                _ => anyhow::bail!("Unknown config key '{key}'."),
+            };
+        }
+        self.apply_top_level_key(key, value)
+    }
+
+    fn apply_top_level_key(&mut self, key: &str, value: &str) -> anyhow::Result<TomlPatch> {
+        let trimmed = value.trim();
+        let toml_val = match key {
+            "default_command" => {
+                self.default_command = parse_default_command(trimmed)?;
+                toml::Value::String(self.default_command.to_string())
+            }
+            "default_format" => {
+                let normalized = trimmed.to_ascii_lowercase();
+                if !matches!(normalized.as_str(), "table" | "json") {
+                    anyhow::bail!("default_format must be 'table' or 'json'");
+                }
+                self.default_format = normalized;
+                toml::Value::String(self.default_format.clone())
+            }
+            "breakdown" => set_bool_field(&mut self.breakdown, trimmed)?,
+            "no_cost" => set_bool_field(&mut self.no_cost, trimmed)?,
+            "offline" => set_bool_field(&mut self.offline, trimmed)?,
+            "refresh" => set_bool_field(&mut self.refresh, trimmed)?,
+            "reparse" => set_bool_field(&mut self.reparse, trimmed)?,
+            "show_sparklines" => set_bool_field(&mut self.show_sparklines, trimmed)?,
+            "providers" => {
+                self.providers = value
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .collect();
+                toml::Value::Array(
+                    self.providers
+                        .iter()
+                        .cloned()
+                        .map(toml::Value::String)
+                        .collect(),
+                )
+            }
+            "sort_order" => {
+                self.sort_order = match trimmed.to_ascii_lowercase().as_str() {
+                    "asc" => ConfigSortOrder::Asc,
+                    "desc" => ConfigSortOrder::Desc,
+                    _ => anyhow::bail!("sort_order must be 'asc' or 'desc'"),
+                };
+                toml::Value::String(self.sort_order.to_string())
+            }
+            "tick_interval" => {
+                let v = parse_bounded_u64(trimmed, 0, 300, "tick_interval")?;
+                self.tick_interval = v;
+                toml::Value::Integer(i64::try_from(v)?)
+            }
+            "timezone" => {
+                let tz: TimezoneMode = trimmed.parse().map_err(anyhow::Error::msg)?;
+                self.timezone = tz;
+                toml::Value::String(tz.to_string())
+            }
+            "sparkline_metric" => {
+                self.sparkline_metric = match trimmed.to_ascii_lowercase().as_str() {
+                    "tokens" => SparklineMetric::Tokens,
+                    "cost" => SparklineMetric::Cost,
+                    _ => anyhow::bail!("sparkline_metric must be 'tokens' or 'cost'"),
+                };
+                toml::Value::String(self.sparkline_metric.to_string())
+            }
+            "today_bucket_mins" => {
+                let v = parse_bounded_u64(trimmed, 1, 60, "today_bucket_mins")?;
+                self.today_bucket_mins = v;
+                toml::Value::Integer(i64::try_from(v)?)
+            }
+            "week_bucket_hours" => {
+                let v = parse_bounded_u64(trimmed, 1, 24, "week_bucket_hours")?;
+                self.week_bucket_hours = v;
+                toml::Value::Integer(i64::try_from(v)?)
+            }
+            "month_bucket_days" => {
+                let v = parse_bounded_u64(trimmed, 1, 7, "month_bucket_days")?;
+                self.month_bucket_days = v;
+                toml::Value::Integer(i64::try_from(v)?)
+            }
+            "theme" => {
+                self.theme = match trimmed.to_ascii_lowercase().as_str() {
+                    "dark" => TuiTheme::Dark,
+                    "light" => TuiTheme::Light,
+                    "colorblind" => TuiTheme::Colorblind,
+                    _ => anyhow::bail!("theme must be 'dark', 'light', or 'colorblind'"),
+                };
+                toml::Value::String(self.theme.to_string())
+            }
+            _ => anyhow::bail!("Unknown config key '{key}'."),
+        };
+        Ok(TomlPatch::Set {
+            section: None,
+            key: key.to_string(),
+            value: toml_val,
+        })
+    }
+
+    fn apply_budget_key(&mut self, subkey: &str, value: &str) -> anyhow::Result<TomlPatch> {
+        let trimmed = value.trim();
+        match subkey {
+            "daily" | "weekly" | "monthly" => {
+                let parsed = parse_optional_budget(trimmed)?;
+                let slot = match subkey {
+                    "daily" => &mut self.budget.daily,
+                    "weekly" => &mut self.budget.weekly,
+                    _ => &mut self.budget.monthly,
+                };
+                *slot = parsed;
+                Ok(match parsed {
+                    Some(v) => TomlPatch::Set {
+                        section: Some("budget"),
+                        key: subkey.to_string(),
+                        value: toml::Value::Float(v),
+                    },
+                    None => TomlPatch::Remove {
+                        section: Some("budget"),
+                        key: subkey.to_string(),
+                    },
+                })
+            }
+            "workdays_only" => {
+                let toml_val = set_bool_field(&mut self.budget.workdays_only, trimmed)?;
+                Ok(TomlPatch::Set {
+                    section: Some("budget"),
+                    key: subkey.to_string(),
+                    value: toml_val,
+                })
+            }
+            _ => anyhow::bail!("Unknown config key 'budget.{subkey}'."),
+        }
+    }
+
+    fn apply_bento_key(&mut self, subkey: &str, value: &str) -> anyhow::Result<TomlPatch> {
+        let trimmed = value.trim();
+        let toml_val = match subkey {
+            "enabled" => set_bool_field(&mut self.bento.enabled, trimmed)?,
+            "inline_profile" => {
+                let mode: InlineProfileMode = trimmed.parse().map_err(anyhow::Error::msg)?;
+                self.bento.inline_profile = mode;
+                toml::Value::String(mode.to_string())
+            }
+            "breakdown" => {
+                let mode: BreakdownMode = trimmed.parse().map_err(anyhow::Error::msg)?;
+                self.bento.breakdown = mode;
+                toml::Value::String(mode.to_string())
+            }
+            "velocity" => {
+                let mode: VelocityMode = trimmed.parse().map_err(anyhow::Error::msg)?;
+                self.bento.velocity = mode;
+                toml::Value::String(mode.to_string())
+            }
+            "bottom_right" => {
+                let mode: BottomRightMode = trimmed.parse().map_err(anyhow::Error::msg)?;
+                self.bento.bottom_right = mode;
+                toml::Value::String(mode.to_string())
+            }
+            _ => anyhow::bail!("Unknown config key 'bento.{subkey}'."),
+        };
+        Ok(TomlPatch::Set {
+            section: Some("bento"),
+            key: subkey.to_string(),
+            value: toml_val,
+        })
+    }
+
+    fn apply_columns_key(&mut self, subkey: &str, value: &str) -> anyhow::Result<TomlPatch> {
+        let slot = match subkey {
+            "date" => &mut self.columns.date,
+            "model" => &mut self.columns.model,
+            "api_provider" => &mut self.columns.api_provider,
+            "client" => &mut self.columns.client,
+            "input" => &mut self.columns.input,
+            "output" => &mut self.columns.output,
+            "cache_write" => &mut self.columns.cache_write,
+            "cache_read" => &mut self.columns.cache_read,
+            "cache_hit" => &mut self.columns.cache_hit,
+            "thinking" => &mut self.columns.thinking,
+            "requests" => &mut self.columns.requests,
+            "total_tokens" => &mut self.columns.total_tokens,
+            "cost" => &mut self.columns.cost,
+            _ => anyhow::bail!("Unknown config key 'columns.{subkey}'."),
+        };
+        let toml_val = set_bool_field(slot, value.trim())?;
+        Ok(TomlPatch::Set {
+            section: Some("columns"),
+            key: subkey.to_string(),
+            value: toml_val,
+        })
+    }
 }
 
-fn save_theme_to_path(path: &Path, theme: TuiTheme) -> anyhow::Result<()> {
-    let mut document = match fs::read_to_string(path) {
-        Ok(existing) => toml::from_str::<toml::Value>(&existing)
-            .unwrap_or_else(|_| toml::Value::Table(toml::map::Map::new())),
+enum TomlPatch {
+    Set {
+        section: Option<&'static str>,
+        key: String,
+        value: toml::Value,
+    },
+    Remove {
+        section: Option<&'static str>,
+        key: String,
+    },
+}
+
+fn apply_toml_patch(document: &mut toml::Value, patch: TomlPatch) {
+    let Some(root) = document.as_table_mut() else {
+        return;
+    };
+    match patch {
+        TomlPatch::Set {
+            section: None,
+            key,
+            value,
+        } => {
+            root.insert(key, value);
+        }
+        TomlPatch::Set {
+            section: Some(sec),
+            key,
+            value,
+        } => {
+            let entry = root
+                .entry(sec.to_string())
+                .or_insert_with(|| toml::Value::Table(toml::map::Map::new()));
+            if !entry.is_table() {
+                *entry = toml::Value::Table(toml::map::Map::new());
+            }
+            if let Some(subtable) = entry.as_table_mut() {
+                subtable.insert(key, value);
+            }
+        }
+        TomlPatch::Remove { section: None, key } => {
+            root.remove(&key);
+        }
+        TomlPatch::Remove {
+            section: Some(sec),
+            key,
+        } => {
+            if let Some(subtable) = root.get_mut(sec).and_then(toml::Value::as_table_mut) {
+                subtable.remove(&key);
+            }
+        }
+    }
+}
+
+fn opt_f64_display(val: Option<f64>) -> String {
+    val.map_or_else(|| "unset".to_string(), |v| format!("{v:.2}"))
+}
+
+fn set_bool_field(target: &mut bool, raw: &str) -> anyhow::Result<toml::Value> {
+    let parsed = match raw.to_ascii_lowercase().as_str() {
+        "true" | "yes" | "on" | "1" => true,
+        "false" | "no" | "off" | "0" => false,
+        _ => anyhow::bail!("invalid boolean '{raw}'; expected true/false"),
+    };
+    *target = parsed;
+    Ok(toml::Value::Boolean(parsed))
+}
+
+fn parse_default_command(raw: &str) -> anyhow::Result<DefaultCommand> {
+    match raw.to_ascii_lowercase().as_str() {
+        "daily" => Ok(DefaultCommand::Daily),
+        "weekly" => Ok(DefaultCommand::Weekly),
+        "monthly" => Ok(DefaultCommand::Monthly),
+        _ => anyhow::bail!("default_command must be 'daily', 'weekly', or 'monthly'"),
+    }
+}
+
+fn parse_bounded_u64(raw: &str, min: u64, max: u64, name: &str) -> anyhow::Result<u64> {
+    let v: u64 = raw
+        .parse()
+        .map_err(|_| anyhow::anyhow!("{name} must be an integer between {min} and {max}"))?;
+    if !(min..=max).contains(&v) {
+        anyhow::bail!("{name} must be between {min} and {max}");
+    }
+    Ok(v)
+}
+
+fn parse_optional_budget(raw: &str) -> anyhow::Result<Option<f64>> {
+    if raw.is_empty()
+        || raw.eq_ignore_ascii_case("none")
+        || raw.eq_ignore_ascii_case("unset")
+        || raw.eq_ignore_ascii_case("null")
+    {
+        return Ok(None);
+    }
+    let v: f64 = raw
+        .parse()
+        .map_err(|_| anyhow::anyhow!("budget limit must be a positive number or 'unset'"))?;
+    if v > 0.0 && v.is_finite() {
+        Ok(Some(v))
+    } else {
+        anyhow::bail!("budget limit must be a positive finite number");
+    }
+}
+
+fn load_or_default_toml_doc(path: &Path) -> anyhow::Result<toml::Value> {
+    let document = match fs::read_to_string(path) {
+        Ok(existing) => {
+            let parsed = toml::from_str::<toml::Value>(&existing)
+                .map_err(|e| anyhow::anyhow!("failed to parse {}: {e}", path.display()))?;
+            if !parsed.is_table() {
+                anyhow::bail!("expected top-level TOML table in {}", path.display());
+            }
+            parsed
+        }
         Err(error) if error.kind() == ErrorKind::NotFound => {
             toml::Value::try_from(Config::default())?
         }
         Err(error) => return Err(error.into()),
     };
-    if !document.is_table() {
-        document = toml::Value::Table(toml::map::Map::new());
-    }
+    Ok(document)
+}
+
+fn save_theme_to_path(path: &Path, theme: TuiTheme) -> anyhow::Result<()> {
+    let mut document = load_or_default_toml_doc(path)?;
     if let Some(table) = document.as_table_mut() {
         table.insert("theme".to_string(), toml::Value::String(theme.to_string()));
     }
     write_toml_atomic(path, &document)
 }
 
-fn write_toml_atomic(path: &Path, document: &toml::Value) -> anyhow::Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
+fn save_bento_to_path(path: &Path, bento: BentoConfig) -> anyhow::Result<()> {
+    let mut document = load_or_default_toml_doc(path)?;
+    let bento_value = toml::Value::try_from(bento)?;
+    if let Some(table) = document.as_table_mut() {
+        table.insert("bento".to_string(), bento_value);
     }
+    write_toml_atomic(path, &document)
+}
+
+fn write_toml_atomic(path: &Path, document: &toml::Value) -> anyhow::Result<()> {
     let content = toml::to_string_pretty(document)?;
     let header = "# Tokemon configuration\n\
                   # Location: ~/.config/tokemon/config.toml\n\
                   #\n\
                   # Changes here affect default behavior.\n\
                   # CLI flags always override config values.\n\n";
-    let temporary_path = path.with_extension(format!("toml.{}.tmp", std::process::id()));
-    fs::write(&temporary_path, format!("{header}{content}"))?;
-    match fs::rename(&temporary_path, path) {
-        Ok(()) => {}
-        Err(error) if error.kind() == ErrorKind::AlreadyExists => {
-            fs::remove_file(path)?;
-            fs::rename(&temporary_path, path)?;
-        }
-        Err(error) => {
-            let _ = fs::remove_file(&temporary_path);
-            return Err(error.into());
-        }
-    }
+    let payload = format!("{header}{content}");
+    paths::write_file_atomic_private(path, payload.as_bytes(), true)?;
     Ok(())
 }
 
@@ -671,5 +1290,145 @@ mod tests {
         assert_eq!(decoded.theme, TuiTheme::Colorblind);
         assert!(decoded.providers.is_empty());
         assert!(!decoded.no_cost);
+    }
+
+    #[test]
+    fn save_bento_persists_tile_preferences_without_clobbering_other_fields() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("config.toml");
+
+        fs::write(
+            &path,
+            r#"
+            providers = ["claude-code"]
+            theme = "dark"
+            custom_tag = 42
+            "#,
+        )
+        .expect("write initial config");
+
+        let bento = BentoConfig {
+            enabled: false,
+            inline_profile: InlineProfileMode::Shown,
+            breakdown: BreakdownMode::ApiProviders,
+            velocity: VelocityMode::Daily14d,
+            bottom_right: BottomRightMode::Heatmap,
+        };
+        save_bento_to_path(&path, bento).expect("save bento");
+
+        let raw = fs::read_to_string(&path).expect("read saved config");
+        let doc: toml::Value = toml::from_str(&raw).expect("valid toml");
+        assert_eq!(doc["custom_tag"].as_integer(), Some(42));
+        let decoded: Config = toml::from_str(&raw).expect("decode config");
+        assert_eq!(decoded.providers, vec!["claude-code"]);
+        assert_eq!(decoded.theme, TuiTheme::Dark);
+        assert_eq!(decoded.bento, bento);
+    }
+
+    #[test]
+    fn timezone_iana_roundtrips_toml_and_rejects_invalid_zone() {
+        let mut cfg = Config::default();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("config.toml");
+
+        let val = cfg
+            .set_key_at_path(&path, "timezone", "America/New_York")
+            .expect("set IANA timezone");
+        assert_eq!(val, "America/New_York");
+        assert_eq!(
+            cfg.timezone,
+            TimezoneMode::Iana(chrono_tz::America::New_York)
+        );
+
+        let raw = fs::read_to_string(&path).expect("read config");
+        let reparsed: Config = toml::from_str(&raw).expect("deserialize IANA tz");
+        assert_eq!(
+            reparsed.timezone,
+            TimezoneMode::Iana(chrono_tz::America::New_York)
+        );
+
+        let err = cfg
+            .set_key_at_path(&path, "timezone", "Mars/Olympus_Mons")
+            .unwrap_err();
+        assert!(err.to_string().contains("invalid timezone"), "{err}");
+        assert!(toml::from_str::<Config>("timezone = \"Invalid/Zone\"").is_err());
+    }
+
+    #[test]
+    fn config_get_set_list_preserves_unknown_keys() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("config.toml");
+        fs::write(&path, "custom_tag = \"keep-me\"\ntheme = \"dark\"\n").unwrap();
+
+        let mut cfg = Config::default();
+        assert_eq!(
+            cfg.set_key_at_path(&path, "budget.workdays_only", "true")
+                .unwrap(),
+            "true"
+        );
+        assert_eq!(
+            cfg.set_key_at_path(&path, "budget.weekly", "125.5")
+                .unwrap(),
+            "125.50"
+        );
+        assert_eq!(cfg.get_key("budget.weekly").unwrap(), "125.50");
+        assert!(cfg
+            .list_entries()
+            .iter()
+            .any(|(k, v)| *k == "budget.workdays_only" && v == "true"));
+
+        let raw = fs::read_to_string(&path).unwrap();
+        let doc: toml::Value = toml::from_str(&raw).unwrap();
+        assert_eq!(doc["custom_tag"].as_str(), Some("keep-me"));
+
+        assert_eq!(
+            cfg.set_key_at_path(&path, "budget.weekly", "unset")
+                .unwrap(),
+            "unset"
+        );
+        assert_eq!(cfg.budget.weekly, None);
+        let raw_after_unset = fs::read_to_string(&path).unwrap();
+        let doc_after_unset: toml::Value = toml::from_str(&raw_after_unset).unwrap();
+        assert!(doc_after_unset
+            .get("budget")
+            .and_then(|b| b.get("weekly"))
+            .is_none());
+    }
+
+    #[test]
+    fn malformed_config_save_fails_without_clobbering_and_validated_sanitizes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let bad_path = dir.path().join("bad_config.toml");
+        let malformed = "theme = [\n# broken toml\n";
+        fs::write(&bad_path, malformed).unwrap();
+
+        let mut cfg = Config::default();
+        assert!(cfg.set_key_at_path(&bad_path, "theme", "light").is_err());
+        assert_eq!(fs::read_to_string(&bad_path).unwrap(), malformed);
+
+        let mut dirty_cfg = Config {
+            default_format: "  JSON ".to_string(),
+            budget: BudgetConfig {
+                daily: Some(-10.0),
+                weekly: Some(f64::NAN),
+                monthly: Some(0.0),
+                workdays_only: true,
+            },
+            ..Config::default()
+        }
+        .validated();
+        assert_eq!(dirty_cfg.default_format, "json");
+        assert_eq!(dirty_cfg.budget.daily, None);
+        assert_eq!(dirty_cfg.budget.weekly, None);
+        assert_eq!(dirty_cfg.budget.monthly, None);
+        assert!(dirty_cfg.budget.workdays_only);
+
+        let valid_path = dir.path().join("valid.toml");
+        assert_eq!(
+            dirty_cfg
+                .set_key_at_path(&valid_path, "default_format", "TABLE")
+                .unwrap(),
+            "table"
+        );
     }
 }

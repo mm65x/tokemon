@@ -43,6 +43,10 @@ pub struct DoctorEnvironment {
     pub resolved_config_dir: String,
     pub cache_db_path: String,
     pub cache_db_exists: bool,
+    #[serde(default)]
+    pub preserved_entries: usize,
+    #[serde(default)]
+    pub unfrozen_preserved_entries: usize,
 }
 
 /// Per-provider discovery and environment override diagnostics.
@@ -201,6 +205,14 @@ pub fn build_report(
 
 fn collect_environment() -> DoctorEnvironment {
     let cache_db_path = Cache::cache_file_path();
+    let cache_db_exists = cache_db_path.is_file();
+    let stats = if cache_db_exists {
+        Cache::open_read_only_path(&cache_db_path, std::time::Duration::from_secs(1))
+            .and_then(|c| c.preserved_stats())
+            .unwrap_or_default()
+    } else {
+        crate::cache::PreservedStats::default()
+    };
     DoctorEnvironment {
         tokemon_home: env_non_empty("TOKEMON_HOME"),
         tokemon_cache_dir: env_non_empty("TOKEMON_CACHE_DIR"),
@@ -208,7 +220,9 @@ fn collect_environment() -> DoctorEnvironment {
         resolved_cache_dir: paths::cache_dir().display().to_string(),
         resolved_config_dir: paths::config_dir().display().to_string(),
         cache_db_path: cache_db_path.display().to_string(),
-        cache_db_exists: cache_db_path.is_file(),
+        cache_db_exists,
+        preserved_entries: stats.preserved_entries,
+        unfrozen_preserved_entries: stats.unfrozen_preserved_entries,
     }
 }
 
@@ -717,6 +731,12 @@ pub fn format_doctor_text(report: &DoctorReport) -> String {
         out.push(format!(
             "TOKEMON_HOME={}",
             abbreviate_home_with(thome, &home)
+        ));
+    }
+    if report.environment.preserved_entries > 0 {
+        out.push(format!(
+            "Preserved:  {} entries ({} pending cost freeze)",
+            report.environment.preserved_entries, report.environment.unfrozen_preserved_entries
         ));
     }
 

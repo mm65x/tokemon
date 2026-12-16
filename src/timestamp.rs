@@ -69,6 +69,7 @@ pub fn date_for(ts: DateTime<Utc>, tz: TimezoneMode) -> NaiveDate {
     match tz {
         TimezoneMode::Utc => ts.date_naive(),
         TimezoneMode::Local => ts.with_timezone(&Local).date_naive(),
+        TimezoneMode::Iana(iana) => ts.with_timezone(&iana).date_naive(),
     }
 }
 
@@ -81,6 +82,10 @@ pub fn hour_minute_in(ts: DateTime<Utc>, tz: TimezoneMode) -> (u32, u32) {
             let local = ts.with_timezone(&Local);
             (local.hour(), local.minute())
         }
+        TimezoneMode::Iana(iana) => {
+            let zoned = ts.with_timezone(&iana);
+            (zoned.hour(), zoned.minute())
+        }
     }
 }
 
@@ -90,26 +95,47 @@ pub fn format_hhmm_in(ts: DateTime<Utc>, tz: TimezoneMode) -> String {
     match tz {
         TimezoneMode::Utc => ts.format("%H:%M").to_string(),
         TimezoneMode::Local => ts.with_timezone(&Local).format("%H:%M").to_string(),
+        TimezoneMode::Iana(iana) => ts.with_timezone(&iana).format("%H:%M").to_string(),
+    }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn resolve_midnight_with_resolver<F>(date: NaiveDate, mut resolve: F) -> DateTime<Utc>
+where
+    F: FnMut(chrono::NaiveDateTime) -> Option<DateTime<Utc>>,
+{
+    for hour in 0..=2 {
+        if let Some(naive) = date.and_hms_opt(hour, 0, 0) {
+            if let Some(dt) = resolve(naive) {
+                return dt;
+            }
+        }
+    }
+    date.and_hms_opt(0, 0, 0).unwrap_or_default().and_utc()
+}
+
+fn resolve_midnight<Tz: TimeZone>(tz: &Tz, date: NaiveDate) -> DateTime<Utc> {
+    resolve_midnight_with_resolver(date, |naive| {
+        tz.from_local_datetime(&naive)
+            .earliest()
+            .map(|dt| dt.to_utc())
+    })
+}
+
+/// Return the start of `date` in the given timezone, as a UTC instant.
+#[must_use]
+pub fn day_start_utc(date: NaiveDate, tz: TimezoneMode) -> DateTime<Utc> {
+    match tz {
+        TimezoneMode::Utc => date.and_hms_opt(0, 0, 0).unwrap_or_default().and_utc(),
+        TimezoneMode::Local => resolve_midnight(&Local, date),
+        TimezoneMode::Iana(iana) => resolve_midnight(&iana, date),
     }
 }
 
 /// Return the start of the calendar day containing `ts` under `tz`, as a UTC instant.
 #[must_use]
 pub fn start_of_day_in(ts: DateTime<Utc>, tz: TimezoneMode) -> DateTime<Utc> {
-    match tz {
-        TimezoneMode::Utc => ts
-            .with_hour(0)
-            .and_then(|v| v.with_minute(0))
-            .and_then(|v| v.with_second(0))
-            .and_then(|v| v.with_nanosecond(0))
-            .unwrap_or(ts),
-        TimezoneMode::Local => {
-            let date = ts.with_timezone(&Local).date_naive();
-            date.and_hms_opt(0, 0, 0)
-                .and_then(|naive| Local.from_local_datetime(&naive).earliest())
-                .map_or_else(|| start_of_day_in(ts, TimezoneMode::Utc), |dt| dt.to_utc())
-        }
-    }
+    day_start_utc(date_for(ts, tz), tz)
 }
 
 /// Return today's date in the given timezone.
@@ -235,6 +261,41 @@ mod tests {
         assert_eq!(
             start_of_day_in(ts, TimezoneMode::Utc),
             DateTime::parse_from_rfc3339("2026-06-15T00:00:00Z")
+                .unwrap()
+                .to_utc()
+        );
+    }
+
+    #[test]
+    fn iana_timezone_handles_midnight_boundary_and_dst_transitions() {
+        let ny = TimezoneMode::Iana(chrono_tz::America::New_York);
+        // 2026-06-15 03:30 UTC is 2026-06-14 23:30 EDT in New York
+        let late_utc = DateTime::parse_from_rfc3339("2026-06-15T03:30:00Z")
+            .unwrap()
+            .to_utc();
+        assert_eq!(
+            date_for(late_utc, ny),
+            NaiveDate::from_ymd_opt(2026, 6, 14).unwrap()
+        );
+        assert_eq!(hour_minute_in(late_utc, ny), (23, 30));
+        assert_eq!(format_hhmm_in(late_utc, ny), "23:30");
+
+        // Sao Paulo 2018-11-04 sprang forward right at 00:00 -> 01:00 (-02:00)
+        let sp = TimezoneMode::Iana(chrono_tz::America::Sao_Paulo);
+        let dst_date = NaiveDate::from_ymd_opt(2018, 11, 4).unwrap();
+        let start = day_start_utc(dst_date, sp);
+        assert_eq!(
+            start,
+            DateTime::parse_from_rfc3339("2018-11-04T03:00:00Z")
+                .unwrap()
+                .to_utc()
+        );
+
+        // Fall-back day in New York (2026-11-01): still starts at EDT 04:00Z
+        let fallback_date = NaiveDate::from_ymd_opt(2026, 11, 1).unwrap();
+        assert_eq!(
+            day_start_utc(fallback_date, ny),
+            DateTime::parse_from_rfc3339("2026-11-01T04:00:00Z")
                 .unwrap()
                 .to_utc()
         );

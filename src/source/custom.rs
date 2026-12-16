@@ -42,8 +42,8 @@ pub fn load_definitions() -> Vec<(PathBuf, CustomSourceDefinition)> {
 pub fn save_definition(definition: &CustomSourceDefinition) -> anyhow::Result<PathBuf> {
     CustomSource::from_definition(definition.clone())?;
     let path = definition_path(&definition.name);
-    fs::create_dir_all(definition_dir())?;
-    fs::write(&path, toml::to_string_pretty(definition)?)?;
+    let encoded = toml::to_string_pretty(definition)?;
+    paths::write_file_atomic_private(&path, encoded.as_bytes(), true)?;
     Ok(path)
 }
 

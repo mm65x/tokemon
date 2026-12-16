@@ -364,6 +364,8 @@ pub struct StatusReport {
     pub unpriced_models: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub priced_coverage_pct: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_warmth: Option<crate::pacemaker::CacheWarmth>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -672,6 +674,7 @@ mod tests {
             unpriced_requests: 0,
             unpriced_models: Vec::new(),
             priced_coverage_pct: None,
+            cache_warmth: None,
         };
 
         let value = serde_json::to_value(&status).expect("status should serialize");

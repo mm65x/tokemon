@@ -26,6 +26,7 @@ pub(crate) enum SettingField {
     BudgetDaily,
     BudgetWeekly,
     BudgetMonthly,
+    BudgetWorkdaysOnly,
     Providers,
     ColDate,
     ColModel,
@@ -44,7 +45,7 @@ pub(crate) enum SettingField {
 
 impl SettingField {
     /// Total number of settings fields.
-    pub const COUNT: usize = 33;
+    pub const COUNT: usize = 34;
 
     /// All fields in display order.
     pub const ALL: [Self; Self::COUNT] = [
@@ -67,6 +68,7 @@ impl SettingField {
         Self::BudgetDaily,
         Self::BudgetWeekly,
         Self::BudgetMonthly,
+        Self::BudgetWorkdaysOnly,
         Self::Providers,
         Self::ColDate,
         Self::ColModel,
@@ -106,6 +108,7 @@ impl SettingField {
             Self::BudgetDaily => "Daily Budget ($)",
             Self::BudgetWeekly => "Weekly Budget ($)",
             Self::BudgetMonthly => "Monthly Budget ($)",
+            Self::BudgetWorkdaysOnly => "Workdays-Only Pacing",
             Self::Providers => "Providers (comma-separated)",
             Self::ColDate => "Date",
             Self::ColModel => "Model",
@@ -148,6 +151,7 @@ impl SettingField {
                 | Self::Refresh
                 | Self::Reparse
                 | Self::ShowSparklines
+                | Self::BudgetWorkdaysOnly
                 | Self::ColDate
                 | Self::ColModel
                 | Self::ColApiProvider
@@ -169,8 +173,7 @@ impl SettingField {
     pub fn is_enum(self) -> bool {
         matches!(
             self,
-            Self::Timezone
-                | Self::Theme
+            Self::Theme
                 | Self::DefaultCommand
                 | Self::DefaultFormat
                 | Self::SortOrder
@@ -181,7 +184,7 @@ impl SettingField {
     /// Whether this field accepts free-form text input.
     #[must_use]
     pub fn is_text(self) -> bool {
-        matches!(self, Self::Providers)
+        matches!(self, Self::Providers | Self::Timezone)
     }
 
     /// Get the current value as a display string from a config.
@@ -223,6 +226,7 @@ impl SettingField {
                 .budget
                 .monthly
                 .map_or("--".to_string(), |v| format!("{v:.2}")),
+            Self::BudgetWorkdaysOnly => bool_display(config.budget.workdays_only),
             Self::Providers => {
                 if config.providers.is_empty() {
                     "(all)".to_string()
@@ -255,6 +259,9 @@ impl SettingField {
             Self::Refresh => config.refresh = !config.refresh,
             Self::Reparse => config.reparse = !config.reparse,
             Self::ShowSparklines => config.show_sparklines = !config.show_sparklines,
+            Self::BudgetWorkdaysOnly => {
+                config.budget.workdays_only = !config.budget.workdays_only;
+            }
             Self::ColDate => config.columns.date = !config.columns.date,
             Self::ColModel => config.columns.model = !config.columns.model,
             Self::ColApiProvider => config.columns.api_provider = !config.columns.api_provider,
@@ -275,9 +282,6 @@ impl SettingField {
     /// Cycle an enum field to its next value. No-op for non-enum fields.
     pub fn cycle_enum(self, config: &mut Config) {
         match self {
-            Self::Timezone => {
-                config.timezone = config.timezone.next();
-            }
             Self::Theme => {
                 config.theme = config.theme.cycle();
             }
@@ -357,6 +361,13 @@ impl SettingField {
                     .collect();
                 Ok(())
             }
+            Self::Timezone => match value.trim().parse::<crate::config::TimezoneMode>() {
+                Ok(tz) => {
+                    config.timezone = tz;
+                    Ok(())
+                }
+                Err(_) => Err("Enter utc, local, or a valid IANA timezone (e.g. America/New_York)"),
+            },
             _ => Err("This setting is not text-editable"),
         }
     }
@@ -382,6 +393,7 @@ impl SettingField {
                 .monthly
                 .map_or(String::new(), |v| format!("{v:.2}")),
             Self::Providers => config.providers.join(", "),
+            Self::Timezone => config.timezone.to_string(),
             _ => String::new(),
         }
     }
@@ -524,5 +536,37 @@ mod tests {
 
         SettingField::Theme.cycle_enum(&mut config);
         assert_eq!(SettingField::Theme.display_value(&config), "Dark");
+    }
+
+    #[test]
+    fn timezone_field_is_text_editable_with_iana_validation() {
+        let mut config = Config::default();
+        assert!(!SettingField::Timezone.is_enum());
+        assert!(SettingField::Timezone.is_text());
+        assert_eq!(SettingField::Timezone.edit_value(&config), "utc");
+
+        SettingField::Timezone
+            .apply_value(&mut config, "America/New_York")
+            .expect("valid IANA timezone");
+        assert_eq!(
+            SettingField::Timezone.edit_value(&config),
+            "America/New_York"
+        );
+        assert_eq!(
+            config.timezone,
+            crate::config::TimezoneMode::Iana(chrono_tz::America::New_York)
+        );
+
+        assert!(SettingField::Timezone
+            .apply_value(&mut config, "Mars/Olympus_Mons")
+            .is_err());
+        SettingField::Timezone
+            .apply_value(&mut config, "local")
+            .expect("local tz");
+        assert_eq!(config.timezone, crate::config::TimezoneMode::Local);
+        SettingField::Timezone
+            .apply_value(&mut config, "utc")
+            .expect("utc tz");
+        assert_eq!(config.timezone, crate::config::TimezoneMode::Utc);
     }
 }

@@ -93,6 +93,17 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
         ));
     }
 
+    if let Some(ref warmth) = app.cache_warmth {
+        push_cache_warmth_badge(
+            &mut brand_spans,
+            warmth,
+            sep,
+            sep_len,
+            prov_reserved,
+            left_width,
+        );
+    }
+
     if let Some(badge_text) = prov_badge {
         brand_spans.push(Span::styled(sep, theme::text_dim()));
         brand_spans.push(Span::styled(
@@ -120,4 +131,48 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
     let mut out: String = s.chars().take(max_chars - 1).collect();
     out.push('…');
     out
+}
+
+fn push_cache_warmth_badge(
+    brand_spans: &mut Vec<Span<'static>>,
+    warmth: &crate::pacemaker::CacheWarmth,
+    sep: &'static str,
+    sep_len: usize,
+    prov_reserved: usize,
+    left_width: usize,
+) {
+    let used_len: usize = brand_spans.iter().map(|s| s.content.chars().count()).sum();
+    let mins = warmth.remaining_secs / 60;
+    let secs = warmth.remaining_secs % 60;
+    let full_badge = warmth.rebuild_cost_usd.map_or_else(
+        || format!("⏱ {mins:02}:{secs:02}"),
+        |cost| {
+            format!(
+                "⏱ {mins:02}:{secs:02} · ~{}",
+                crate::render::format_cost(cost)
+            )
+        },
+    );
+    let short_badge = format!("⏱ {mins:02}:{secs:02}");
+    let badge = if used_len + sep_len + full_badge.chars().count() + prov_reserved <= left_width {
+        Some(full_badge)
+    } else if used_len + sep_len + short_badge.chars().count() + prov_reserved <= left_width {
+        Some(short_badge)
+    } else {
+        None
+    };
+    if let Some(cache_badge) = badge {
+        let color = if warmth.remaining_secs <= 30 {
+            theme::red()
+        } else if warmth.remaining_secs <= 90 {
+            theme::yellow()
+        } else {
+            theme::green()
+        };
+        brand_spans.push(Span::styled(sep, theme::text_dim()));
+        brand_spans.push(Span::styled(
+            cache_badge,
+            Style::default().fg(color).bg(theme::bg()),
+        ));
+    }
 }

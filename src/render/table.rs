@@ -924,8 +924,13 @@ pub(crate) fn render_budget(status: &crate::pacemaker::BudgetStatus) -> String {
                 Some(p) => format!("proj ${p:.2}"),
                 None => "proj —".to_string(),
             };
+            let cadence = if status.workdays_only && *label != "Daily" {
+                "  (workdays)"
+            } else {
+                ""
+            };
             out.push(format!(
-                "{:<8} ${:>8.2} / ${:<8.2} [{}] {:>5.1}%  {:<4}  [{}]  {}",
+                "{:<8} ${:>8.2} / ${:<8.2} [{}] {:>5.1}%  {:<4}  [{}]  {}{}",
                 format!("{label}:"),
                 spent,
                 limit,
@@ -933,7 +938,8 @@ pub(crate) fn render_budget(status: &crate::pacemaker::BudgetStatus) -> String {
                 pct,
                 status_flag,
                 bp.pace_status.label(),
-                proj
+                proj,
+                cadence
             ));
         }
     }
@@ -1351,6 +1357,7 @@ mod tests {
                 pace_status: PaceStatus::Ahead,
             }),
             monthly: None,
+            workdays_only: false,
         };
 
         let rendered = super::render_budget(&status);
@@ -1360,6 +1367,14 @@ mod tests {
         assert!(rendered.contains("Weekly:"));
         assert!(rendered.contains("[ahead]"));
         assert!(rendered.contains("proj $120.00"));
+        assert!(!rendered.contains("(workdays)"));
+
+        let workday_status = BudgetStatus {
+            workdays_only: true,
+            ..status
+        };
+        let workday_rendered = super::render_budget(&workday_status);
+        assert!(workday_rendered.contains("(workdays)"));
 
         // Exact 100% spend must be flagged OVER consistently with exit codes & MCP
         let at_limit = BudgetStatus {
@@ -1371,6 +1386,7 @@ mod tests {
             }),
             weekly: None,
             monthly: None,
+            workdays_only: false,
         };
         assert!(super::render_budget(&at_limit).contains("OVER"));
     }

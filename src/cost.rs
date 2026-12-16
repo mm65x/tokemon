@@ -273,9 +273,10 @@ impl PricingEngine {
                     Ok(mut engine) => {
                         // Save to cache only if valid
                         if let Some(parent) = cache_path.parent() {
-                            let _ = fs::create_dir_all(parent);
+                            let _ = paths::ensure_private_dir(parent);
                         }
                         if fs::write(&cache_path, &data).is_ok() {
+                            let _ = paths::set_private_file_permissions(&cache_path);
                             Self::write_compact_cache(&cache_path, &compact_path, &engine.models);
                             engine.snapshot_age_days = Self::file_age_days(&cache_path);
                         } else {
@@ -392,6 +393,83 @@ impl PricingEngine {
             }
         }
         saved
+    }
+
+    /// Compute catalog/override USD cost for a single record without mutating it.
+    #[cfg(test)]
+    #[must_use]
+    pub fn price_record(&self, entry: &Record) -> Option<f64> {
+        let model = entry.model.as_deref().filter(|m| !m.trim().is_empty())?;
+        let pricing = self.find_pricing(model)?;
+        Some(calculate_entry_cost(entry, pricing))
+    }
+
+    /// Resolve catalog/override pricing for `model` (exposed crate-internally for batch caching).
+    #[must_use]
+    pub(crate) fn resolve_model_pricing(&self, model: &str) -> Option<&ModelPricing> {
+        self.find_pricing(model)
+    }
+
+    /// Compute USD cost from an already-resolved [`ModelPricing`] entry.
+    #[must_use]
+    pub(crate) fn compute_entry_cost(entry: &Record, pricing: &ModelPricing) -> f64 {
+        calculate_entry_cost(entry, pricing)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn parse_pricing_for_test(raw: &str) -> Result<Self> {
+        Self::parse_pricing(raw)
+    }
+
+    /// Estimate the incremental USD rebuild penalty if `warm_tokens` drop out of cache
+    /// and must be re-written rather than served as cache reads.
+    #[must_use]
+    pub fn estimate_cache_rebuild_cost(
+        &self,
+        model: &str,
+        warm_tokens: u64,
+        is_1h: bool,
+    ) -> Option<f64> {
+        if warm_tokens == 0 || model.trim().is_empty() || !self.has_prices() {
+            return None;
+        }
+        let pricing = self.find_pricing(model)?;
+        let long_ctx = warm_tokens > LONG_CONTEXT_THRESHOLD_TOKENS;
+        let input_rate = if long_ctx {
+            pricing
+                .input_cost_per_token_above_200k
+                .or(pricing.input_cost_per_token)
+        } else {
+            pricing.input_cost_per_token
+        }
+        .unwrap_or(0.0);
+        let read_rate = if long_ctx {
+            pricing
+                .cache_read_cost_above_200k
+                .or(pricing.cache_read_cost)
+        } else {
+            pricing.cache_read_cost
+        }
+        .unwrap_or(input_rate);
+        let write_rate = if is_1h {
+            if long_ctx {
+                pricing
+                    .cache_creation_1h_cost_above_200k
+                    .or(pricing.cache_creation_1h_cost)
+            } else {
+                pricing.cache_creation_1h_cost
+            }
+            .unwrap_or(2.0 * input_rate)
+        } else if long_ctx {
+            pricing
+                .cache_creation_cost_above_200k
+                .or(pricing.cache_creation_cost)
+                .unwrap_or(input_rate)
+        } else {
+            pricing.cache_creation_cost.unwrap_or(input_rate)
+        };
+        let delta = (write_rate - read_rate).max(0.0);
+        (delta > 0.0).then_some((warm_tokens as f64) * delta)
     }
 
     /// Resolve model pricing, preferring an explicit Vertex route.
@@ -624,7 +702,9 @@ impl PricingEngine {
             models: models.clone(),
         };
         if let Ok(encoded) = serde_json::to_string(&compact) {
-            let _ = fs::write(compact_path, encoded);
+            if fs::write(compact_path, encoded).is_ok() {
+                let _ = paths::set_private_file_permissions(compact_path);
+            }
         }
     }
 
@@ -1492,5 +1572,89 @@ mod tests {
             Some(0.009)
         );
         assert!(refreshed.find_pricing("gpt-4o-mini").is_none());
+    }
+
+    #[test]
+    fn estimate_cache_rebuild_cost_accounts_for_5m_and_1h_tiers() {
+        let json = r#"{
+            "anthropic/claude-opus-4-6": {
+                "input_cost_per_token": 0.000005,
+                "output_cost_per_token": 0.000025,
+                "cache_read_input_token_cost": 0.0000005,
+                "cache_creation_input_token_cost": 0.00000625,
+                "cache_creation_input_token_cost_above_1hr": 0.000010
+            }
+        }"#;
+        let engine = PricingEngine::parse_pricing(json).unwrap();
+        // 5m delta = 0.00000625 - 0.0000005 = 0.00000575/tok -> 100k toks = $0.575
+        let cost_5m = engine
+            .estimate_cache_rebuild_cost("claude-opus-4-6", 100_000, false)
+            .expect("5m rebuild cost");
+        assert!((cost_5m - 0.575).abs() < 1e-6);
+
+        // 1h delta = 0.000010 - 0.0000005 = 0.0000095/tok -> 100k toks = $0.95
+        let cost_1h = engine
+            .estimate_cache_rebuild_cost("claude-opus-4-6", 100_000, true)
+            .expect("1h rebuild cost");
+        assert!((cost_1h - 0.95).abs() < 1e-6);
+
+        assert_eq!(
+            engine.estimate_cache_rebuild_cost("claude-opus-4-6", 0, false),
+            None
+        );
+    }
+
+    #[test]
+    fn price_record_computes_cost_without_mutating_entry() {
+        let json = r#"{
+            "claude-sonnet-4-6": {
+                "input_cost_per_token": 0.000003,
+                "output_cost_per_token": 0.000015
+            }
+        }"#;
+        let engine = PricingEngine::parse_pricing(json).unwrap();
+        let rec = Record {
+            timestamp: chrono::Utc::now(),
+            provider: std::borrow::Cow::Borrowed("claude-code"),
+            model: Some("claude-sonnet-4-6".to_string()),
+            input_tokens: 1_000,
+            output_tokens: 200,
+            cache_read_tokens: 0,
+            cache_creation_tokens: 0,
+            cache_creation_1h_tokens: 0,
+            thinking_tokens: 0,
+            cost_usd: None,
+            message_id: None,
+            request_id: None,
+            session_id: None,
+        };
+        let priced = engine.price_record(&rec).expect("priced");
+        assert!((priced - 0.006).abs() < 1e-9);
+    }
+
+    #[test]
+    fn estimate_cache_rebuild_cost_applies_long_context_and_1h_fallback() {
+        let json = r#"{
+            "anthropic/claude-sonnet-4-6": {
+                "input_cost_per_token": 0.000003,
+                "input_cost_per_token_above_200k_tokens": 0.000006,
+                "cache_read_input_token_cost": 0.0000003,
+                "cache_read_input_token_cost_above_200k_tokens": 0.0000006,
+                "cache_creation_input_token_cost": 0.00000375,
+                "cache_creation_input_token_cost_above_200k_tokens": 0.0000075
+            }
+        }"#;
+        let engine = PricingEngine::parse_pricing(json).unwrap();
+        // >200k 5m delta = 0.000_007_5 - 0.000_000_6 = 0.000_006_9/tok * 300_000 = $2.07
+        let five_min_long = engine
+            .estimate_cache_rebuild_cost("claude-sonnet-4-6", 300_000, false)
+            .expect("long-context 5m rebuild cost");
+        assert!((five_min_long - 2.07).abs() < 1e-6);
+
+        // >200k 1h falls back to 2x long-context input rate (0.000_012) - 0.000_000_6 = 0.000_011_4 * 300_000 = $3.42
+        let one_hour_long = engine
+            .estimate_cache_rebuild_cost("claude-sonnet-4-6", 300_000, true)
+            .expect("long-context 1h fallback cost");
+        assert!((one_hour_long - 3.42).abs() < 1e-6);
     }
 }

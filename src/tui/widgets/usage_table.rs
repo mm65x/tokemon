@@ -19,13 +19,28 @@ pub(crate) enum TableTab {
     Models,
     History,
     Sessions,
+    Profile,
 }
 
 const VIEW_TABS_WIDTH: u16 = 29; // " Models │ History │ Sessions "
+const VIEW_TABS_WITH_PROFILE_WIDTH: u16 = 40; // " Models │ History │ Sessions  [Profile] "
 const MIN_WIDTH_FOR_VIEW_TABS: u16 = 54;
+const MIN_WIDTH_FOR_PROFILE_TAB: u16 = 70;
 
-/// Render the main usage detail table.
+/// Render the main usage detail table without an inline profile toggle pill.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn render(frame: &mut Frame, area: Rect, app: &App) {
+    render_with_profile_tab(frame, area, app, None);
+}
+
+/// Render the main usage detail table, optionally showing a clickable `[Profile]` toggle pill
+/// (`Some(true)` = inline profile currently visible, `Some(false)` = available but hidden).
+pub(crate) fn render_with_profile_tab(
+    frame: &mut Frame,
+    area: Rect,
+    app: &App,
+    profile_tab: Option<bool>,
+) {
     let scope_label = app.detail_scope_label();
     let title = if let Some(ref breadcrumb) = app.drill_breadcrumb {
         format!(" {breadcrumb} ")
@@ -48,7 +63,8 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
         .style(theme::text());
 
     if app.drill_breadcrumb.is_none() && area.width >= MIN_WIDTH_FOR_VIEW_TABS {
-        block = block.title_top(build_view_tabs_line(app));
+        let show_profile = profile_tab.filter(|_| area.width >= MIN_WIDTH_FOR_PROFILE_TAB);
+        block = block.title_top(build_view_tabs_line(app, show_profile));
     }
 
     let inner = block.inner(area);
@@ -136,7 +152,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
     frame.render_stateful_widget(table, inner, &mut table_state);
 }
 
-fn build_view_tabs_line(app: &App) -> Line<'static> {
+fn build_view_tabs_line(app: &App, profile_visible: Option<bool>) -> Line<'static> {
     let active_tab = if app.show_sessions {
         TableTab::Sessions
     } else if app.show_history {
@@ -144,9 +160,9 @@ fn build_view_tabs_line(app: &App) -> Line<'static> {
     } else {
         TableTab::Models
     };
-    let tab_style = |tab: TableTab| {
+    let tab_style = |tab: TableTab, active: bool| {
         let hovered = matches!(app.hovered, Some(HoverTarget::TableTab(h)) if h == tab);
-        if tab == active_tab {
+        if active {
             Style::default()
                 .fg(theme::accent())
                 .bg(theme::bg())
@@ -160,16 +176,32 @@ fn build_view_tabs_line(app: &App) -> Line<'static> {
             theme::text_dim()
         }
     };
-    Line::from(vec![
+    let mut spans = vec![
         Span::styled(" ", theme::text_dim()),
-        Span::styled("Models", tab_style(TableTab::Models)),
+        Span::styled(
+            "Models",
+            tab_style(TableTab::Models, active_tab == TableTab::Models),
+        ),
         Span::styled(" │ ", theme::text_dim()),
-        Span::styled("History", tab_style(TableTab::History)),
+        Span::styled(
+            "History",
+            tab_style(TableTab::History, active_tab == TableTab::History),
+        ),
         Span::styled(" │ ", theme::text_dim()),
-        Span::styled("Sessions", tab_style(TableTab::Sessions)),
-        Span::styled(" ", theme::text_dim()),
-    ])
-    .right_aligned()
+        Span::styled(
+            "Sessions",
+            tab_style(TableTab::Sessions, active_tab == TableTab::Sessions),
+        ),
+    ];
+    if let Some(is_visible) = profile_visible {
+        spans.push(Span::styled("  ", theme::text_dim()));
+        spans.push(Span::styled(
+            "[Profile]",
+            tab_style(TableTab::Profile, is_visible),
+        ));
+    }
+    spans.push(Span::styled(" ", theme::text_dim()));
+    Line::from(spans).right_aligned()
 }
 
 fn build_total_row_spec(app: &App, show_delta: bool) -> TableRowSpec {
@@ -217,26 +249,41 @@ pub(crate) fn is_table_empty(app: &App) -> bool {
     }
 }
 
-/// Resolve a pointer coordinate on the usage table's top-right view tabs (`Models │ History │ Sessions`).
+/// Resolve a pointer coordinate on the usage table's top-right view tabs
+/// (`Models │ History │ Sessions` plus optional `[Profile]` toggle pill).
 #[must_use]
-pub(crate) fn view_tab_at(area: Rect, app: &App, column: u16, row: u16) -> Option<TableTab> {
+pub(crate) fn view_tab_at(
+    area: Rect,
+    app: &App,
+    column: u16,
+    row: u16,
+    profile_tab_available: bool,
+) -> Option<TableTab> {
     if app.drill_breadcrumb.is_some() || area.width < MIN_WIDTH_FOR_VIEW_TABS || row != area.y {
         return None;
     }
+    let show_profile = profile_tab_available && area.width >= MIN_WIDTH_FOR_PROFILE_TAB;
+    let total_width = if show_profile {
+        VIEW_TABS_WITH_PROFILE_WIDTH
+    } else {
+        VIEW_TABS_WIDTH
+    };
     let right_end = area.x.saturating_add(area.width).saturating_sub(1);
-    let start = right_end.saturating_sub(VIEW_TABS_WIDTH);
+    let start = right_end.saturating_sub(total_width);
     if column < start || column >= right_end {
         return None;
     }
     let rel = column - start;
-    // " Models │ History │ Sessions "
-    //  01234567890123456789012345678
+    // " Models │ History │ Sessions  [Profile] "
+    //  0123456789012345678901234567890123456789
     if (1..=6).contains(&rel) {
         Some(TableTab::Models)
     } else if (10..=16).contains(&rel) {
         Some(TableTab::History)
     } else if (20..=27).contains(&rel) {
         Some(TableTab::Sessions)
+    } else if show_profile && (30..=38).contains(&rel) {
+        Some(TableTab::Profile)
     } else {
         None
     }

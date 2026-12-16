@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashMap};
 
 use chrono::{Datelike, Duration, NaiveDate, Timelike};
-use ratatui::layout::Rect;
+use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph};
@@ -28,6 +28,19 @@ pub(crate) enum BentoTileId {
     PaceForecast,
     Velocity,
     BottomRight,
+    Profile,
+}
+
+/// Visibility preference for the toggleable inline 24×7 Activity Profile pane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum InlineProfileMode {
+    /// Embed automatically whenever surplus vertical space is available.
+    #[default]
+    Auto,
+    /// Explicitly pinned open whenever the window fits the inline profile pane.
+    Shown,
+    /// Explicitly hidden until toggled back on.
+    Hidden,
 }
 
 /// Active mode for the right-sidebar breakdown tile.
@@ -64,6 +77,7 @@ pub(crate) enum BentoClick {
     SetVelocityMode(VelocityMode),
     SetBottomRightMode(BottomRightMode),
     OpenFullscreen(FullscreenView),
+    CloseInlineProfile,
     OpenSession(usize),
     ShowSessionsView,
 }
@@ -119,6 +133,12 @@ pub struct BentoData {
     pub session_count: usize,
     pub median_session_cost: f64,
     pub p90_session_cost: f64,
+    pub median_session_requests: f64,
+    pub p90_session_requests: f64,
+    pub avg_session_tokens: u64,
+    pub active_streak_days: u32,
+    pub best_day_cost: f64,
+    pub best_day_tokens: u64,
     pub mini_heatmap: Vec<(NaiveDate, u64)>,
     pub projected_scope_cost: Option<f64>,
     pub insight_hint: String,
@@ -204,6 +224,7 @@ pub fn build_bento_data(
     }
 
     let mut api_map: BTreeMap<String, BreakdownAccum> = BTreeMap::new();
+    let mut session_req_map: HashMap<&str, u64> = HashMap::new();
     for r in scope_records {
         let tok = r.total_tokens();
         let cost = if no_cost {
@@ -222,6 +243,16 @@ pub fn build_bento_data(
         api_entry.cost += cost;
         api_entry.tokens = api_entry.tokens.saturating_add(tok);
         api_entry.requests = api_entry.requests.saturating_add(1);
+
+        if let Some(sid) = r
+            .session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let count = session_req_map.entry(sid).or_insert(0);
+            *count = count.saturating_add(1);
+        }
     }
 
     let clients = finalize_breakdown(client_map, no_cost);
@@ -247,7 +278,17 @@ pub fn build_bento_data(
     session_costs.sort_by(f64::total_cmp);
     let median_session_cost = percentile_f64(&session_costs, 0.50);
     let p90_session_cost = percentile_f64(&session_costs, 0.90);
-    top_sessions.truncate(8);
+    let mut req_counts: Vec<f64> = session_req_map.values().map(|&c| c as f64).collect();
+    req_counts.sort_by(f64::total_cmp);
+    let median_session_requests = percentile_f64(&req_counts, 0.50);
+    let p90_session_requests = percentile_f64(&req_counts, 0.90);
+    let total_session_tokens = top_sessions
+        .iter()
+        .fold(0_u64, |acc, s| acc.saturating_add(s.total_tokens));
+    let avg_session_tokens = total_session_tokens
+        .checked_div(session_count as u64)
+        .unwrap_or(0);
+    top_sessions.truncate(12);
 
     // Window-wide temporal telemetry: today hourly, 14-day daily trend, 24x7 rhythm, mini heatmap
     let mut today_hourly_tokens = [0_u64; 24];
@@ -334,6 +375,10 @@ pub fn build_bento_data(
         })
         .collect();
 
+    let active_streak_days = compute_active_streak(&daily_map, today);
+    let best_day_cost = daily_map.values().map(|d| d.0).fold(0.0_f64, f64::max);
+    let best_day_tokens = daily_map.values().map(|d| d.1).max().unwrap_or(0);
+
     let projected_scope_cost = if no_cost {
         None
     } else {
@@ -356,10 +401,41 @@ pub fn build_bento_data(
         session_count,
         median_session_cost,
         p90_session_cost,
+        median_session_requests,
+        p90_session_requests,
+        avg_session_tokens,
+        active_streak_days,
+        best_day_cost,
+        best_day_tokens,
         mini_heatmap,
         projected_scope_cost,
         insight_hint,
     }
+}
+
+fn compute_active_streak(daily_map: &HashMap<NaiveDate, (f64, u64, u64)>, today: NaiveDate) -> u32 {
+    let start = if daily_map.get(&today).is_some_and(|d| d.1 > 0) {
+        today
+    } else if let Some(yesterday) = today.pred_opt() {
+        if daily_map.get(&yesterday).is_some_and(|d| d.1 > 0) {
+            yesterday
+        } else {
+            return 0;
+        }
+    } else {
+        return 0;
+    };
+
+    let mut streak = 0_u32;
+    let mut cursor = start;
+    while streak < 366 && daily_map.get(&cursor).is_some_and(|d| d.1 > 0) {
+        streak += 1;
+        let Some(prev) = cursor.pred_opt() else {
+            break;
+        };
+        cursor = prev;
+    }
+    streak
 }
 
 fn finalize_breakdown(map: BTreeMap<String, BreakdownAccum>, no_cost: bool) -> Vec<BreakdownItem> {
@@ -955,6 +1031,120 @@ fn pace_live_line(app: &App) -> Line<'static> {
     Line::from(row1)
 }
 
+fn pace_projected_spans(app: &App) -> Vec<Span<'static>> {
+    if let Some(proj) = app.bento.projected_scope_cost {
+        let scope_word = match app.scope {
+            Scope::Today => "today",
+            Scope::Week => "week",
+            Scope::Month => "month",
+            Scope::AllTime => "period",
+        };
+        vec![
+            Span::styled(format!("Projected {scope_word} "), theme::text_dim()),
+            Span::styled(
+                format!("~{}", format_cost(proj)),
+                Style::default()
+                    .fg(theme::accent())
+                    .bg(theme::bg())
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]
+    } else {
+        vec![
+            Span::styled("Sessions ", theme::text_dim()),
+            Span::styled(format!("{}", app.bento.session_count), theme::text_bold()),
+            Span::styled(" · Reqs ", theme::text_dim()),
+            Span::styled(format!("{}", app.detail_total_requests), theme::text()),
+        ]
+    }
+}
+
+fn pace_best_day_text(app: &App) -> Option<String> {
+    if app.no_cost {
+        (app.bento.best_day_tokens > 0).then(|| format_tokens_short(app.bento.best_day_tokens))
+    } else if app.bento.best_day_cost > 0.0 {
+        Some(format_cost(app.bento.best_day_cost))
+    } else {
+        (app.bento.best_day_tokens > 0).then(|| format_tokens_short(app.bento.best_day_tokens))
+    }
+}
+
+fn render_pace_compact_strip(frame: &mut Frame, inner: Rect, app: &App) {
+    let wide = inner.width >= 74;
+    let sep = if wide { "  │  " } else { " · " };
+    let mut row1 = if wide {
+        pace_live_line(app).spans
+    } else if app.burn_rate.is_active() {
+        vec![
+            Span::styled(
+                "● LIVE ",
+                Style::default()
+                    .fg(theme::green())
+                    .bg(theme::bg())
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!("{}/hr", format_cost(app.burn_rate.cost_per_hour)),
+                theme::text_bold(),
+            ),
+        ]
+    } else {
+        pace_live_line(app).spans
+    };
+
+    row1.push(Span::styled(sep, theme::text_dim()));
+    if wide {
+        row1.extend(pace_projected_spans(app));
+    } else if let Some(proj) = app.bento.projected_scope_cost {
+        row1.push(Span::styled("Proj ", theme::text_dim()));
+        row1.push(Span::styled(
+            format!("~{}", format_cost(proj)),
+            Style::default()
+                .fg(theme::accent())
+                .bg(theme::bg())
+                .add_modifier(Modifier::BOLD),
+        ));
+    } else {
+        row1.extend(pace_projected_spans(app));
+    }
+
+    if app.bento.active_streak_days > 0 {
+        let used_w: usize = row1.iter().map(|s| s.content.chars().count()).sum();
+        let streak_txt = if wide {
+            format!("Streak {}d", app.bento.active_streak_days)
+        } else {
+            format!("{}d streak", app.bento.active_streak_days)
+        };
+        if used_w + sep.chars().count() + streak_txt.chars().count() <= usize::from(inner.width) {
+            row1.push(Span::styled(sep, theme::text_dim()));
+            row1.push(Span::styled(streak_txt, theme::text_bold()));
+        }
+    }
+
+    let peak = app
+        .bento
+        .peak_hour
+        .map_or_else(|| "—".to_string(), |h| format!("{h:02}:00"));
+    let prefix = format!(
+        "Peak {peak} · Wkday {:.0}%{sep}▸ ",
+        app.bento.weekday_share_pct
+    );
+    let hint_w = usize::from(inner.width).saturating_sub(prefix.chars().count());
+    let hint = truncate_str(&app.bento.insight_hint, hint_w);
+    let row2 = Line::from(vec![
+        Span::styled("Peak ", theme::text_dim()),
+        Span::styled(peak, theme::text_bold()),
+        Span::styled(
+            format!(" · Wkday {:.0}%{sep}", app.bento.weekday_share_pct),
+            theme::text_dim(),
+        ),
+        Span::styled("▸ ", Style::default().fg(theme::cyan()).bg(theme::bg())),
+        Span::styled(hint, theme::text()),
+    ]);
+
+    frame.render_widget(Paragraph::new(vec![Line::from(row1), row2]), inner);
+}
+
 /// Render the Pace, Forecast & Deterministic Insights tile.
 pub fn render_pace_forecast(frame: &mut Frame, area: Rect, app: &App, hovered: bool) {
     let block = Block::default()
@@ -969,35 +1159,32 @@ pub fn render_pace_forecast(frame: &mut Frame, area: Rect, app: &App, hovered: b
         return;
     }
 
+    // Wide 2-line telemetry strip used when reflowed below the table on tight narrow-tall panes.
+    if inner.height == 2 && inner.width >= 60 {
+        render_pace_compact_strip(frame, inner, app);
+        return;
+    }
+
     let mut lines: Vec<Line> = Vec::with_capacity(5);
-    lines.push(pace_live_line(app));
+    let mut row1 = pace_live_line(app).spans;
+    if inner.width >= 56 && app.bento.active_streak_days > 0 {
+        row1.push(Span::styled(" · Streak ", theme::text_dim()));
+        row1.push(Span::styled(
+            format!("{}d", app.bento.active_streak_days),
+            theme::text_bold(),
+        ));
+    }
+    lines.push(Line::from(row1));
 
     // Row 2: Projected end-of-period spend (or scope totals in AllTime/--no-cost)
-    if let Some(proj) = app.bento.projected_scope_cost {
-        let scope_word = match app.scope {
-            Scope::Today => "today",
-            Scope::Week => "week",
-            Scope::Month => "month",
-            Scope::AllTime => "period",
-        };
-        lines.push(Line::from(vec![
-            Span::styled(format!("Projected {scope_word} "), theme::text_dim()),
-            Span::styled(
-                format!("~{}", format_cost(proj)),
-                Style::default()
-                    .fg(theme::accent())
-                    .bg(theme::bg())
-                    .add_modifier(Modifier::BOLD),
-            ),
-        ]));
-    } else {
-        lines.push(Line::from(vec![
-            Span::styled("Sessions ", theme::text_dim()),
-            Span::styled(format!("{}", app.bento.session_count), theme::text_bold()),
-            Span::styled(" · Reqs ", theme::text_dim()),
-            Span::styled(format!("{}", app.detail_total_requests), theme::text()),
-        ]));
+    let mut row2 = pace_projected_spans(app);
+    if inner.width >= 56 {
+        if let Some(best) = pace_best_day_text(app) {
+            row2.push(Span::styled(" · Best day ", theme::text_dim()));
+            row2.push(Span::styled(best, theme::text()));
+        }
     }
+    lines.push(Line::from(row2));
 
     // Row 3: Peak hour + weekday share + median/p90 session cost
     if inner.height >= 3 {
@@ -1038,6 +1225,28 @@ pub fn render_pace_forecast(frame: &mut Frame, area: Rect, app: &App, hovered: b
             Span::styled("▸ ", Style::default().fg(theme::cyan()).bg(theme::bg())),
             Span::styled(hint, theme::text()),
         ]));
+    }
+
+    // Row 5 (when tall in sidebar): Streak + best day
+    if inner.height >= 5 {
+        let mut spans = Vec::new();
+        if app.bento.active_streak_days > 0 {
+            spans.push(Span::styled("Streak ", theme::text_dim()));
+            spans.push(Span::styled(
+                format!("{}d", app.bento.active_streak_days),
+                theme::text_bold(),
+            ));
+        }
+        if let Some(best) = pace_best_day_text(app) {
+            if !spans.is_empty() {
+                spans.push(Span::styled(" · ", theme::text_dim()));
+            }
+            spans.push(Span::styled("Best day ", theme::text_dim()));
+            spans.push(Span::styled(best, theme::text()));
+        }
+        if !spans.is_empty() {
+            lines.push(Line::from(spans));
+        }
     }
 
     frame.render_widget(Paragraph::new(lines), inner);
@@ -1638,6 +1847,398 @@ pub(crate) fn bottom_right_hit(area: Rect, app: &App, col: u16, row: u16) -> Opt
     None
 }
 
+// ── Inline 24×7 Activity Profile Tile ─────────────────────────────────────
+
+struct InlineProfileSnapshot<'a> {
+    matrix: &'a [[u64; 24]; 7],
+    peak_hour: Option<u8>,
+    weekday_share_pct: f64,
+    weekend_share_pct: f64,
+    session_count: usize,
+    median_requests: f64,
+    p90_requests: f64,
+    median_cost: f64,
+    p90_cost: f64,
+    avg_tokens: u64,
+    active_streak_days: u32,
+    top_apis: Vec<(String, f64)>,
+}
+
+fn inline_profile_snapshot(app: &App) -> InlineProfileSnapshot<'_> {
+    if let Some(profile) = app.activity_profile.as_ref() {
+        let top_apis = profile
+            .providers
+            .iter()
+            .take(6)
+            .map(|p| (p.name.clone(), p.share_pct))
+            .collect();
+        return InlineProfileSnapshot {
+            matrix: &profile.matrix,
+            peak_hour: profile.peak_hour,
+            weekday_share_pct: profile.weekday_share_pct,
+            weekend_share_pct: profile.weekend_share_pct,
+            session_count: profile.session_shape.session_count,
+            median_requests: profile.session_shape.median_requests,
+            p90_requests: profile.session_shape.p90_requests,
+            median_cost: profile.session_shape.median_cost,
+            p90_cost: profile.session_shape.p90_cost,
+            avg_tokens: profile.session_shape.avg_tokens,
+            active_streak_days: app.bento.active_streak_days,
+            top_apis,
+        };
+    }
+
+    let weekend_share_pct = if app.bento.peak_hour.is_some() {
+        (100.0 - app.bento.weekday_share_pct).clamp(0.0, 100.0)
+    } else {
+        0.0
+    };
+    let top_apis = app
+        .bento
+        .api_providers
+        .iter()
+        .take(6)
+        .map(|p| (p.label.clone(), p.share_pct))
+        .collect();
+    InlineProfileSnapshot {
+        matrix: &app.bento.rhythm_matrix,
+        peak_hour: app.bento.peak_hour,
+        weekday_share_pct: app.bento.weekday_share_pct,
+        weekend_share_pct,
+        session_count: app.bento.session_count,
+        median_requests: app.bento.median_session_requests,
+        p90_requests: app.bento.p90_session_requests,
+        median_cost: app.bento.median_session_cost,
+        p90_cost: app.bento.p90_session_cost,
+        avg_tokens: app.bento.avg_session_tokens,
+        active_streak_days: app.bento.active_streak_days,
+        top_apis,
+    }
+}
+
+/// Render the toggleable inline 24×7 Activity Profile & Session Shape Bento tile.
+pub fn render_inline_profile(frame: &mut Frame, area: Rect, app: &App, hovered: bool) {
+    let controls = Line::from(vec![
+        Span::styled(" ", theme::text_dim()),
+        Span::styled("[×]", theme::text_dim()),
+        Span::styled(" ", theme::text_dim()),
+        Span::styled("[↗]", theme::text_dim()),
+        Span::styled(" ", theme::text_dim()),
+    ])
+    .right_aligned();
+
+    let mut block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(tile_border_style(hovered))
+        .title(Span::styled(" Activity Profile · 24×7 ", theme::header()))
+        .style(theme::text());
+    if area.width >= 36 {
+        block = block.title_top(controls);
+    }
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    if inner.height < 7 || inner.width < 28 {
+        return;
+    }
+
+    let snap = inline_profile_snapshot(app);
+    if inner.width >= 118 {
+        let [matrix_area, div1, stats_area, div2, api_area] = Layout::horizontal([
+            Constraint::Length(53),
+            Constraint::Length(2),
+            Constraint::Length(34),
+            Constraint::Length(2),
+            Constraint::Min(24),
+        ])
+        .areas(inner);
+        render_inline_profile_matrix(frame, matrix_area, &snap, true);
+        render_vertical_divider(frame, div1);
+        render_inline_profile_stats(frame, stats_area, &snap, app.no_cost, false);
+        render_vertical_divider(frame, div2);
+        render_inline_profile_apis(frame, api_area, &snap);
+    } else if inner.width >= 88 {
+        let [matrix_area, div, stats_area] = Layout::horizontal([
+            Constraint::Length(53),
+            Constraint::Length(2),
+            Constraint::Min(28),
+        ])
+        .areas(inner);
+        render_inline_profile_matrix(frame, matrix_area, &snap, true);
+        render_vertical_divider(frame, div);
+        render_inline_profile_stats(frame, stats_area, &snap, app.no_cost, true);
+    } else if inner.width >= 56 {
+        let [matrix_area, div, stats_area] = Layout::horizontal([
+            Constraint::Length(29),
+            Constraint::Length(2),
+            Constraint::Min(24),
+        ])
+        .areas(inner);
+        render_inline_profile_matrix(frame, matrix_area, &snap, false);
+        render_vertical_divider(frame, div);
+        render_inline_profile_stats(frame, stats_area, &snap, app.no_cost, true);
+    } else {
+        render_inline_profile_matrix(frame, inner, &snap, false);
+    }
+}
+
+fn render_vertical_divider(frame: &mut Frame, area: Rect) {
+    let lines: Vec<Line> = (0..area.height)
+        .map(|_| Line::from(Span::styled("│", theme::border())))
+        .collect();
+    frame.render_widget(Paragraph::new(lines), area);
+}
+
+fn render_inline_profile_matrix(
+    frame: &mut Frame,
+    area: Rect,
+    snap: &InlineProfileSnapshot<'_>,
+    wide_cells: bool,
+) {
+    let max_cell = snap
+        .matrix
+        .iter()
+        .flat_map(|r| r.iter())
+        .copied()
+        .max()
+        .unwrap_or(0);
+    let labels = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+    let cell_w = if wide_cells { 2 } else { 1 };
+    let max_rows = usize::from(area.height);
+    let mut lines: Vec<Line> = Vec::with_capacity(max_rows);
+
+    if max_rows >= 8 {
+        let axis = if wide_cells {
+            "    00    03    06    09    12    15    18    21"
+        } else {
+            "    00    06    12    18  23"
+        };
+        lines.push(Line::from(Span::styled(axis, theme::text_dim())));
+    }
+
+    for (d, label) in labels.iter().enumerate() {
+        let mut spans = Vec::with_capacity(25);
+        spans.push(Span::styled(format!("{label} "), theme::text_dim()));
+        for &cell in &snap.matrix[d] {
+            let lvl = intensity_level(cell, max_cell);
+            let (glyph, color) = rhythm_cell_style(lvl, cell_w);
+            spans.push(Span::styled(
+                glyph,
+                Style::default().fg(color).bg(theme::bg()),
+            ));
+        }
+        lines.push(Line::from(spans));
+    }
+
+    if max_rows >= 9 {
+        let peak = snap
+            .peak_hour
+            .map_or_else(|| "—".to_string(), |h| format!("{h:02}:00"));
+        let mut legend = vec![
+            Span::styled("Peak ", theme::text_dim()),
+            Span::styled(peak, theme::text_bold()),
+            Span::styled(
+                format!(" · Wkday {:.0}%", snap.weekday_share_pct),
+                theme::text_dim(),
+            ),
+        ];
+        if wide_cells {
+            legend.push(Span::styled(
+                format!("/{:.0}% · ", snap.weekend_share_pct),
+                theme::text_dim(),
+            ));
+            legend.push(Span::styled(
+                "·",
+                Style::default().fg(theme::border_color()).bg(theme::bg()),
+            ));
+            legend.push(Span::styled(
+                "░",
+                Style::default().fg(theme::accent_dim()).bg(theme::bg()),
+            ));
+            legend.push(Span::styled(
+                "▒",
+                Style::default().fg(theme::accent()).bg(theme::bg()),
+            ));
+            legend.push(Span::styled(
+                "▓",
+                Style::default().fg(theme::cyan()).bg(theme::bg()),
+            ));
+            legend.push(Span::styled(
+                "█",
+                Style::default().fg(theme::green()).bg(theme::bg()),
+            ));
+        }
+        lines.push(Line::from(legend));
+    }
+
+    frame.render_widget(Paragraph::new(lines), area);
+}
+
+fn render_inline_profile_stats(
+    frame: &mut Frame,
+    area: Rect,
+    snap: &InlineProfileSnapshot<'_>,
+    no_cost: bool,
+    include_top_api_line: bool,
+) {
+    let max_rows = usize::from(area.height);
+    let mut lines: Vec<Line> = Vec::with_capacity(max_rows);
+    lines.push(Line::from(Span::styled("Session Shape", theme::header())));
+
+    if snap.session_count == 0 {
+        lines.push(Line::from(Span::styled(
+            "No sessions recorded",
+            theme::text_dim(),
+        )));
+    } else {
+        lines.push(Line::from(vec![
+            Span::styled("Sessions  ", theme::text_dim()),
+            Span::styled(format!("{}", snap.session_count), theme::text_bold()),
+        ]));
+        lines.push(Line::from(vec![
+            Span::styled("Reqs      ", theme::text_dim()),
+            Span::styled(
+                format!(
+                    "p50 {:.1} · p90 {:.1}",
+                    snap.median_requests, snap.p90_requests
+                ),
+                theme::text(),
+            ),
+        ]));
+        if !no_cost {
+            lines.push(Line::from(vec![
+                Span::styled("Cost      ", theme::text_dim()),
+                Span::styled(
+                    format!(
+                        "p50 {} · p90 {}",
+                        format_cost(snap.median_cost),
+                        format_cost(snap.p90_cost)
+                    ),
+                    theme::text(),
+                ),
+            ]));
+        }
+        lines.push(Line::from(vec![
+            Span::styled("Avg/sess  ", theme::text_dim()),
+            Span::styled(
+                format!("{} tok", format_tokens_short(snap.avg_tokens)),
+                theme::text(),
+            ),
+        ]));
+    }
+
+    if lines.len() < max_rows {
+        let peak = snap
+            .peak_hour
+            .map_or_else(|| "—".to_string(), |h| format!("{h:02}:00"));
+        let mut rhythm_spans = vec![
+            Span::styled("Rhythm    ", theme::text_dim()),
+            Span::styled(peak, theme::text_bold()),
+            Span::styled(
+                format!(" · {:.0}% wkday", snap.weekday_share_pct),
+                theme::text_dim(),
+            ),
+        ];
+        if area.width >= 30 && snap.weekend_share_pct > 0.0 {
+            rhythm_spans.push(Span::styled(
+                format!("/{:.0}%", snap.weekend_share_pct),
+                theme::text_dim(),
+            ));
+        }
+        lines.push(Line::from(rhythm_spans));
+    }
+
+    if lines.len() < max_rows && snap.active_streak_days > 0 {
+        lines.push(Line::from(vec![
+            Span::styled("Streak    ", theme::text_dim()),
+            Span::styled(
+                format!("{}d active", snap.active_streak_days),
+                theme::text_bold(),
+            ),
+        ]));
+    }
+
+    if include_top_api_line && lines.len() < max_rows && !snap.top_apis.is_empty() {
+        let summary: String = snap
+            .top_apis
+            .iter()
+            .take(3)
+            .map(|(name, pct)| format!("{name} {pct:.0}%"))
+            .collect::<Vec<_>>()
+            .join(" · ");
+        let max_w = usize::from(area.width).saturating_sub(6);
+        lines.push(Line::from(vec![
+            Span::styled("APIs ", theme::text_dim()),
+            Span::styled(truncate_str(&summary, max_w), theme::text()),
+        ]));
+    }
+
+    frame.render_widget(Paragraph::new(lines), area);
+}
+
+fn render_inline_profile_apis(frame: &mut Frame, area: Rect, snap: &InlineProfileSnapshot<'_>) {
+    let max_rows = usize::from(area.height);
+    let mut lines: Vec<Line> = Vec::with_capacity(max_rows);
+    lines.push(Line::from(Span::styled("API Share", theme::header())));
+
+    if snap.top_apis.is_empty() {
+        lines.push(Line::from(Span::styled("No API data", theme::text_dim())));
+        frame.render_widget(Paragraph::new(lines), area);
+        return;
+    }
+
+    let total_w = usize::from(area.width);
+    let label_w = (total_w / 3).clamp(9, 13);
+    let pct_w = 5_usize;
+    let bar_w = total_w.saturating_sub(label_w + pct_w + 2);
+
+    for (idx, (name, share_pct)) in snap
+        .top_apis
+        .iter()
+        .take(max_rows.saturating_sub(1))
+        .enumerate()
+    {
+        let label = truncate_str(name, label_w);
+        let filled = ((share_pct / 100.0) * (bar_w as f64)).round() as usize;
+        let filled = filled.min(bar_w);
+        let empty = bar_w.saturating_sub(filled);
+        lines.push(Line::from(vec![
+            Span::styled(format!("{label:<label_w$}"), theme::text()),
+            Span::styled(" ", theme::text_dim()),
+            Span::styled(
+                "█".repeat(filled),
+                Style::default()
+                    .fg(breakdown_bar_color(idx))
+                    .bg(theme::bg()),
+            ),
+            Span::styled(
+                "░".repeat(empty),
+                Style::default().fg(theme::border_color()).bg(theme::bg()),
+            ),
+            Span::styled(format!(" {share_pct:>3.0}%"), theme::text_dim()),
+        ]));
+    }
+
+    frame.render_widget(Paragraph::new(lines), area);
+}
+
+/// Resolve a left click on the inline Activity Profile tile's `[×]` / `[↗]` controls.
+#[must_use]
+pub(crate) fn profile_hit(area: Rect, col: u16, row: u16) -> Option<BentoClick> {
+    if !rect_contains(area, col, row) || row != area.y || area.width < 36 {
+        return None;
+    }
+    let right_dist = area.x.saturating_add(area.width).saturating_sub(col);
+    // Right-aligned title " [×] [↗] " sits at right_dist 2..=10 (corner is right_dist == 1).
+    if (2..=5).contains(&right_dist) {
+        return Some(BentoClick::OpenFullscreen(FullscreenView::ActivityProfile));
+    }
+    if (6..=9).contains(&right_dist) {
+        return Some(BentoClick::CloseInlineProfile);
+    }
+    None
+}
+
 fn rect_contains(area: Rect, col: u16, row: u16) -> bool {
     col >= area.x
         && col < area.x.saturating_add(area.width)
@@ -1738,6 +2339,92 @@ mod tests {
         assert_eq!(data.daily_trend.len(), 14);
         assert_eq!(data.top_sessions.len(), 3);
         assert_eq!(data.mini_heatmap.len(), 112);
+        assert_eq!(data.active_streak_days, 1);
+        assert!((data.best_day_cost - 8.0).abs() < 1e-6);
+        assert_eq!(data.best_day_tokens, 19_400);
+        assert!((data.median_session_requests - 1.0).abs() < 1e-6);
+        assert!((data.p90_session_requests - 1.0).abs() < 1e-6);
+        assert!(data.avg_session_tokens > 0);
+    }
+
+    #[test]
+    fn inline_profile_renders_adaptively_and_hit_tests_rendered_controls() {
+        let _guard = theme::TEST_THEME_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let cfg = Config::default();
+        let app = App::new_sample(&cfg, Scope::Month);
+
+        // Render across narrow (62), medium (94), and ultra-wide (126) widths.
+        for (w, h, expect_apis) in [(62, 11, false), (94, 11, false), (126, 12, true)] {
+            let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+            let rect = Rect::new(0, 0, w, h);
+            terminal
+                .draw(|f| render_inline_profile(f, rect, &app, true))
+                .unwrap();
+
+            let buf = terminal.backend().buffer();
+            let top_row: String = (0..w).map(|x| buf[(x, 0)].symbol()).collect();
+            assert!(
+                top_row.contains("Activity Profile · 24×7"),
+                "top row missing title at {w}x{h}: {top_row:?}"
+            );
+            assert!(
+                top_row.contains("[×]") && top_row.contains("[↗]"),
+                "top row missing controls at {w}x{h}: {top_row:?}"
+            );
+
+            // Verify exact rendered positions of [×] and [↗] on the right match profile_hit().
+            let close_x = (0..w)
+                .rfind(|&x| buf[(x, 0)].symbol() == "×")
+                .expect("rendered × control");
+            let expand_x = (0..w)
+                .rfind(|&x| buf[(x, 0)].symbol() == "↗")
+                .expect("rendered ↗ control");
+            assert_eq!(
+                profile_hit(rect, close_x, 0),
+                Some(BentoClick::CloseInlineProfile),
+                "close button miss at {w}x{h} col={close_x}"
+            );
+            assert_eq!(
+                profile_hit(rect, expand_x, 0),
+                Some(BentoClick::OpenFullscreen(FullscreenView::ActivityProfile)),
+                "expand button miss at {w}x{h} col={expand_x}"
+            );
+
+            let full_text: String = buf
+                .content()
+                .iter()
+                .map(ratatui::buffer::Cell::symbol)
+                .collect();
+            assert!(full_text.contains("Mon"), "missing Mon row at {w}x{h}");
+            assert!(full_text.contains("Sun"), "missing Sun row at {w}x{h}");
+            assert!(
+                full_text.contains("Session Shape"),
+                "missing Session Shape panel at {w}x{h}"
+            );
+            if expect_apis {
+                assert!(
+                    full_text.contains("API Share"),
+                    "missing 3rd-column API Share panel at {w}x{h}"
+                );
+            }
+        }
+
+        // Compact 4-row horizontal telemetry strip for Pace & Forecast renders cleanly.
+        let mut strip_term = Terminal::new(TestBackend::new(84, 4)).unwrap();
+        strip_term
+            .draw(|f| render_pace_forecast(f, Rect::new(0, 0, 84, 4), &app, false))
+            .unwrap();
+        let strip_text: String = strip_term
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(ratatui::buffer::Cell::symbol)
+            .collect();
+        assert!(strip_text.contains("Pace & Forecast"));
+        assert!(strip_text.contains("Peak "));
     }
 
     #[test]

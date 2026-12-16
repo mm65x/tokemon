@@ -34,7 +34,7 @@ const HELP_BINDINGS: &[(&str, &str)] = &[
     ("g / s", "Cycle group-by / sort order"),
     ("h / e", "Toggle historical periods / sessions"),
     ("c / v", "Contribution heatmap / spike chart"),
-    ("i", "Open 24×7 activity profile"),
+    ("i / I", "Open 24×7 activity profile (in/full)"),
     ("z", "Toggle multi-tile bento / zen mode"),
     ("h/j/k/l", "Move cursor in heatmap (or click)"),
     ("/", "Filter by model/provider"),

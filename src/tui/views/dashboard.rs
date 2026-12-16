@@ -8,15 +8,57 @@ use crate::tui::theme;
 use crate::tui::views::{date_range, help, provider_filter, settings};
 use crate::tui::widgets::{
     activity_profile,
-    bento::{self, BentoClick, BentoTileId},
+    bento::{self, BentoClick, BentoTileId, BreakdownMode, InlineProfileMode},
     budget_bar, header, heatmap, spike_chart, status_bar, summary_cards,
     usage_table::{self, TableTab},
 };
 
 const BENTO_SIDEBAR_MIN_WIDTH: u16 = 110;
 const BENTO_SIDEBAR_MIN_HEIGHT: u16 = 12;
-const BENTO_DECK_MIN_WIDTH: u16 = 96;
 const BENTO_DECK_MIN_BODY_HEIGHT: u16 = 22;
+const NARROW_REFLOW_MIN_TERMINAL_HEIGHT: u16 = 32;
+const NARROW_REFLOW_MIN_WIDTH: u16 = 56;
+const NARROW_REFLOW_MIN_BODY_HEIGHT: u16 = 18;
+const NARROW_TWO_UP_MIN_WIDTH: u16 = 76;
+const INLINE_PROFILE_MIN_WIDTH: u16 = 58;
+const INLINE_PROFILE_MIN_BODY_HEIGHT: u16 = 24;
+const WIDE_AUTO_PROFILE_MIN_BODY_HEIGHT: u16 = 38;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct BentoLayoutHints {
+    pub bento_enabled: bool,
+    pub inline_profile: InlineProfileMode,
+    /// Stable data-row count (excluding header, TOTAL, and borders) used for content-aware height.
+    pub table_rows_hint: u16,
+    /// Number of rows currently in the Breakdown tile (clients or API providers).
+    pub breakdown_items_hint: u16,
+}
+
+impl BentoLayoutHints {
+    #[must_use]
+    const fn default_for(bento_enabled: bool) -> Self {
+        Self {
+            bento_enabled,
+            inline_profile: InlineProfileMode::Auto,
+            table_rows_hint: 8,
+            breakdown_items_hint: 4,
+        }
+    }
+
+    #[must_use]
+    fn from_app(app: &App) -> Self {
+        let breakdown_items = match app.breakdown_mode {
+            BreakdownMode::Clients => app.bento.clients.len(),
+            BreakdownMode::ApiProviders => app.bento.api_providers.len(),
+        };
+        Self {
+            bento_enabled: app.bento_enabled,
+            inline_profile: app.inline_profile_mode,
+            table_rows_hint: u16::try_from(app.layout_table_row_hint()).unwrap_or(u16::MAX),
+            breakdown_items_hint: u16::try_from(breakdown_items).unwrap_or(u16::MAX),
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum MouseAction {
@@ -40,6 +82,7 @@ pub(crate) struct DashboardLayout {
     pub bento_pace: Option<Rect>,
     pub bento_velocity: Option<Rect>,
     pub bento_bottom_right: Option<Rect>,
+    pub bento_profile: Option<Rect>,
     status_bar: Rect,
 }
 
@@ -109,12 +152,13 @@ pub fn render(frame: &mut Frame, app: &App) {
     }
 
     let active_budget = budget_bar::active_budget(app);
-    let layout = dashboard_layout_with_bento(
+    let layout = dashboard_layout_with_hints(
         area,
         app.card_visibility.any_visible(),
         active_budget.is_some(),
-        app.bento_enabled,
+        BentoLayoutHints::from_app(app),
     );
+    let profile_tab = can_fit_inline_profile(area, app).then_some(layout.bento_profile.is_some());
 
     // Header
     header::render(frame, layout.header, app);
@@ -130,7 +174,7 @@ pub fn render(frame: &mut Frame, app: &App) {
     }
 
     // Usage table
-    usage_table::render(frame, layout.usage_table, app);
+    usage_table::render_with_profile_tab(frame, layout.usage_table, app, profile_tab);
 
     // Adaptive multi-tile Bento panes (rendered automatically when window space permits)
     render_bento_tiles(frame, &layout, app);
@@ -193,6 +237,51 @@ fn render_bento_tiles(frame: &mut Frame, layout: &DashboardLayout, app: &App) {
         );
         bento::render_bottom_right(frame, tile_area, app, hovered);
     }
+    if let Some(tile_area) = layout.bento_profile {
+        let hovered = matches!(app.hovered, Some(HoverTarget::Tile(BentoTileId::Profile)));
+        bento::render_inline_profile(frame, tile_area, app, hovered);
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct BodySplit {
+    usage_table: Rect,
+    bento_cache_mix: Option<Rect>,
+    bento_breakdown: Option<Rect>,
+    bento_pace: Option<Rect>,
+    bento_velocity: Option<Rect>,
+    bento_bottom_right: Option<Rect>,
+    bento_profile: Option<Rect>,
+}
+
+/// Return `true` when the current terminal window and Bento mode can embed the
+/// inline 24×7 Activity Profile pane directly inside the main dashboard.
+#[must_use]
+pub(crate) fn can_fit_inline_profile(area: Rect, app: &App) -> bool {
+    if !app.bento_enabled {
+        return false;
+    }
+    let (_, _, _, body, _) = split_chrome(
+        area,
+        app.card_visibility.any_visible(),
+        budget_bar::has_active_budget(app),
+    );
+    let regime_allows =
+        body.width >= BENTO_SIDEBAR_MIN_WIDTH || area.height >= NARROW_REFLOW_MIN_TERMINAL_HEIGHT;
+    regime_allows
+        && body.width >= INLINE_PROFILE_MIN_WIDTH
+        && body.height >= INLINE_PROFILE_MIN_BODY_HEIGHT
+}
+
+/// Calculate the exact dynamic dashboard layout for the current `App` state.
+#[must_use]
+pub(crate) fn dashboard_layout_for_app(area: Rect, app: &App) -> DashboardLayout {
+    dashboard_layout_with_hints(
+        area,
+        app.card_visibility.any_visible(),
+        budget_bar::has_active_budget(app),
+        BentoLayoutHints::from_app(app),
+    )
 }
 
 /// Calculate the dashboard regions used by both rendering and mouse hit-testing
@@ -209,6 +298,7 @@ pub(crate) fn dashboard_layout(
 
 /// Calculate dashboard regions, optionally enabling adaptive multi-tile Bento panes
 /// whenever the terminal has sufficient width and/or height.
+#[cfg_attr(not(test), allow(dead_code))]
 #[must_use]
 pub(crate) fn dashboard_layout_with_bento(
     area: Rect,
@@ -216,6 +306,64 @@ pub(crate) fn dashboard_layout_with_bento(
     budget_visible: bool,
     bento_enabled: bool,
 ) -> DashboardLayout {
+    dashboard_layout_with_hints(
+        area,
+        cards_visible,
+        budget_visible,
+        BentoLayoutHints::default_for(bento_enabled),
+    )
+}
+
+/// Calculate dashboard regions with content-aware dynamic 2D Bento reflow.
+#[must_use]
+pub(crate) fn dashboard_layout_with_hints(
+    area: Rect,
+    cards_visible: bool,
+    budget_visible: bool,
+    hints: BentoLayoutHints,
+) -> DashboardLayout {
+    let (header, summary_cards, budget_bar_area, body, status_bar) =
+        split_chrome(area, cards_visible, budget_visible);
+
+    let split = if !hints.bento_enabled {
+        BodySplit {
+            usage_table: body,
+            ..BodySplit::default()
+        }
+    } else if body.width >= BENTO_SIDEBAR_MIN_WIDTH && body.height >= BENTO_SIDEBAR_MIN_HEIGHT {
+        layout_wide_body(body, hints)
+    } else if area.height >= NARROW_REFLOW_MIN_TERMINAL_HEIGHT
+        && body.width >= NARROW_REFLOW_MIN_WIDTH
+        && body.height >= NARROW_REFLOW_MIN_BODY_HEIGHT
+    {
+        layout_narrow_tall_body(body, hints)
+    } else {
+        BodySplit {
+            usage_table: body,
+            ..BodySplit::default()
+        }
+    };
+
+    DashboardLayout {
+        header,
+        summary_cards,
+        budget_bar: budget_bar_area,
+        usage_table: split.usage_table,
+        bento_cache_mix: split.bento_cache_mix,
+        bento_breakdown: split.bento_breakdown,
+        bento_pace: split.bento_pace,
+        bento_velocity: split.bento_velocity,
+        bento_bottom_right: split.bento_bottom_right,
+        bento_profile: split.bento_profile,
+        status_bar,
+    }
+}
+
+fn split_chrome(
+    area: Rect,
+    cards_visible: bool,
+    budget_visible: bool,
+) -> (Rect, Option<Rect>, Option<Rect>, Rect, Rect) {
     let card_height = summary_card_height(area.height, cards_visible);
     let show_budget = budget_visible && area.height >= budget_bar::MIN_TERMINAL_HEIGHT;
     let mut constraints = vec![Constraint::Length(1)];
@@ -246,67 +394,301 @@ pub(crate) fn dashboard_layout_with_bento(
     } else {
         None
     };
-
     let body = areas[index];
     let status_bar = areas[index + 1];
+    (header, summary_cards, budget_bar_area, body, status_bar)
+}
 
-    // Optional bottom analytics deck when vertical room is plentiful.
-    let (main_band, bento_velocity, bento_bottom_right) = if bento_enabled
-        && body.width >= BENTO_DECK_MIN_WIDTH
-        && body.height >= BENTO_DECK_MIN_BODY_HEIGHT
-    {
-        let deck_h = if body.height >= 26 { 10 } else { 9 };
-        let [top_band, deck_band] =
-            Layout::vertical([Constraint::Min(13), Constraint::Length(deck_h)]).areas(body);
+fn layout_wide_body(body: Rect, hints: BentoLayoutHints) -> BodySplit {
+    let h = body.height;
+    let show_profile = match hints.inline_profile {
+        InlineProfileMode::Shown => h >= INLINE_PROFILE_MIN_BODY_HEIGHT,
+        InlineProfileMode::Hidden => false,
+        InlineProfileMode::Auto => h >= WIDE_AUTO_PROFILE_MIN_BODY_HEIGHT,
+    };
+
+    let table_natural = hints.table_rows_hint.saturating_add(4).clamp(10, 24);
+    let breakdown_natural = hints.breakdown_items_hint.saturating_add(2).clamp(5, 10);
+    let sidebar_natural = 12_u16.saturating_add(breakdown_natural);
+    let top_ideal = table_natural.max(sidebar_natural);
+
+    let (top_h, deck_h, profile_h) = compute_wide_tier_heights(h, top_ideal, show_profile);
+
+    let mut constraints = vec![Constraint::Length(top_h)];
+    if deck_h > 0 {
+        constraints.push(Constraint::Length(deck_h));
+    }
+    if profile_h > 0 {
+        constraints.push(Constraint::Length(profile_h));
+    }
+    let tiers = Layout::vertical(constraints).split(body);
+    let mut tier_idx = 0;
+    let top_band = tiers[tier_idx];
+    tier_idx += 1;
+    let (bento_velocity, bento_bottom_right) = if deck_h > 0 {
+        let deck_band = tiers[tier_idx];
+        tier_idx += 1;
         let [vel_area, br_area] =
             Layout::horizontal([Constraint::Percentage(50), Constraint::Percentage(50)])
                 .areas(deck_band);
-        (top_band, Some(vel_area), Some(br_area))
+        (Some(vel_area), Some(br_area))
     } else {
-        (body, None, None)
+        (None, None)
+    };
+    let bento_profile = if profile_h > 0 {
+        Some(tiers[tier_idx])
+    } else {
+        None
     };
 
-    // Optional right insights sidebar when horizontal room is plentiful.
-    let (usage_table, bento_cache_mix, bento_breakdown, bento_pace) = if bento_enabled
-        && main_band.width >= BENTO_SIDEBAR_MIN_WIDTH
-        && main_band.height >= BENTO_SIDEBAR_MIN_HEIGHT
-    {
-        let sidebar_w = ((u32::from(main_band.width) * 34) / 100).clamp(38, 52) as u16;
-        let [left_table, right_sidebar] =
-            Layout::horizontal([Constraint::Min(68), Constraint::Length(sidebar_w)])
-                .areas(main_band);
+    let sidebar_w = ((u32::from(top_band.width) * 34) / 100).clamp(38, 52) as u16;
+    let [usage_table, right_sidebar] =
+        Layout::horizontal([Constraint::Min(68), Constraint::Length(sidebar_w)]).areas(top_band);
+    let (bento_cache_mix, bento_breakdown, bento_pace) = split_right_sidebar(right_sidebar);
 
-        if right_sidebar.height >= 20 {
-            let [mix_area, brk_area, pace_area] = Layout::vertical([
-                Constraint::Length(6),
-                Constraint::Min(7),
-                Constraint::Length(6),
-            ])
-            .areas(right_sidebar);
-            (left_table, Some(mix_area), Some(brk_area), Some(pace_area))
-        } else if right_sidebar.height >= 13 {
-            let [mix_area, brk_area] =
-                Layout::vertical([Constraint::Length(6), Constraint::Min(7)]).areas(right_sidebar);
-            (left_table, Some(mix_area), Some(brk_area), None)
-        } else {
-            (left_table, Some(right_sidebar), None, None)
-        }
-    } else {
-        (main_band, None, None, None)
-    };
-
-    DashboardLayout {
-        header,
-        summary_cards,
-        budget_bar: budget_bar_area,
+    BodySplit {
         usage_table,
         bento_cache_mix,
         bento_breakdown,
         bento_pace,
         bento_velocity,
         bento_bottom_right,
-        status_bar,
+        bento_profile,
     }
+}
+
+fn compute_wide_tier_heights(h: u16, top_ideal: u16, show_profile: bool) -> (u16, u16, u16) {
+    if show_profile {
+        if h >= 31 {
+            let mut profile_h = if h >= 48 {
+                12
+            } else if h >= 33 {
+                11
+            } else {
+                10
+            };
+            let rem = h.saturating_sub(profile_h);
+            let top_min = if rem >= 27 { 18 } else { 12 };
+            let max_top = rem.saturating_sub(9).max(top_min);
+            let mut top_h = top_ideal.clamp(top_min, max_top);
+            let mut deck_h = rem.saturating_sub(top_h);
+            if deck_h > 15 {
+                let surplus = deck_h - 15;
+                profile_h = profile_h.saturating_add((surplus / 5).min(2));
+                deck_h = 15 + (surplus / 4).min(3);
+                top_h = h.saturating_sub(deck_h).saturating_sub(profile_h);
+            }
+            return (top_h, deck_h, profile_h);
+        }
+        let profile_h = if h >= 25 { 11 } else { 10 };
+        return (h.saturating_sub(profile_h), 0, profile_h);
+    }
+
+    if h >= BENTO_DECK_MIN_BODY_HEIGHT {
+        let top_min = if h >= 27 { 18 } else { 13 };
+        let max_top = h.saturating_sub(9).max(top_min);
+        let mut top_h = top_ideal.clamp(top_min, max_top);
+        let mut deck_h = h.saturating_sub(top_h);
+        if deck_h > 15 {
+            let surplus = deck_h - 15;
+            deck_h = 15 + (surplus / 3).min(3);
+            top_h = h.saturating_sub(deck_h);
+        }
+        return (top_h, deck_h, 0);
+    }
+
+    (h, 0, 0)
+}
+
+fn split_right_sidebar(right_sidebar: Rect) -> (Option<Rect>, Option<Rect>, Option<Rect>) {
+    if right_sidebar.height >= 18 {
+        let pace_h = if right_sidebar.height >= 22 { 7 } else { 6 };
+        let [mix_area, brk_area, pace_area] = Layout::vertical([
+            Constraint::Length(6),
+            Constraint::Min(6),
+            Constraint::Length(pace_h),
+        ])
+        .areas(right_sidebar);
+        (Some(mix_area), Some(brk_area), Some(pace_area))
+    } else if right_sidebar.height >= 12 {
+        let [mix_area, brk_area] =
+            Layout::vertical([Constraint::Length(6), Constraint::Min(6)]).areas(right_sidebar);
+        (Some(mix_area), Some(brk_area), None)
+    } else {
+        (Some(right_sidebar), None, None)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NarrowBandKind {
+    Table,
+    InsightsPair,
+    CacheMix,
+    Breakdown,
+    DeckPair,
+    Velocity,
+    BottomRight,
+    Pace,
+    Profile,
+}
+
+fn layout_narrow_tall_body(body: Rect, hints: BentoLayoutHints) -> BodySplit {
+    let h = body.height;
+    let w = body.width;
+    let two_up = w >= NARROW_TWO_UP_MIN_WIDTH;
+
+    let max_table_h = if h >= 44 {
+        ((u32::from(h) * 30) / 100).max(11) as u16
+    } else if h >= 36 {
+        ((u32::from(h) * 36) / 100).max(10) as u16
+    } else {
+        ((u32::from(h) * 44) / 100).max(9) as u16
+    };
+    let mut table_h = hints
+        .table_rows_hint
+        .saturating_add(4)
+        .clamp(7, max_table_h);
+
+    let pinned_profile_h = (hints.inline_profile == InlineProfileMode::Shown
+        && w >= INLINE_PROFILE_MIN_WIDTH
+        && h >= INLINE_PROFILE_MIN_BODY_HEIGHT)
+        .then_some(if h >= 26 { 11_u16 } else { 10_u16 });
+
+    if let Some(ph) = pinned_profile_h {
+        if h.saturating_sub(table_h) < ph {
+            table_h = h.saturating_sub(ph);
+        }
+    }
+
+    let mut rem = h
+        .saturating_sub(table_h)
+        .saturating_sub(pinned_profile_h.unwrap_or(0));
+    let mut bands: Vec<(NarrowBandKind, u16)> = vec![(NarrowBandKind::Table, table_h)];
+
+    // Pass 1: allocate each reflowed band at its compact readable floor so more tiles
+    // can appear; Pass 2 (`distribute_narrow_remainder`) expands them with surplus height.
+    if two_up {
+        if rem >= 6 {
+            bands.push((NarrowBandKind::InsightsPair, 6));
+            rem = rem.saturating_sub(6);
+        }
+    } else {
+        if rem >= 6 {
+            bands.push((NarrowBandKind::CacheMix, 6));
+            rem = rem.saturating_sub(6);
+        }
+        if rem >= 6 {
+            bands.push((NarrowBandKind::Breakdown, 6));
+            rem = rem.saturating_sub(6);
+        }
+    }
+
+    // 2. Velocity & BottomRight deck
+    if two_up {
+        if rem >= 9 {
+            bands.push((NarrowBandKind::DeckPair, 9));
+            rem = rem.saturating_sub(9);
+        }
+    } else {
+        if rem >= 9 {
+            bands.push((NarrowBandKind::Velocity, 9));
+            rem = rem.saturating_sub(9);
+        }
+        if rem >= 9 {
+            bands.push((NarrowBandKind::BottomRight, 9));
+            rem = rem.saturating_sub(9);
+        }
+    }
+
+    // 3. Pace & Forecast (full-width tile or 2-line compact strip)
+    if rem >= 6 {
+        bands.push((NarrowBandKind::Pace, 6));
+        rem = rem.saturating_sub(6);
+    } else if rem >= 4 && w >= 62 {
+        bands.push((NarrowBandKind::Pace, 4));
+        rem = rem.saturating_sub(4);
+    }
+
+    // 4. Inline 24×7 Activity Profile (explicitly pinned OR Auto when surplus >= 11 rows)
+    if let Some(ph) = pinned_profile_h {
+        bands.push((NarrowBandKind::Profile, ph));
+    } else if hints.inline_profile == InlineProfileMode::Auto
+        && w >= INLINE_PROFILE_MIN_WIDTH
+        && rem >= 11
+    {
+        bands.push((NarrowBandKind::Profile, 11));
+        rem = rem.saturating_sub(11);
+    }
+
+    distribute_narrow_remainder(&mut bands, rem, hints);
+    materialize_narrow_bands(body, &bands)
+}
+
+fn distribute_narrow_remainder(
+    bands: &mut [(NarrowBandKind, u16)],
+    mut rem: u16,
+    hints: BentoLayoutHints,
+) {
+    let table_natural = hints.table_rows_hint.saturating_add(4).clamp(7, 16);
+    let breakdown_cap = hints.breakdown_items_hint.saturating_add(2).clamp(6, 8);
+    let caps = [
+        (NarrowBandKind::Table, table_natural),
+        (NarrowBandKind::DeckPair, 13_u16),
+        (NarrowBandKind::Velocity, 12),
+        (NarrowBandKind::BottomRight, 11),
+        (NarrowBandKind::Pace, 6),
+        (NarrowBandKind::InsightsPair, breakdown_cap),
+        (NarrowBandKind::Breakdown, breakdown_cap),
+        (NarrowBandKind::Profile, 12),
+    ];
+    for (kind, cap) in caps {
+        if rem == 0 {
+            break;
+        }
+        if let Some((_, height)) = bands.iter_mut().find(|(k, _)| *k == kind) {
+            let room = cap.saturating_sub(*height);
+            let add = room.min(rem);
+            *height = height.saturating_add(add);
+            rem = rem.saturating_sub(add);
+        }
+    }
+    if rem > 0 {
+        if let Some((_, table_h)) = bands.first_mut() {
+            *table_h = table_h.saturating_add(rem);
+        }
+    }
+}
+
+fn materialize_narrow_bands(body: Rect, bands: &[(NarrowBandKind, u16)]) -> BodySplit {
+    let constraints: Vec<Constraint> = bands.iter().map(|&(_, h)| Constraint::Length(h)).collect();
+    let areas = Layout::vertical(constraints).split(body);
+    let mut split = BodySplit::default();
+    for (&(kind, _), &rect) in bands.iter().zip(areas.iter()) {
+        match kind {
+            NarrowBandKind::Table => split.usage_table = rect,
+            NarrowBandKind::InsightsPair => {
+                let [left, right] =
+                    Layout::horizontal([Constraint::Percentage(50), Constraint::Percentage(50)])
+                        .areas(rect);
+                split.bento_cache_mix = Some(left);
+                split.bento_breakdown = Some(right);
+            }
+            NarrowBandKind::CacheMix => split.bento_cache_mix = Some(rect),
+            NarrowBandKind::Breakdown => split.bento_breakdown = Some(rect),
+            NarrowBandKind::DeckPair => {
+                let [left, right] =
+                    Layout::horizontal([Constraint::Percentage(50), Constraint::Percentage(50)])
+                        .areas(rect);
+                split.bento_velocity = Some(left);
+                split.bento_bottom_right = Some(right);
+            }
+            NarrowBandKind::Velocity => split.bento_velocity = Some(rect),
+            NarrowBandKind::BottomRight => split.bento_bottom_right = Some(rect),
+            NarrowBandKind::Pace => split.bento_pace = Some(rect),
+            NarrowBandKind::Profile => split.bento_profile = Some(rect),
+        }
+    }
+    split
 }
 
 /// Translate a raw mouse event into a dashboard action.
@@ -315,13 +697,8 @@ pub(crate) fn mouse_action(area: Rect, app: &App, event: MouseEvent) -> Option<M
     if app.fullscreen != FullscreenView::None {
         return None;
     }
-    let budget_visible = budget_bar::has_active_budget(app);
-    let layout = dashboard_layout_with_bento(
-        area,
-        app.card_visibility.any_visible(),
-        budget_visible,
-        app.bento_enabled,
-    );
+    let layout = dashboard_layout_for_app(area, app);
+    let profile_tab = can_fit_inline_profile(area, app);
 
     match event.kind {
         MouseEventKind::Down(MouseButton::Left) => layout
@@ -331,8 +708,14 @@ pub(crate) fn mouse_action(area: Rect, app: &App, event: MouseEvent) -> Option<M
             })
             .map(MouseAction::SelectScope)
             .or_else(|| {
-                usage_table::view_tab_at(layout.usage_table, app, event.column, event.row)
-                    .map(MouseAction::SwitchTableTab)
+                usage_table::view_tab_at(
+                    layout.usage_table,
+                    app,
+                    event.column,
+                    event.row,
+                    profile_tab,
+                )
+                .map(MouseAction::SwitchTableTab)
             })
             .or_else(|| {
                 usage_table::is_header_at(layout.usage_table, app, event.column, event.row)
@@ -359,6 +742,12 @@ pub(crate) fn mouse_action(area: Rect, app: &App, event: MouseEvent) -> Option<M
                     .bento_bottom_right
                     .and_then(|rect| bento::bottom_right_hit(rect, app, event.column, event.row))
                     .map(MouseAction::Bento)
+            })
+            .or_else(|| {
+                layout
+                    .bento_profile
+                    .and_then(|rect| bento::profile_hit(rect, event.column, event.row))
+                    .map(MouseAction::Bento)
             }),
         MouseEventKind::ScrollUp if contains(layout.usage_table, event.column, event.row) => {
             Some(MouseAction::ScrollUp)
@@ -373,10 +762,8 @@ pub(crate) fn mouse_action(area: Rect, app: &App, event: MouseEvent) -> Option<M
 /// Resolve pointer movement to a rendered interactive region.
 #[must_use]
 pub(crate) fn hover_target(area: Rect, app: &App, event: MouseEvent) -> Option<HoverTarget> {
-    let cards_visible = app.card_visibility.any_visible();
-    let budget_visible = budget_bar::has_active_budget(app);
-    let layout =
-        dashboard_layout_with_bento(area, cards_visible, budget_visible, app.bento_enabled);
+    let layout = dashboard_layout_for_app(area, app);
+    let profile_tab = can_fit_inline_profile(area, app);
 
     layout
         .summary_cards
@@ -385,8 +772,14 @@ pub(crate) fn hover_target(area: Rect, app: &App, event: MouseEvent) -> Option<H
         })
         .map(HoverTarget::Card)
         .or_else(|| {
-            usage_table::view_tab_at(layout.usage_table, app, event.column, event.row)
-                .map(HoverTarget::TableTab)
+            usage_table::view_tab_at(
+                layout.usage_table,
+                app,
+                event.column,
+                event.row,
+                profile_tab,
+            )
+            .map(HoverTarget::TableTab)
         })
         .or_else(|| {
             usage_table::row_at(layout.usage_table, app, event.column, event.row)
@@ -399,6 +792,7 @@ pub(crate) fn hover_target(area: Rect, app: &App, event: MouseEvent) -> Option<H
                 (layout.bento_pace, BentoTileId::PaceForecast),
                 (layout.bento_velocity, BentoTileId::Velocity),
                 (layout.bento_bottom_right, BentoTileId::BottomRight),
+                (layout.bento_profile, BentoTileId::Profile),
             ];
             tiles.into_iter().find_map(|(rect, id)| {
                 rect.filter(|r| contains(*r, event.column, event.row))
@@ -765,7 +1159,6 @@ mod tests {
         let mut cfg = Config::default();
         cfg.budget.monthly = Some(500.0);
         let area = Rect::new(0, 0, 150, 44);
-        let layout = super::dashboard_layout_with_bento(area, true, true, true);
 
         for theme in [
             crate::config::TuiTheme::Dark,
@@ -780,10 +1173,11 @@ mod tests {
         crate::tui::theme::set_theme(crate::config::TuiTheme::Dark);
 
         let app = App::new_sample(&cfg, Scope::Month);
-        // Clicking the top-right table view tabs switches views.
+        let layout = super::dashboard_layout_for_app(area, &app);
+        // Clicking the top-right table view tabs switches views (including [Profile] pill).
         let tab_y = layout.usage_table.y;
         let right_end = layout.usage_table.x + layout.usage_table.width - 1;
-        let start = right_end - 29;
+        let start = right_end - 40;
         assert_eq!(
             mouse_action(
                 area,
@@ -799,6 +1193,14 @@ mod tests {
                 mouse(MouseEventKind::Down(MouseButton::Left), start + 22, tab_y)
             ),
             Some(MouseAction::SwitchTableTab(super::TableTab::Sessions))
+        );
+        assert_eq!(
+            mouse_action(
+                area,
+                &app,
+                mouse(MouseEventKind::Down(MouseButton::Left), start + 34, tab_y)
+            ),
+            Some(MouseAction::SwitchTableTab(super::TableTab::Profile))
         );
 
         // Clicking a tile's header & body dispatches Bento actions.
@@ -856,5 +1258,281 @@ mod tests {
         assert!(interactive.handle_event(&crate::tui::event::Event::Mouse(click_row0), area));
         assert!(interactive.disabled_providers.is_empty());
         assert_eq!(interactive.detail_models.len(), all_models_count);
+    }
+
+    #[test]
+    fn narrow_tall_windows_reflow_sidebar_and_deck_tiles_without_gaps() {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+
+        let _guard = crate::tui::theme::TEST_THEME_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let cfg = Config::default();
+
+        // 84x44 split pane: too narrow for a right sidebar (< 110), tall enough to stack
+        // ALL 5 classic Bento tiles beneath the table with zero wasted vertical rows.
+        let area_84 = Rect::new(0, 0, 84, 44);
+        let mut app = App::new_sample(&cfg, Scope::Month);
+        let layout_84 = super::dashboard_layout_for_app(area_84, &app);
+        assert_eq!(layout_84.usage_table.width, 84);
+        let mix = layout_84.bento_cache_mix.expect("reflowed cache mix");
+        let brk = layout_84.bento_breakdown.expect("reflowed breakdown");
+        let vel = layout_84.bento_velocity.expect("reflowed velocity");
+        let br = layout_84.bento_bottom_right.expect("reflowed bottom-right");
+        let pace = layout_84.bento_pace.expect("reflowed pace");
+        // CacheMix and Breakdown pair side-by-side beneath the table.
+        assert_eq!(
+            mix.y,
+            layout_84.usage_table.y + layout_84.usage_table.height
+        );
+        assert_eq!(mix.y, brk.y);
+        assert_eq!(mix.width + brk.width, 84);
+        // Velocity and BottomRight pair side-by-side beneath Insights.
+        assert_eq!(vel.y, mix.y + mix.height);
+        assert_eq!(vel.y, br.y);
+        assert_eq!(vel.width + br.width, 84);
+        // Pace spans full width right down to the status bar with zero gap.
+        assert_eq!(pace.y, vel.y + vel.height);
+        assert_eq!(pace.width, 84);
+        assert_eq!(pace.y + pace.height, layout_84.status_bar.y);
+
+        // Cursor stability in narrow+tall mode: solo-filtering a client keeps Breakdown at
+        // the exact same vertical coordinates so clicking again immediately restores all clients.
+        let click_client0 = mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            brk.x + 4,
+            brk.y + 1,
+        );
+        assert!(app.handle_event(&crate::tui::event::Event::Mouse(click_client0), area_84));
+        assert!(!app.disabled_providers.is_empty());
+        assert_eq!(
+            super::dashboard_layout_for_app(area_84, &app).bento_breakdown,
+            Some(brk)
+        );
+        assert!(app.handle_event(&crate::tui::event::Event::Mouse(click_client0), area_84));
+        assert!(app.disabled_providers.is_empty());
+
+        // Very narrow tall pane (64x46, < 76 cols): stacks tiles 1-per-row full-width.
+        let area_64 = Rect::new(0, 0, 64, 46);
+        let layout_64 = super::dashboard_layout_for_app(area_64, &app);
+        let mix_64 = layout_64.bento_cache_mix.expect("1-up cache mix");
+        let brk_64 = layout_64.bento_breakdown.expect("1-up breakdown");
+        let vel_64 = layout_64.bento_velocity.expect("1-up velocity");
+        assert_eq!(mix_64.width, 64);
+        assert_eq!(brk_64.width, 64);
+        assert_eq!(brk_64.y, mix_64.y + mix_64.height);
+        assert_eq!(vel_64.y, brk_64.y + brk_64.height);
+
+        // Tall split window (95x54): automatically embeds ALL 6 Bento tiles including 24×7 Profile!
+        let area_95 = Rect::new(0, 0, 95, 54);
+        let layout_95 = super::dashboard_layout_for_app(area_95, &app);
+        assert!(layout_95.bento_cache_mix.is_some());
+        assert!(layout_95.bento_breakdown.is_some());
+        assert!(layout_95.bento_velocity.is_some());
+        assert!(layout_95.bento_bottom_right.is_some());
+        assert!(layout_95.bento_pace.is_some());
+        let prof_95 = layout_95
+            .bento_profile
+            .expect("auto inline profile at 95x54");
+        assert_eq!(prof_95.y + prof_95.height, layout_95.status_bar.y);
+
+        // Render all narrow+tall sizes cleanly without panicking.
+        for (w, h) in [(64, 46), (80, 34), (84, 44), (95, 54)] {
+            let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+            terminal.draw(|frame| super::render(frame, &app)).unwrap();
+        }
+    }
+
+    #[test]
+    fn inline_profile_toggles_via_key_tab_close_and_expand_across_sizes() {
+        use crossterm::event::{KeyCode, KeyEvent};
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+
+        let _guard = crate::tui::theme::TEST_THEME_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let cfg = Config::default();
+        let mut app = App::new_sample(&cfg, Scope::Month);
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+
+        // On 150x44 (body height = 35 < 38), Auto keeps Profile collapsed initially,
+        // and pressing `i` toggles it inline without leaving the dashboard.
+        let area_150 = Rect::new(0, 0, 150, 44);
+        assert!(super::can_fit_inline_profile(area_150, &app));
+        assert!(super::dashboard_layout_for_app(area_150, &app)
+            .bento_profile
+            .is_none());
+
+        assert!(app.handle_event(
+            &crate::tui::event::Event::Key(key(KeyCode::Char('i'))),
+            area_150
+        ));
+        assert_eq!(app.fullscreen, crate::tui::app::FullscreenView::None);
+        let prof = super::dashboard_layout_for_app(area_150, &app)
+            .bento_profile
+            .expect("inline profile shown after pressing i");
+        assert!(prof.height >= 10);
+
+        // Render across all themes + --no-cost with inline profile open.
+        for theme in [
+            crate::config::TuiTheme::Dark,
+            crate::config::TuiTheme::Light,
+            crate::config::TuiTheme::Colorblind,
+        ] {
+            crate::tui::theme::set_theme(theme);
+            let mut terminal = Terminal::new(TestBackend::new(150, 44)).unwrap();
+            terminal.draw(|frame| super::render(frame, &app)).unwrap();
+        }
+        crate::tui::theme::set_theme(crate::config::TuiTheme::Dark);
+        app.no_cost = true;
+        let mut terminal = Terminal::new(TestBackend::new(150, 44)).unwrap();
+        terminal.draw(|frame| super::render(frame, &app)).unwrap();
+        app.no_cost = false;
+
+        // Clicking [×] on the inline profile hides it.
+        let close_click = mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            prof.x + prof.width - 8,
+            prof.y,
+        );
+        assert!(app.handle_event(&crate::tui::event::Event::Mouse(close_click), area_150));
+        assert!(super::dashboard_layout_for_app(area_150, &app)
+            .bento_profile
+            .is_none());
+
+        // Clicking [Profile] pill on the usage table border brings it right back.
+        let layout_hidden = super::dashboard_layout_for_app(area_150, &app);
+        let pill_x = layout_hidden.usage_table.x + layout_hidden.usage_table.width - 7;
+        let pill_click = mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            pill_x,
+            layout_hidden.usage_table.y,
+        );
+        assert!(app.handle_event(&crate::tui::event::Event::Mouse(pill_click), area_150));
+        let prof2 = super::dashboard_layout_for_app(area_150, &app)
+            .bento_profile
+            .expect("inline profile restored by [Profile] pill");
+
+        // Clicking [↗] expands to fullscreen ActivityProfile; Shift+I also opens fullscreen directly.
+        let expand_click = mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            prof2.x + prof2.width - 4,
+            prof2.y,
+        );
+        assert!(app.handle_event(&crate::tui::event::Event::Mouse(expand_click), area_150));
+        assert_eq!(
+            app.fullscreen,
+            crate::tui::app::FullscreenView::ActivityProfile
+        );
+        assert!(app.handle_event(&crate::tui::event::Event::Key(key(KeyCode::Esc)), area_150));
+        assert_eq!(app.fullscreen, crate::tui::app::FullscreenView::None);
+        assert!(app.handle_event(
+            &crate::tui::event::Event::Key(key(KeyCode::Char('I'))),
+            area_150
+        ));
+        assert_eq!(
+            app.fullscreen,
+            crate::tui::app::FullscreenView::ActivityProfile
+        );
+        assert!(app.handle_event(&crate::tui::event::Event::Key(key(KeyCode::Esc)), area_150));
+
+        // On tall desktop (160x54), Auto embeds inline profile automatically and tiles never overlap.
+        let area_160 = Rect::new(0, 0, 160, 54);
+        app.inline_profile_mode = crate::tui::widgets::bento::InlineProfileMode::Auto;
+        let layout_160 = super::dashboard_layout_for_app(area_160, &app);
+        assert!(layout_160.bento_profile.is_some());
+        assert!(layout_160.bento_pace.is_some());
+        assert!(layout_160.bento_velocity.is_some());
+        assert!(layout_160.bento_bottom_right.is_some());
+        assert_eq!(
+            layout_160.bento_profile.unwrap().y + layout_160.bento_profile.unwrap().height,
+            layout_160.status_bar.y
+        );
+    }
+
+    #[test]
+    fn dynamic_bento_geometry_never_overlaps_or_leaks_across_resize_matrix() {
+        let _guard = crate::tui::theme::TEST_THEME_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let cfg = Config::default();
+        let mut app = App::new_sample(&cfg, Scope::Month);
+
+        let sizes = [
+            (60, 32),
+            (64, 46),
+            (76, 36),
+            (80, 30),
+            (80, 34),
+            (84, 44),
+            (95, 52),
+            (108, 48),
+            (115, 30),
+            (130, 35),
+            (150, 44),
+            (160, 54),
+            (180, 65),
+        ];
+        for mode in [
+            crate::tui::widgets::bento::InlineProfileMode::Auto,
+            crate::tui::widgets::bento::InlineProfileMode::Shown,
+            crate::tui::widgets::bento::InlineProfileMode::Hidden,
+        ] {
+            app.inline_profile_mode = mode;
+            for (w, h) in sizes {
+                let area = Rect::new(0, 0, w, h);
+                let layout = super::dashboard_layout_for_app(area, &app);
+                let mut rects = vec![layout.usage_table];
+                for opt in [
+                    layout.bento_cache_mix,
+                    layout.bento_breakdown,
+                    layout.bento_pace,
+                    layout.bento_velocity,
+                    layout.bento_bottom_right,
+                    layout.bento_profile,
+                ] {
+                    if let Some(r) = opt {
+                        assert!(
+                            r.width > 0 && r.height > 0,
+                            "empty rect at {w}x{h} {mode:?}"
+                        );
+                        assert!(
+                            r.x + r.width <= area.width && r.y + r.height <= layout.status_bar.y,
+                            "rect out of bounds at {w}x{h} {mode:?}: {r:?}"
+                        );
+                        rects.push(r);
+                    }
+                }
+                // Pairwise disjoint check.
+                for (i, &a) in rects.iter().enumerate() {
+                    for &b in &rects[(i + 1)..] {
+                        let overlap_x = a.x < b.x + b.width && b.x < a.x + a.width;
+                        let overlap_y = a.y < b.y + b.height && b.y < a.y + a.height;
+                        assert!(
+                            !(overlap_x && overlap_y),
+                            "overlapping tiles at {w}x{h} {mode:?}: {a:?} vs {b:?}"
+                        );
+                    }
+                }
+                // Total covered tile area must equal exact body area (zero wasted cells!).
+                let body_top = layout
+                    .budget_bar
+                    .map(|b| b.y + b.height)
+                    .or_else(|| layout.summary_cards.map(|c| c.y + c.height))
+                    .unwrap_or(layout.header.y + layout.header.height);
+                let body_area =
+                    u32::from(area.width) * u32::from(layout.status_bar.y.saturating_sub(body_top));
+                let covered_area: u32 = rects
+                    .iter()
+                    .map(|r| u32::from(r.width) * u32::from(r.height))
+                    .sum();
+                assert_eq!(
+                    covered_area, body_area,
+                    "wasted/uncovered cells at {w}x{h} {mode:?}: covered={covered_area} body={body_area}"
+                );
+            }
+        }
     }
 }

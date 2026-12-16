@@ -25,9 +25,9 @@ use super::views::provider_filter::{self, ProviderFilterState, ProviderOption};
 use super::views::settings::{self, MouseAction as SettingsMouseAction};
 use super::widgets::activity_profile::{ActivityProfileBase, ActivityProfileData};
 use super::widgets::bento::{
-    self, BentoClick, BentoData, BentoTileId, BottomRightMode, BreakdownMode, VelocityMode,
+    self, BentoClick, BentoData, BentoTileId, BottomRightMode, BreakdownMode, InlineProfileMode,
+    VelocityMode,
 };
-use super::widgets::budget_bar;
 use super::widgets::heatmap::{self, HeatmapBase, HeatmapDay};
 use super::widgets::spike_chart::{self, SpikeSeries};
 use super::widgets::usage_table::{ColumnWidths, TableTab};
@@ -567,6 +567,8 @@ pub struct App {
     pub activity_profile: Option<ActivityProfileData>,
     /// Whether adaptive multi-tile Bento panes are enabled on wide/tall terminals.
     pub bento_enabled: bool,
+    /// Visibility preference for the toggleable inline 24×7 Activity Profile pane.
+    pub inline_profile_mode: InlineProfileMode,
     /// Active breakdown mode for the right-sidebar Clients/APIs tile.
     pub breakdown_mode: BreakdownMode,
     /// Active timeline mode for the bottom-left Velocity tile.
@@ -575,6 +577,9 @@ pub struct App {
     pub bottom_right_mode: BottomRightMode,
     /// Precomputed multi-tile analytics backing the adaptive Bento dashboard.
     pub bento: BentoData,
+    /// Last unfiltered table data-row count, kept stable during active filtering so
+    /// reflowed tiles below the table never jump out from under the cursor.
+    unfiltered_table_rows: usize,
     /// Whether the settings overlay is shown.
     pub show_settings: bool,
     /// Whether this session should exit when the settings overlay closes.
@@ -672,6 +677,7 @@ pub struct App {
 }
 
 impl App {
+    #[allow(clippy::too_many_lines)]
     #[must_use]
     fn empty_state(config: &Config, initial_scope: Scope, sample_mode: bool) -> Self {
         Self {
@@ -728,10 +734,12 @@ impl App {
             spike_data: None,
             activity_profile: None,
             bento_enabled: true,
+            inline_profile_mode: InlineProfileMode::Auto,
             breakdown_mode: BreakdownMode::Clients,
             velocity_mode: VelocityMode::Today,
             bottom_right_mode: BottomRightMode::Sessions,
             bento: BentoData::default(),
+            unfiltered_table_rows: 0,
             show_settings: false,
             config_only: false,
             settings_state: SettingsState::new(config),
@@ -853,21 +861,33 @@ impl App {
         self.handle_key_in(key, Rect::new(0, 0, 120, 30))
     }
 
+    /// Stable table row count used by the dynamic Bento layout engine so active
+    /// client/text filters don't shift tiles vertically underneath the pointer.
+    #[must_use]
+    pub(crate) fn layout_table_row_hint(&self) -> usize {
+        if self.applied_filter.is_empty() && self.disabled_providers.is_empty() {
+            self.selectable_row_count()
+        } else {
+            self.unfiltered_table_rows.max(self.selectable_row_count())
+        }
+    }
+
     fn update_table_body_rows(&mut self, terminal_area: Rect) -> bool {
         if terminal_area.height == 0 {
             return false;
         }
-        let budget_visible = budget_bar::has_active_budget(self);
-        let layout = dashboard::dashboard_layout_with_bento(
-            terminal_area,
-            self.card_visibility.any_visible(),
-            budget_visible,
-            self.bento_enabled,
-        );
+        let layout = dashboard::dashboard_layout_for_app(terminal_area, self);
         let next = layout.usage_table.height.saturating_sub(3);
         let changed = next != self.table_body_rows;
         self.table_body_rows = next;
         changed
+    }
+
+    fn sync_table_viewport(&mut self, terminal_area: Rect) {
+        if self.update_table_body_rows(terminal_area) {
+            self.scroll_offset = self.scroll_offset.min(self.max_scroll_offset());
+            self.ensure_selected_visible();
+        }
     }
 
     /// Handle an incoming event. Returns `true` if the UI needs a redraw.
@@ -876,15 +896,13 @@ impl App {
         match event {
             Event::Key(key) => {
                 let changed = self.handle_key_in(*key, terminal_area);
-                if self.update_table_body_rows(terminal_area) {
-                    self.scroll_offset = self.scroll_offset.min(self.max_scroll_offset());
-                    self.ensure_selected_visible();
-                }
+                self.sync_table_viewport(terminal_area);
                 self.dirty |= changed;
                 changed
             }
             Event::Mouse(mouse) => {
                 let changed = self.handle_mouse(*mouse, terminal_area);
+                self.sync_table_viewport(terminal_area);
                 self.dirty |= changed;
                 changed
             }
@@ -1011,6 +1029,9 @@ impl App {
         let hover_changed = self.set_hover(dashboard::hover_target(terminal_area, self, mouse));
         let action_changed = match dashboard::mouse_action(terminal_area, self, mouse) {
             Some(MouseAction::SelectScope(scope)) => self.select_scope(scope),
+            Some(MouseAction::SwitchTableTab(TableTab::Profile)) => {
+                self.toggle_inline_or_fullscreen_profile(terminal_area)
+            }
             Some(MouseAction::SwitchTableTab(tab)) => self.switch_table_tab(tab),
             Some(MouseAction::ClickTableHeader) => self.cycle_sort_order(),
             Some(MouseAction::SelectRow(row)) => self.click_row(row),
@@ -1191,7 +1212,7 @@ impl App {
                     };
                     true
                 }
-                KeyCode::Char('i') => {
+                KeyCode::Char('i' | 'I') => {
                     self.fullscreen = if self.fullscreen == FullscreenView::ActivityProfile {
                         FullscreenView::None
                     } else {
@@ -1333,7 +1354,8 @@ impl App {
                 self.fullscreen = FullscreenView::SpikeChart;
                 true
             }
-            KeyCode::Char('i') => {
+            KeyCode::Char('i') => self.toggle_inline_or_fullscreen_profile(terminal_area),
+            KeyCode::Char('I') => {
                 self.recompute_activity_profile();
                 self.fullscreen = FullscreenView::ActivityProfile;
                 true
@@ -1396,11 +1418,41 @@ impl App {
         true
     }
 
+    fn toggle_inline_or_fullscreen_profile(&mut self, terminal_area: Rect) -> bool {
+        if dashboard::can_fit_inline_profile(terminal_area, self) {
+            let currently_visible = dashboard::dashboard_layout_for_app(terminal_area, self)
+                .bento_profile
+                .is_some();
+            if currently_visible {
+                self.inline_profile_mode = InlineProfileMode::Hidden;
+                self.last_notice = Some((
+                    "Inline profile hidden (i to show · I for fullscreen)".to_string(),
+                    Instant::now(),
+                ));
+            } else {
+                self.inline_profile_mode = InlineProfileMode::Shown;
+                if self.activity_profile.is_none() {
+                    self.recompute_activity_profile();
+                }
+                self.last_notice = Some((
+                    "Inline 24×7 profile shown (i to hide · I for fullscreen)".to_string(),
+                    Instant::now(),
+                ));
+            }
+            true
+        } else {
+            self.recompute_activity_profile();
+            self.fullscreen = FullscreenView::ActivityProfile;
+            true
+        }
+    }
+
     fn switch_table_tab(&mut self, tab: TableTab) -> bool {
         let already_active = match tab {
             TableTab::Models => !self.show_history && !self.show_sessions,
             TableTab::History => self.show_history,
             TableTab::Sessions => self.show_sessions,
+            TableTab::Profile => return false,
         };
         if already_active && self.drill_stack.is_empty() {
             return false;
@@ -1497,6 +1549,14 @@ impl App {
                     FullscreenView::None => {}
                 }
                 self.fullscreen = view;
+                true
+            }
+            BentoClick::CloseInlineProfile => {
+                self.inline_profile_mode = InlineProfileMode::Hidden;
+                self.last_notice = Some((
+                    "Inline profile hidden (i to show · I for fullscreen)".to_string(),
+                    Instant::now(),
+                ));
                 true
             }
             BentoClick::ShowSessionsView => self.switch_table_tab(TableTab::Sessions),
@@ -2745,6 +2805,7 @@ impl App {
     fn invalidate_visual_bases(&mut self) {
         self.heatmap_base = None;
         self.activity_profile_base = None;
+        self.activity_profile = None;
     }
 
     /// Load a date range from the persistent read-only cache handle, opening or
@@ -3525,12 +3586,19 @@ impl App {
         }
 
         self.cached_column_widths = ColumnWidths::from_app(self);
+        if self.applied_filter.is_empty() && self.disabled_providers.is_empty() {
+            self.unfiltered_table_rows = self.selectable_row_count();
+        }
         self.validate_selection();
     }
 
     fn refresh_active_visual(&mut self) {
         match self.fullscreen {
-            FullscreenView::None => {}
+            FullscreenView::None => {
+                if self.activity_profile.is_some() {
+                    self.recompute_activity_profile();
+                }
+            }
             FullscreenView::Heatmap => self.recompute_heatmap(),
             FullscreenView::SpikeChart => self.recompute_spike_chart(),
             FullscreenView::ActivityProfile => self.recompute_activity_profile(),
@@ -4048,6 +4116,7 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tui::widgets::budget_bar;
 
     fn summary(model_count: usize) -> PeriodSummary {
         PeriodSummary {

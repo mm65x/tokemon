@@ -528,7 +528,7 @@ impl Config {
     pub fn write_default() -> anyhow::Result<PathBuf> {
         let path = Self::config_path();
         if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
+            paths::ensure_private_dir(parent)?;
         }
         let default = Self::default();
         let content = toml::to_string_pretty(&default)?;
@@ -538,6 +538,7 @@ impl Config {
                       # Changes here affect default behavior.\n\
                       # CLI flags always override config values.\n\n";
         fs::write(&path, format!("{header}{content}"))?;
+        let _ = paths::set_private_file_permissions(&path);
         Ok(path)
     }
 
@@ -609,7 +610,7 @@ fn save_bento_to_path(path: &Path, bento: BentoConfig) -> anyhow::Result<()> {
 
 fn write_toml_atomic(path: &Path, document: &toml::Value) -> anyhow::Result<()> {
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
+        paths::ensure_private_dir(parent)?;
     }
     let content = toml::to_string_pretty(document)?;
     let header = "# Tokemon configuration\n\
@@ -619,6 +620,7 @@ fn write_toml_atomic(path: &Path, document: &toml::Value) -> anyhow::Result<()> 
                   # CLI flags always override config values.\n\n";
     let temporary_path = path.with_extension(format!("toml.{}.tmp", std::process::id()));
     fs::write(&temporary_path, format!("{header}{content}"))?;
+    let _ = paths::set_private_file_permissions(&temporary_path);
     match fs::rename(&temporary_path, path) {
         Ok(()) => {}
         Err(error) if error.kind() == ErrorKind::AlreadyExists => {

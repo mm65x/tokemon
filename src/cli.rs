@@ -223,6 +223,19 @@ pub enum Commands {
         #[arg(long)]
         before: NaiveDate,
     },
+    /// Export usage records to a portable checksummed JSON archive (or stdout)
+    Export {
+        /// Output archive file path (prints JSON archive to stdout when omitted)
+        output: Option<PathBuf>,
+    },
+    /// Import usage records from a portable tokemon JSON archive as preserved entries
+    Import {
+        /// Archive JSON file created by `tokemon export`
+        input: PathBuf,
+        /// Verify checksum and preview import counts without modifying the cache
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Start MCP (Model Context Protocol) server over stdio, or print client setup config
     Mcp {
         /// Optional MCP subcommand (omit to run the stdio MCP server)

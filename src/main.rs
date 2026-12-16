@@ -18,6 +18,7 @@ use std::path::Path;
 use chrono::{Datelike, Duration, NaiveDate, Utc};
 use clap::Parser;
 
+mod archive;
 mod cache;
 mod cli;
 mod config;
@@ -85,6 +86,8 @@ fn main() -> anyhow::Result<()> {
         Commands::Budget => cmd_budget(&cli, &config),
         Commands::Sessions { top } => cmd_sessions(&cli, &config, *top),
         Commands::Prune { before } => cmd_prune(*before),
+        Commands::Export { output } => cmd_export(&cli, &config, output.as_deref()),
+        Commands::Import { input, dry_run } => cmd_import(&cli, &config, input, *dry_run),
         Commands::Mcp {
             command,
             no_watch,
@@ -1130,6 +1133,97 @@ fn cmd_prune(before: NaiveDate) -> anyhow::Result<()> {
     let cache = Cache::open()?;
     let deleted = cache.prune_before(before)?;
     println!("Pruned {deleted} preserved entries with timestamps before {before}.");
+    Ok(())
+}
+
+fn cmd_export(cli: &Cli, config: &Config, output: Option<&Path>) -> anyhow::Result<()> {
+    let opts = pipeline::PipelineOptions::from_cli_config(cli, config);
+    let loaded = pipeline::load_and_price_with_status(&opts, cli.offline || config.offline)?;
+    if let Some(path) = output {
+        let envelope = archive::write_archive(path, loaded.entries)?;
+        if cli.json {
+            let summary = serde_json::json!({
+                "output": path.display().to_string(),
+                "schema_version": envelope.schema_version,
+                "entry_count": envelope.entry_count,
+                "sha256": envelope.sha256,
+            });
+            println!("{}", serde_json::to_string_pretty(&summary)?);
+        } else {
+            println!(
+                "Exported {} entries to {} (sha256: {}).",
+                envelope.entry_count,
+                path.display(),
+                envelope.sha256
+            );
+        }
+    } else {
+        let envelope = archive::build_envelope(loaded.entries)?;
+        println!("{}", serde_json::to_string_pretty(&envelope)?);
+    }
+    Ok(())
+}
+
+fn cmd_import(cli: &Cli, config: &Config, input: &Path, dry_run: bool) -> anyhow::Result<()> {
+    let envelope = archive::read_archive(input)?;
+    let filtered = archive::filter_entries(
+        envelope.entries,
+        cli.since,
+        cli.until,
+        &cli.providers,
+        config.timezone,
+    );
+
+    let result = if dry_run {
+        let cache_path = Cache::cache_file_path();
+        if cache_path.is_file() {
+            let cache = Cache::open_read_only_path(&cache_path, std::time::Duration::from_secs(5))?;
+            cache.preview_import_preserved(&filtered)?
+        } else {
+            cache::ImportResult {
+                total: filtered.len(),
+                imported: filtered.len(),
+                skipped_duplicates: 0,
+            }
+        }
+    } else {
+        let cache = Cache::open()?;
+        let name = input
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("archive.json");
+        let source_tag = format!("archive:{name}");
+        cache.import_preserved_entries(&source_tag, &filtered)?
+    };
+
+    if cli.json {
+        let report = serde_json::json!({
+            "input": input.display().to_string(),
+            "dry_run": dry_run,
+            "archive_entry_count": envelope.entry_count,
+            "sha256": envelope.sha256,
+            "total": result.total,
+            "imported": result.imported,
+            "skipped_duplicates": result.skipped_duplicates,
+        });
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else if dry_run {
+        println!(
+            "[dry-run] Would import {} of {} entries from {} ({} duplicates skipped).",
+            result.imported,
+            result.total,
+            input.display(),
+            result.skipped_duplicates
+        );
+    } else {
+        println!(
+            "Imported {} of {} entries from {} ({} duplicates skipped).",
+            result.imported,
+            result.total,
+            input.display(),
+            result.skipped_duplicates
+        );
+    }
     Ok(())
 }
 

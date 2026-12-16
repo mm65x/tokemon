@@ -20,6 +20,7 @@
     clippy::doc_markdown
 )]
 
+pub mod archive;
 pub mod cache;
 pub mod cli;
 pub mod config;

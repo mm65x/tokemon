@@ -17,6 +17,19 @@ const DEFAULT_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
 static INITIALIZED_PATHS: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct PreservedStats {
+    pub preserved_entries: usize,
+    pub unfrozen_preserved_entries: usize,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub struct ImportResult {
+    pub total: usize,
+    pub imported: usize,
+    pub skipped_duplicates: usize,
+}
+
 pub struct Cache {
     conn: Connection,
 }
@@ -78,7 +91,7 @@ impl Cache {
 
         if !already_initialized {
             if let Some(parent) = db_path.parent() {
-                fs::create_dir_all(parent)?;
+                paths::ensure_private_dir(parent)?;
             }
         }
         let conn = Connection::open(db_path)?;
@@ -116,6 +129,18 @@ impl Cache {
         // Verify writes actually work — a canary test (also enforces busy_timeout
         // behavior when another writer holds BEGIN IMMEDIATE).
         cache.verify_writable()?;
+
+        if !already_initialized {
+            let _ = paths::set_private_file_permissions(db_path);
+            let wal_path = PathBuf::from(format!("{}-wal", db_path.display()));
+            if wal_path.exists() {
+                let _ = paths::set_private_file_permissions(&wal_path);
+            }
+            let shm_path = PathBuf::from(format!("{}-shm", db_path.display()));
+            if shm_path.exists() {
+                let _ = paths::set_private_file_permissions(&shm_path);
+            }
+        }
 
         Ok(cache)
     }
@@ -728,6 +753,186 @@ impl Cache {
         Ok(deleted)
     }
 
+    /// Count preserved rows and how many still lack a frozen `cost_usd`.
+    pub fn preserved_stats(&self) -> crate::error::Result<PreservedStats> {
+        let (total, unfrozen): (i64, i64) = self.conn.query_row(
+            "SELECT COUNT(*), COALESCE(SUM(CASE WHEN cost_usd IS NULL THEN 1 ELSE 0 END), 0)
+             FROM usage_entries WHERE preserved = 1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        Ok(PreservedStats {
+            preserved_entries: usize::try_from(total.max(0)).unwrap_or(0),
+            unfrozen_preserved_entries: usize::try_from(unfrozen.max(0)).unwrap_or(0),
+        })
+    }
+
+    /// Persist pricing for preserved entries (`preserved = 1`) whose `cost_usd` is `NULL`,
+    /// insulating historical spend from future pricing catalog shifts or drift.
+    pub fn freeze_preserved_costs(
+        &self,
+        pricing: &crate::cost::PricingEngine,
+    ) -> crate::error::Result<usize> {
+        let sql = format!(
+            "SELECT {}, rowid FROM usage_entries WHERE preserved = 1 AND cost_usd IS NULL",
+            Self::ENTRY_COLUMNS
+        );
+        let mut updates: Vec<(i64, f64)> = Vec::new();
+        {
+            let mut stmt = self.conn.prepare(&sql)?;
+            let rows = stmt.query_map([], |row| {
+                let rec = Self::row_to_entry(row)?;
+                let rowid: i64 = row.get(13)?;
+                Ok((rowid, rec))
+            })?;
+            for row in rows {
+                let (rowid, rec) = row?;
+                if let Some(cost) = pricing.price_record(&rec) {
+                    updates.push((rowid, cost));
+                }
+            }
+        }
+        if updates.is_empty() {
+            return Ok(0);
+        }
+
+        let tx = self.conn.unchecked_transaction()?;
+        let mut frozen = 0usize;
+        {
+            let mut upd = tx.prepare_cached(
+                "UPDATE usage_entries SET cost_usd = ?1
+                 WHERE rowid = ?2 AND preserved = 1 AND cost_usd IS NULL",
+            )?;
+            for (rowid, cost) in updates {
+                frozen = frozen.saturating_add(upd.execute(params![cost, rowid])?);
+            }
+        }
+        tx.commit()?;
+        Ok(frozen)
+    }
+
+    fn plan_import_entries<'a>(
+        &self,
+        records: &'a [Record],
+    ) -> crate::error::Result<(Vec<&'a Record>, usize)> {
+        let mut existing_by_hash: std::collections::HashMap<u64, Vec<Record>> =
+            std::collections::HashMap::new();
+        {
+            let sql = format!("SELECT {} FROM usage_entries", Self::ENTRY_COLUMNS);
+            let mut stmt = self.conn.prepare(&sql)?;
+            let rows = stmt.query_map([], Self::row_to_entry)?;
+            for row in rows {
+                let rec = row?;
+                existing_by_hash
+                    .entry(rec.dedup_hash())
+                    .or_default()
+                    .push(rec);
+            }
+        }
+
+        let mut to_insert: Vec<&'a Record> = Vec::new();
+        let mut skipped_duplicates = 0usize;
+        for rec in records {
+            let hash = rec.dedup_hash();
+            let already_present = existing_by_hash.get(&hash).is_some_and(|bucket| {
+                bucket
+                    .iter()
+                    .any(|existing| existing.same_dedup_identity(rec))
+            });
+            if already_present {
+                skipped_duplicates = skipped_duplicates.saturating_add(1);
+                continue;
+            }
+            existing_by_hash.entry(hash).or_default().push(rec.clone());
+            to_insert.push(rec);
+        }
+
+        Ok((to_insert, skipped_duplicates))
+    }
+
+    /// Preview how many records from `records` would be imported vs skipped as duplicates.
+    pub fn preview_import_preserved(
+        &self,
+        records: &[Record],
+    ) -> crate::error::Result<ImportResult> {
+        let (to_insert, skipped_duplicates) = self.plan_import_entries(records)?;
+        Ok(ImportResult {
+            total: records.len(),
+            imported: to_insert.len(),
+            skipped_duplicates,
+        })
+    }
+
+    /// Idempotently import archived usage entries into the cache as `preserved = 1`.
+    pub fn import_preserved_entries(
+        &self,
+        source_tag: &str,
+        records: &[Record],
+    ) -> crate::error::Result<ImportResult> {
+        let (to_insert, skipped_duplicates) = self.plan_import_entries(records)?;
+        if to_insert.is_empty() {
+            return Ok(ImportResult {
+                total: records.len(),
+                imported: 0,
+                skipped_duplicates,
+            });
+        }
+
+        let now_secs = i64::try_from(
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs(),
+        )
+        .unwrap_or(0);
+
+        let tx = self.conn.unchecked_transaction()?;
+        {
+            let mut stmt = tx.prepare_cached(
+                "INSERT INTO usage_entries (
+                    provider, source_file, source_mtime, timestamp, model,
+                    input_tokens, output_tokens, cache_read_tokens,
+                    cache_creation_tokens, cache_creation_1h_tokens, thinking_tokens,
+                    cost_usd, message_id, request_id, session_id, dedup_key, preserved
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, 1)",
+            )?;
+            for entry in &to_insert {
+                stmt.execute(params![
+                    &*entry.provider,
+                    source_tag,
+                    now_secs,
+                    entry.timestamp.to_rfc3339(),
+                    entry.model,
+                    entry.input_tokens,
+                    entry.output_tokens,
+                    entry.cache_read_tokens,
+                    entry.cache_creation_tokens,
+                    entry.cache_creation_1h_tokens,
+                    entry.thinking_tokens,
+                    entry.cost_usd,
+                    entry.message_id,
+                    entry.request_id,
+                    entry.session_id,
+                    Some(entry.dedup_key()),
+                ])?;
+            }
+
+            let provider = to_insert.first().map_or("", |e| &*e.provider);
+            tx.execute(
+                "INSERT OR REPLACE INTO source_files (source_file, provider, source_mtime, preserved)
+                 VALUES (?1, ?2, ?3, 1)",
+                params![source_tag, provider, now_secs],
+            )?;
+        }
+        tx.commit()?;
+
+        Ok(ImportResult {
+            total: records.len(),
+            imported: to_insert.len(),
+            skipped_duplicates,
+        })
+    }
+
     /// Single source of truth for mapping a SQLite row to a Record.
     /// Column order must match `ENTRY_COLUMNS`.
     fn row_to_entry(row: &Row) -> rusqlite::Result<Record> {
@@ -1270,5 +1475,102 @@ mod tests {
             .unwrap();
         let v1 = reader.data_version().unwrap();
         assert_ne!(v0, v1);
+    }
+
+    #[test]
+    fn freeze_preserved_costs_prices_only_null_preserved_rows() {
+        let mut cache = Cache::open_in_memory_for_test();
+        let mut r_preserved_unpriced = make_record("claude-code", "2026-02-20T10:00:00Z", None);
+        r_preserved_unpriced.model = Some("claude-sonnet-4-6".to_string());
+        r_preserved_unpriced.cost_usd = None;
+        let mut r_live_unpriced = make_record("claude-code", "2026-02-21T10:00:00Z", None);
+        r_live_unpriced.model = Some("claude-sonnet-4-6".to_string());
+        r_live_unpriced.cost_usd = None;
+        cache
+            .write_file_entries(&[
+                (
+                    "claude-code",
+                    Path::new("/tmp/deleted.jsonl"),
+                    100,
+                    vec![r_preserved_unpriced],
+                ),
+                (
+                    "claude-code",
+                    Path::new("/tmp/active.jsonl"),
+                    100,
+                    vec![r_live_unpriced],
+                ),
+            ])
+            .unwrap();
+
+        let mut discovered = HashSet::new();
+        discovered.insert("/tmp/active.jsonl".to_string());
+        cache.mark_preserved(&discovered).unwrap();
+
+        let before = cache.preserved_stats().unwrap();
+        assert_eq!(
+            before,
+            PreservedStats {
+                preserved_entries: 1,
+                unfrozen_preserved_entries: 1
+            }
+        );
+
+        let json = r#"{
+            "claude-sonnet-4-6": {
+                "input_cost_per_token": 0.000003,
+                "output_cost_per_token": 0.000015
+            }
+        }"#;
+        let engine = crate::cost::PricingEngine::parse_pricing_for_test(json).unwrap();
+        let frozen = cache.freeze_preserved_costs(&engine).unwrap();
+        assert_eq!(frozen, 1);
+
+        let after = cache.preserved_stats().unwrap();
+        assert_eq!(
+            after,
+            PreservedStats {
+                preserved_entries: 1,
+                unfrozen_preserved_entries: 0
+            }
+        );
+        assert_eq!(cache.freeze_preserved_costs(&engine).unwrap(), 0);
+    }
+
+    #[test]
+    fn import_preserved_entries_is_idempotent() {
+        let cache = Cache::open_in_memory_for_test();
+        let mut rec = make_record("codex", "2026-02-20T10:00:00Z", Some("m1"));
+        rec.cost_usd = Some(0.05);
+        let first = cache
+            .import_preserved_entries("archive:test.json", std::slice::from_ref(&rec))
+            .unwrap();
+        assert_eq!(
+            first,
+            ImportResult {
+                total: 1,
+                imported: 1,
+                skipped_duplicates: 0
+            }
+        );
+
+        let second = cache
+            .import_preserved_entries("archive:test.json", &[rec])
+            .unwrap();
+        assert_eq!(
+            second,
+            ImportResult {
+                total: 1,
+                imported: 0,
+                skipped_duplicates: 1
+            }
+        );
+        assert_eq!(
+            cache.preserved_stats().unwrap(),
+            PreservedStats {
+                preserved_entries: 1,
+                unfrozen_preserved_entries: 0
+            }
+        );
     }
 }

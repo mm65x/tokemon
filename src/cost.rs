@@ -273,9 +273,10 @@ impl PricingEngine {
                     Ok(mut engine) => {
                         // Save to cache only if valid
                         if let Some(parent) = cache_path.parent() {
-                            let _ = fs::create_dir_all(parent);
+                            let _ = paths::ensure_private_dir(parent);
                         }
                         if fs::write(&cache_path, &data).is_ok() {
+                            let _ = paths::set_private_file_permissions(&cache_path);
                             Self::write_compact_cache(&cache_path, &compact_path, &engine.models);
                             engine.snapshot_age_days = Self::file_age_days(&cache_path);
                         } else {
@@ -392,6 +393,19 @@ impl PricingEngine {
             }
         }
         saved
+    }
+
+    /// Compute catalog/override USD cost for a single record without mutating it.
+    #[must_use]
+    pub fn price_record(&self, entry: &Record) -> Option<f64> {
+        let model = entry.model.as_deref().filter(|m| !m.trim().is_empty())?;
+        let pricing = self.find_pricing(model)?;
+        Some(calculate_entry_cost(entry, pricing))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn parse_pricing_for_test(raw: &str) -> Result<Self> {
+        Self::parse_pricing(raw)
     }
 
     /// Estimate the incremental USD rebuild penalty if `warm_tokens` drop out of cache
@@ -651,7 +665,9 @@ impl PricingEngine {
             models: models.clone(),
         };
         if let Ok(encoded) = serde_json::to_string(&compact) {
-            let _ = fs::write(compact_path, encoded);
+            if fs::write(compact_path, encoded).is_ok() {
+                let _ = paths::set_private_file_permissions(compact_path);
+            }
         }
     }
 
@@ -1549,5 +1565,33 @@ mod tests {
             engine.estimate_cache_rebuild_cost("claude-opus-4-6", 0, false),
             None
         );
+    }
+
+    #[test]
+    fn price_record_computes_cost_without_mutating_entry() {
+        let json = r#"{
+            "claude-sonnet-4-6": {
+                "input_cost_per_token": 0.000003,
+                "output_cost_per_token": 0.000015
+            }
+        }"#;
+        let engine = PricingEngine::parse_pricing(json).unwrap();
+        let rec = Record {
+            timestamp: chrono::Utc::now(),
+            provider: std::borrow::Cow::Borrowed("claude-code"),
+            model: Some("claude-sonnet-4-6".to_string()),
+            input_tokens: 1_000,
+            output_tokens: 200,
+            cache_read_tokens: 0,
+            cache_creation_tokens: 0,
+            cache_creation_1h_tokens: 0,
+            thinking_tokens: 0,
+            cost_usd: None,
+            message_id: None,
+            request_id: None,
+            session_id: None,
+        };
+        let priced = engine.price_record(&rec).expect("priced");
+        assert!((priced - 0.006).abs() < 1e-9);
     }
 }

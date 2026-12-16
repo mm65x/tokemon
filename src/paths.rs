@@ -95,6 +95,29 @@ fn app_support_dir() -> PathBuf {
     }
 }
 
+/// Create `path` (and missing parents) and restrict permissions to `0700` on Unix.
+pub fn ensure_private_dir(path: &std::path::Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+/// Restrict `path` permissions to owner-only read/write (`0600`) on Unix.
+pub fn set_private_file_permissions(path: &std::path::Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
 /// Return the Cursor globalStorage SQLite database path (`state.vscdb`), whether or not it exists yet.
 #[must_use]
 pub fn cursor_global_storage_db() -> PathBuf {
@@ -159,5 +182,32 @@ mod tests {
             empty_explicit_uses_home,
             PathBuf::from("/tmp/tokemon-sandbox/.config/tokemon")
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_dir_and_file_permissions_enforce_owner_only_modes() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = std::env::temp_dir().join(format!("tokemon_perms_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let nested = root.join("sub");
+        ensure_private_dir(&nested).unwrap();
+
+        let dir_mode = std::fs::metadata(&nested).unwrap().permissions().mode() & 0o777;
+        assert_eq!(dir_mode, 0o700);
+
+        let secret_file = nested.join("secret.json");
+        std::fs::write(&secret_file, b"{}").unwrap();
+        set_private_file_permissions(&secret_file).unwrap();
+
+        let file_mode = std::fs::metadata(&secret_file)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(file_mode, 0o600);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

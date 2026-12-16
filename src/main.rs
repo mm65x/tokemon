@@ -11,13 +11,13 @@
     clippy::doc_markdown
 )]
 
-use std::fs;
 use std::io::Write as _;
 use std::path::Path;
 
 use chrono::{Datelike, Duration, NaiveDate, Utc};
-use clap::Parser;
+use clap::{CommandFactory, Parser};
 
+mod archive;
 mod cache;
 mod cli;
 mod config;
@@ -40,7 +40,7 @@ mod types;
 mod update;
 
 use cache::Cache;
-use cli::{Cli, Commands, Frequency, McpCommands, OutputFormat, SourceCommands};
+use cli::{Cli, Commands, ConfigCommands, Frequency, McpCommands, OutputFormat, SourceCommands};
 use config::{Config, TimezoneMode};
 use pipeline::load_and_price;
 use source::{Source, SourceSet};
@@ -51,7 +51,18 @@ use types::{
 
 fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
-    let config = Config::load();
+    match &cli.command {
+        Commands::Completions { shell } => {
+            cmd_completions(*shell);
+            return Ok(());
+        }
+        Commands::Init => return cmd_init(),
+        Commands::Config {
+            command: Some(ConfigCommands::Path),
+        } => return cmd_config_path(cli.json),
+        _ => {}
+    }
+    let mut config = Config::load();
 
     match &cli.command {
         Commands::Report {
@@ -81,10 +92,19 @@ fn main() -> anyhow::Result<()> {
         Commands::Doctor => cmd_doctor(&cli, &config),
         Commands::Init => cmd_init(),
         Commands::Source { command } => cmd_source(command, &config),
-        Commands::Config => tui::run_config(&config, cli.offline || config.offline),
+        Commands::Config { command } => match command {
+            Some(sub) => cmd_config(&cli, &mut config, sub),
+            None => tui::run_config(&config, cli.offline || config.offline),
+        },
+        Commands::Completions { shell } => {
+            cmd_completions(*shell);
+            Ok(())
+        }
         Commands::Budget => cmd_budget(&cli, &config),
         Commands::Sessions { top } => cmd_sessions(&cli, &config, *top),
         Commands::Prune { before } => cmd_prune(*before),
+        Commands::Export { output } => cmd_export(&cli, &config, output.as_deref()),
+        Commands::Import { input, dry_run } => cmd_import(&cli, &config, input, *dry_run),
         Commands::Mcp {
             command,
             no_watch,
@@ -117,34 +137,42 @@ fn main() -> anyhow::Result<()> {
                 resolve_top_config(&cli, &config, *interval, *sample);
             tui::run(&effective_config, view, tick, offline, *sample)
         }
-        Commands::Tray {
-            scope,
-            metric,
-            style,
-            interval,
-            no_notifications,
-            once,
-            waybar,
-            install_autostart,
-            uninstall_autostart,
-            detach,
-        } => tray::run(
-            &cli,
-            &config,
-            &tray::TrayOptions {
-                scope: *scope,
-                metric: *metric,
-                style: *style,
-                interval: *interval,
-                no_notifications: *no_notifications,
-                once: *once,
-                waybar: *waybar,
-                install_autostart: *install_autostart,
-                uninstall_autostart: *uninstall_autostart,
-                detach: *detach,
-            },
-        ),
+        cmd @ Commands::Tray { .. } => cmd_tray(&cli, &config, cmd),
     }
+}
+
+fn cmd_tray(cli: &Cli, config: &Config, cmd: &Commands) -> anyhow::Result<()> {
+    let Commands::Tray {
+        scope,
+        metric,
+        style,
+        interval,
+        no_notifications,
+        once,
+        waybar,
+        install_autostart,
+        uninstall_autostart,
+        detach,
+    } = cmd
+    else {
+        unreachable!();
+    };
+    tray::run(
+        cli,
+        config,
+        &tray::TrayOptions {
+            scope: *scope,
+            metric: *metric,
+            style: *style,
+            interval: *interval,
+            no_notifications: *no_notifications,
+            once: *once,
+            waybar: *waybar,
+            install_autostart: *install_autostart,
+            uninstall_autostart: *uninstall_autostart,
+            detach: *detach,
+        },
+    )
 }
 
 fn cmd_discover(as_json: bool) {
@@ -589,6 +617,7 @@ struct StatusTemplateVars {
     period: String,
     budget: String,
     burn: String,
+    cache: String,
 }
 
 fn format_status_template(template: &str, vars: &StatusTemplateVars) -> String {
@@ -599,6 +628,26 @@ fn format_status_template(template: &str, vars: &StatusTemplateVars) -> String {
         .replace("{period}", &vars.period)
         .replace("{budget}", &vars.budget)
         .replace("{burn}", &vars.burn)
+        .replace("{cache}", &vars.cache)
+}
+
+fn status_cache_warmth_with_pricing(
+    entries: &[types::Record],
+    pricing: Option<&cost::PricingEngine>,
+    no_cost: bool,
+) -> Option<pacemaker::CacheWarmth> {
+    let now = Utc::now();
+    let cutoff = now - Duration::hours(1);
+    let any_warm_candidate = entries.iter().any(|r| {
+        r.timestamp >= cutoff
+            && (r.cache_read_tokens > 0
+                || r.cache_creation_tokens > 0
+                || r.cache_creation_1h_tokens > 0)
+    });
+    if !any_warm_candidate {
+        return None;
+    }
+    pacemaker::compute_cache_warmth_refs_at(entries.iter(), pricing, no_cost, now)
 }
 
 #[must_use]
@@ -648,18 +697,23 @@ fn resolve_status_load_bounds(
     display_since: Option<NaiveDate>,
     display_until: Option<NaiveDate>,
     budget_since: Option<NaiveDate>,
-    want_burn: bool,
+    want_live: bool,
+    today: NaiveDate,
 ) -> (Option<NaiveDate>, Option<NaiveDate>) {
     let base_since = match (display_since, budget_since) {
         (Some(a), Some(b)) => Some(a.min(b)),
         (a, b) => a.or(b),
     };
-    let load_since = if want_burn {
-        base_since.and_then(|d| d.pred_opt()).or(base_since)
+    let load_since = if want_live {
+        let yesterday = today.pred_opt().unwrap_or(today);
+        base_since
+            .and_then(|d| d.pred_opt())
+            .or(base_since)
+            .map(|d| d.min(yesterday))
     } else {
         base_since
     };
-    let load_until = if budget_since.is_some() || want_burn {
+    let load_until = if budget_since.is_some() || want_live {
         None
     } else {
         display_until
@@ -667,47 +721,30 @@ fn resolve_status_load_bounds(
     (load_since, load_until)
 }
 
-fn write_status_state_atomic(path: &Path, status: &StatusReport) -> anyhow::Result<()> {
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(parent)?;
-
-    let file_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("status.json");
-    let nonce = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let tmp_path = parent.join(format!(".{file_name}.{}.{nonce}.tmp", std::process::id()));
-
-    let mut payload = serde_json::to_string_pretty(status)?;
-    payload.push('\n');
-    fs::write(&tmp_path, payload)?;
-
-    match fs::rename(&tmp_path, path) {
-        Ok(()) => Ok(()),
-        Err(err)
-            if matches!(
-                err.kind(),
-                std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::PermissionDenied
-            ) && path.exists() =>
-        {
-            fs::remove_file(path)?;
-            if let Err(rename_err) = fs::rename(&tmp_path, path) {
-                let _ = fs::remove_file(&tmp_path);
-                return Err(rename_err.into());
+fn load_pricing_for_status(
+    no_cost: bool,
+    offline: bool,
+    warn_on_err: bool,
+) -> Option<cost::PricingEngine> {
+    if no_cost {
+        return None;
+    }
+    match cost::PricingEngine::load(offline) {
+        Ok(engine) => Some(engine),
+        Err(e) => {
+            if warn_on_err {
+                eprintln!("[tokemon] Warning: pricing unavailable: {e}");
             }
-            Ok(())
-        }
-        Err(err) => {
-            let _ = fs::remove_file(&tmp_path);
-            Err(err.into())
+            None
         }
     }
+}
+
+fn write_status_state_atomic(path: &Path, status: &StatusReport) -> anyhow::Result<()> {
+    let mut payload = serde_json::to_string_pretty(status)?;
+    payload.push('\n');
+    paths::write_file_atomic_private(path, payload.as_bytes(), false)?;
+    Ok(())
 }
 
 fn build_status_report(
@@ -773,6 +810,7 @@ fn build_status_report(
         unpriced_requests,
         unpriced_models,
         priced_coverage_pct,
+        cache_warmth: None,
     }
 }
 
@@ -805,24 +843,26 @@ fn cmd_status_json(
     write_state: Option<&Path>,
 ) -> anyhow::Result<()> {
     let freq = cli.frequency(config);
+    let today = timestamp::today_in(config.timezone);
     let budget_since = exit_code
         .then(|| budget_window_since(&config.budget, config.timezone))
         .flatten();
     let (load_since, load_until) =
-        resolve_status_load_bounds(cli.since, cli.until, budget_since, false);
+        resolve_status_load_bounds(cli.since, cli.until, budget_since, true, today);
 
+    let no_cost = cli.no_cost || config.no_cost;
+    let offline = cli.offline || config.offline;
+    let pricing = load_pricing_for_status(no_cost, offline, true);
+    let opts = pipeline::PipelineOptions {
+        since: load_since,
+        until: load_until,
+        ..pipeline::PipelineOptions::from_cli_config(cli, config)
+    };
     let pipeline::LoadedEntries {
         entries,
         pricing_available,
         ..
-    } = pipeline::load_and_price_with_status(
-        &pipeline::PipelineOptions {
-            since: load_since,
-            until: load_until,
-            ..pipeline::PipelineOptions::from_cli_config(cli, config)
-        },
-        false,
-    )?;
+    } = pipeline::load_with_pricing(&opts, pricing.as_ref())?;
 
     let scoped_entries: Vec<&types::Record> = entries
         .iter()
@@ -832,15 +872,18 @@ fn cmd_status_json(
         })
         .collect();
 
-    let status = build_status_report(
+    let cache_warmth = status_cache_warmth_with_pricing(&entries, pricing.as_ref(), no_cost);
+
+    let mut status = build_status_report(
         freq,
         cli.since,
         cli.until,
         &scoped_entries,
         pricing_available,
-        cli.no_cost || config.no_cost,
+        no_cost,
         config.timezone,
     );
+    status.cache_warmth = cache_warmth;
 
     if let Some(path) = write_state {
         write_status_state_atomic(path, &status)?;
@@ -885,21 +928,24 @@ fn cmd_status_line(
     write_state: Option<&Path>,
 ) -> anyhow::Result<()> {
     let freq = cli.frequency(config);
+    let today = timestamp::today_in(config.timezone);
     let since = frequency_since(freq, config.timezone);
     let effective_since = merge_since(cli.since, Some(since));
     let budget_since = budget_window_since(&config.budget, config.timezone);
     let has_budget = budget_since.is_some();
+    let no_cost = cli.no_cost || config.no_cost;
     let want_burn = show_burn_rate || format_tpl.is_some_and(|tpl| tpl.contains("{burn}"));
+    let want_cache = show_burn_rate || format_tpl.is_some_and(|tpl| tpl.contains("{cache}"));
+    let want_live = want_burn || want_cache || write_state.is_some();
     let (load_since, load_until) =
-        resolve_status_load_bounds(effective_since, cli.until, budget_since, want_burn);
-    let loaded = pipeline::load_and_price_with_status(
-        &pipeline::PipelineOptions {
-            since: load_since,
-            until: load_until,
-            ..pipeline::PipelineOptions::from_cli_config(cli, config)
-        },
-        true,
-    )?;
+        resolve_status_load_bounds(effective_since, cli.until, budget_since, want_live, today);
+    let pricing = load_pricing_for_status(no_cost, true, false);
+    let opts = pipeline::PipelineOptions {
+        since: load_since,
+        until: load_until,
+        ..pipeline::PipelineOptions::from_cli_config(cli, config)
+    };
+    let loaded = pipeline::load_with_pricing(&opts, pricing.as_ref())?;
     let entries = loaded.entries;
     let period_label = match freq {
         Frequency::Daily => "today",
@@ -915,9 +961,11 @@ fn cmd_status_line(
         })
         .collect();
 
-    let no_cost = cli.no_cost || config.no_cost;
+    let cache_warmth = (want_cache || write_state.is_some())
+        .then(|| status_cache_warmth_with_pricing(&entries, pricing.as_ref(), no_cost))
+        .flatten();
     if let Some(path) = write_state {
-        let state_report = build_status_report(
+        let mut state_report = build_status_report(
             freq,
             effective_since,
             cli.until,
@@ -926,6 +974,7 @@ fn cmd_status_line(
             no_cost,
             config.timezone,
         );
+        state_report.cache_warmth.clone_from(&cache_warmth);
         write_status_state_atomic(path, &state_report)?;
     }
 
@@ -956,6 +1005,9 @@ fn cmd_status_line(
 
     let burn_suffix =
         want_burn.then(|| pacemaker::format_burn_rate(&pacemaker::compute_burn_rate(&entries)));
+    let cache_suffix = want_cache
+        .then(|| cache_warmth.as_ref().map(pacemaker::format_cache_warmth))
+        .flatten();
 
     if let Some(tpl) = format_tpl {
         let cost_str = if unpriced_requests > 0 && total_cost == 0.0 {
@@ -972,6 +1024,7 @@ fn cmd_status_line(
                 period: period_label.to_string(),
                 budget: budget_str.unwrap_or_default(),
                 burn: burn_suffix.unwrap_or_default(),
+                cache: cache_suffix.unwrap_or_default(),
             },
         );
         println!("{rendered}");
@@ -979,7 +1032,7 @@ fn cmd_status_line(
         let cost_scale = status_cost_scale(freq, &config.budget);
         let use_color = render::use_color();
 
-        if budget_str.is_none() && burn_suffix.is_none() {
+        if budget_str.is_none() && burn_suffix.is_none() && cache_suffix.is_none() {
             render::print_statusline(
                 total_cost,
                 unpriced_requests,
@@ -1009,6 +1062,10 @@ fn cmd_status_line(
             if let Some(br) = burn_suffix {
                 line.push_str(" | ");
                 line.push_str(&br);
+            }
+            if let Some(cs) = cache_suffix {
+                line.push_str(" | ");
+                line.push_str(&cs);
             }
             println!("{line}");
         }
@@ -1088,6 +1145,168 @@ fn cmd_prune(before: NaiveDate) -> anyhow::Result<()> {
     let deleted = cache.prune_before(before)?;
     println!("Pruned {deleted} preserved entries with timestamps before {before}.");
     Ok(())
+}
+
+fn cmd_export(cli: &Cli, config: &Config, output: Option<&Path>) -> anyhow::Result<()> {
+    let opts = pipeline::PipelineOptions::from_cli_config(cli, config);
+    let loaded = pipeline::load_and_price_with_status(&opts, cli.offline || config.offline)?;
+    if let Some(path) = output {
+        let envelope = archive::write_archive(path, loaded.entries)?;
+        if cli.json {
+            let summary = serde_json::json!({
+                "output": path.display().to_string(),
+                "schema_version": envelope.schema_version,
+                "entry_count": envelope.entry_count,
+                "sha256": envelope.sha256,
+            });
+            println!("{}", serde_json::to_string_pretty(&summary)?);
+        } else {
+            println!(
+                "Exported {} entries to {} (sha256: {}).",
+                envelope.entry_count,
+                path.display(),
+                envelope.sha256
+            );
+        }
+    } else {
+        let envelope = archive::build_envelope(loaded.entries)?;
+        println!("{}", serde_json::to_string_pretty(&envelope)?);
+    }
+    Ok(())
+}
+
+fn cmd_import(cli: &Cli, config: &Config, input: &Path, dry_run: bool) -> anyhow::Result<()> {
+    let envelope = archive::read_archive(input)?;
+    let filtered = archive::filter_entries(
+        envelope.entries,
+        cli.since,
+        cli.until,
+        &cli.providers,
+        config.timezone,
+    );
+
+    let result = if dry_run {
+        let cache_path = Cache::cache_file_path();
+        if cache_path.is_file() {
+            let cache = Cache::open_read_only_path(&cache_path, std::time::Duration::from_secs(5))?;
+            cache.preview_import_preserved(&filtered)?
+        } else {
+            let mut empty = std::collections::HashMap::new();
+            let (to_insert, skipped_duplicates) =
+                Cache::plan_import_entries_against(&mut empty, &filtered);
+            cache::ImportResult {
+                total: filtered.len(),
+                imported: to_insert.len(),
+                skipped_duplicates,
+            }
+        }
+    } else {
+        let cache = Cache::open()?;
+        let name = input
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("archive.json");
+        let sha_prefix = &envelope.sha256[..envelope.sha256.len().min(12)];
+        let source_tag = format!("archive:{name}:{sha_prefix}");
+        let res = cache.import_preserved_entries(&source_tag, &filtered)?;
+        if res.imported > 0 && !cli.no_cost && !config.no_cost {
+            if let Ok(engine) = cost::PricingEngine::load(true) {
+                if engine.has_prices() {
+                    if let Err(e) = cache.freeze_preserved_costs(&engine) {
+                        eprintln!("[tokemon] Warning: failed to freeze preserved costs: {e}");
+                    }
+                }
+            }
+        }
+        res
+    };
+
+    if cli.json {
+        let report = serde_json::json!({
+            "input": input.display().to_string(),
+            "dry_run": dry_run,
+            "archive_entry_count": envelope.entry_count,
+            "sha256": envelope.sha256,
+            "total": result.total,
+            "imported": result.imported,
+            "skipped_duplicates": result.skipped_duplicates,
+        });
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else if dry_run {
+        println!(
+            "[dry-run] Would import {} of {} entries from {} ({} duplicates skipped).",
+            result.imported,
+            result.total,
+            input.display(),
+            result.skipped_duplicates
+        );
+    } else {
+        println!(
+            "Imported {} of {} entries from {} ({} duplicates skipped).",
+            result.imported,
+            result.total,
+            input.display(),
+            result.skipped_duplicates
+        );
+    }
+    Ok(())
+}
+
+fn cmd_config_path(json: bool) -> anyhow::Result<()> {
+    let path = Config::config_path();
+    if json {
+        let out = serde_json::json!({ "path": path.display().to_string() });
+        println!("{}", serde_json::to_string_pretty(&out)?);
+    } else {
+        println!("{}", path.display());
+    }
+    Ok(())
+}
+
+fn cmd_config(cli: &Cli, config: &mut Config, command: &ConfigCommands) -> anyhow::Result<()> {
+    match command {
+        ConfigCommands::Path => cmd_config_path(cli.json)?,
+        ConfigCommands::Get { key } => {
+            let value = config.get_key(key)?;
+            if cli.json {
+                let out = serde_json::json!({ "key": key.trim(), "value": value });
+                println!("{}", serde_json::to_string_pretty(&out)?);
+            } else {
+                println!("{value}");
+            }
+        }
+        ConfigCommands::Set { key, value } => {
+            let canonical = config.set_key(key, value)?;
+            if cli.json {
+                let out = serde_json::json!({
+                    "key": key.trim(),
+                    "value": canonical,
+                    "path": Config::config_path().display().to_string(),
+                });
+                println!("{}", serde_json::to_string_pretty(&out)?);
+            } else {
+                println!("{} = {canonical}", key.trim());
+            }
+        }
+        ConfigCommands::List => {
+            let entries = config.list_entries();
+            if cli.json {
+                let map: std::collections::BTreeMap<_, _> = entries.into_iter().collect();
+                println!("{}", serde_json::to_string_pretty(&map)?);
+            } else {
+                for (k, v) in entries {
+                    println!("{k} = {v}");
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn cmd_completions(shell: clap_complete::Shell) {
+    let mut cmd = Cli::command();
+    clap_complete::generate(shell, &mut cmd, "tokemon", &mut std::io::stdout());
+    let _ = std::io::stdout().flush();
 }
 
 // --- Formatting helpers ---
@@ -1380,7 +1599,7 @@ mod tests {
     #[test]
     fn status_template_exit_code_and_atomic_write_state() {
         let rendered = format_status_template(
-            "{cost} | {tokens} | {providers} | {period} | {budget} | {burn}",
+            "{cost} | {tokens} | {providers} | {period} | {budget} | {burn} | {cache}",
             &StatusTemplateVars {
                 cost: "$1.25".to_string(),
                 tokens: "1.5K".to_string(),
@@ -1388,11 +1607,12 @@ mod tests {
                 period: "today".to_string(),
                 budget: "85%".to_string(),
                 burn: "$2.00/hr · 100/m".to_string(),
+                cache: "cache 03:45".to_string(),
             },
         );
         assert_eq!(
             rendered,
-            "$1.25 | 1.5K | 2 providers | today | 85% | $2.00/hr · 100/m"
+            "$1.25 | 1.5K | 2 providers | today | 85% | $2.00/hr · 100/m | cache 03:45"
         );
 
         assert_eq!(compute_status_exit_code(true, None), 20);
@@ -1407,6 +1627,7 @@ mod tests {
             }),
             weekly: None,
             monthly: None,
+            workdays_only: false,
         };
         assert_eq!(compute_status_exit_code(false, Some(&ok_budget)), 0);
 
@@ -1419,6 +1640,7 @@ mod tests {
             }),
             weekly: None,
             monthly: None,
+            workdays_only: false,
         };
         assert_eq!(compute_status_exit_code(false, Some(&near_budget)), 10);
 
@@ -1436,6 +1658,7 @@ mod tests {
                 pace_status: pacemaker::PaceStatus::Ahead,
             }),
             monthly: None,
+            workdays_only: false,
         };
         assert_eq!(compute_status_exit_code(false, Some(&over_budget)), 11);
         // Budget breaches take precedence over empty today (20)
@@ -1451,9 +1674,16 @@ mod tests {
         let today = NaiveDate::from_ymd_opt(2026, 6, 17).unwrap();
         let week_start = NaiveDate::from_ymd_opt(2026, 6, 15).unwrap();
         let (ls, lu) =
-            resolve_status_load_bounds(Some(today), Some(today), Some(week_start), false);
+            resolve_status_load_bounds(Some(today), Some(today), Some(week_start), false, today);
         assert_eq!(ls, Some(week_start));
         assert_eq!(lu, None);
+        // Live windows include yesterday even when caller restricts to future/today
+        let tomorrow = today.succ_opt().unwrap();
+        let yesterday = today.pred_opt().unwrap();
+        let (live_since, live_until) =
+            resolve_status_load_bounds(Some(tomorrow), Some(tomorrow), None, true, today);
+        assert_eq!(live_since, Some(yesterday));
+        assert_eq!(live_until, None);
 
         let dir = tempfile::tempdir().unwrap();
         let state_path = dir.path().join("nested/state.json");
@@ -1482,13 +1712,14 @@ mod tests {
             unpriced_requests: 0,
             unpriced_models: Vec::new(),
             priced_coverage_pct: None,
+            cache_warmth: None,
         };
         write_status_state_atomic(&state_path, &report).unwrap();
-        let raw = fs::read_to_string(&state_path).unwrap();
+        let raw = std::fs::read_to_string(&state_path).unwrap();
         let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
         assert_eq!(parsed["schema_version"], 1);
         // No leftover .tmp files in parent dir
-        let entries: Vec<_> = fs::read_dir(state_path.parent().unwrap())
+        let entries: Vec<_> = std::fs::read_dir(state_path.parent().unwrap())
             .unwrap()
             .filter_map(Result::ok)
             .collect();

@@ -23,6 +23,7 @@ pub mod pi_agent;
 pub mod piebald;
 pub mod qwen;
 pub mod roo_code;
+pub(super) mod sqlite;
 
 use std::path::{Path, PathBuf};
 

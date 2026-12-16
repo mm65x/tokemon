@@ -2105,3 +2105,148 @@ fn test_cli_tray_once_and_waybar() {
         .unwrap_or("")
         .contains("Tokemon · Today"));
 }
+
+#[test]
+fn test_cli_completions_config_and_archive_roundtrip_in_sandbox() {
+    use std::fs;
+    use std::path::Path;
+    use std::process::Command;
+
+    let bin = env!("CARGO_BIN_EXE_tokemon");
+    let comp = Command::new(bin)
+        .args(["completions", "bash"])
+        .output()
+        .expect("run tokemon completions bash");
+    assert!(
+        comp.status.success(),
+        "completions stderr: {}",
+        String::from_utf8_lossy(&comp.stderr)
+    );
+    let comp_str = String::from_utf8_lossy(&comp.stdout);
+    assert!(comp_str.contains("tokemon"), "{comp_str}");
+
+    let tmp_export = tempfile::tempdir().expect("tempdir export");
+    let home_export = tmp_export.path();
+    let run_in = |home: &Path, args: &[&str]| {
+        Command::new(bin)
+            .args(args)
+            .env("TOKEMON_HOME", home)
+            .env_remove("TOKEMON_CONFIG_DIR")
+            .env_remove("TOKEMON_CACHE_DIR")
+            .env_remove("XDG_CONFIG_HOME")
+            .env_remove("XDG_CACHE_HOME")
+            .env_remove("CLAUDE_CONFIG_DIR")
+            .output()
+            .expect("run tokemon")
+    };
+
+    let set_tz = run_in(
+        home_export,
+        &["config", "set", "timezone", "America/New_York"],
+    );
+    assert!(
+        set_tz.status.success(),
+        "config set timezone stderr: {}",
+        String::from_utf8_lossy(&set_tz.stderr)
+    );
+    let get_tz = run_in(home_export, &["config", "get", "timezone"]);
+    assert!(get_tz.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&get_tz.stdout).trim(),
+        "America/New_York"
+    );
+
+    let set_wd = run_in(
+        home_export,
+        &["config", "set", "budget.workdays_only", "true"],
+    );
+    assert!(set_wd.status.success());
+
+    let list_json = run_in(home_export, &["--json", "config", "list"]);
+    assert!(list_json.status.success());
+    let list_val: serde_json::Value =
+        serde_json::from_slice(&list_json.stdout).expect("valid config list JSON");
+    assert_eq!(list_val["timezone"], "America/New_York");
+    assert_eq!(list_val["budget.workdays_only"], "true");
+
+    let cfg_path_out = run_in(home_export, &["config", "path"]);
+    assert!(cfg_path_out.status.success());
+    let cfg_path_str = String::from_utf8_lossy(&cfg_path_out.stdout)
+        .trim()
+        .to_string();
+    assert!(
+        Path::new(&cfg_path_str).is_file(),
+        "missing config file at {cfg_path_str}"
+    );
+
+    let claude_dir = home_export
+        .join(".claude")
+        .join("projects")
+        .join("proj-arc");
+    fs::create_dir_all(&claude_dir).expect("create claude dir");
+    let today = chrono::Utc::now().format("%Y-%m-%d").to_string();
+    let line = format!(
+        r#"{{"type":"assistant","timestamp":"{today}T12:00:00Z","sessionId":"arc-sess-1","message":{{"id":"msg-arc-1","model":"claude-sonnet-4-6","usage":{{"input_tokens":1000,"output_tokens":200}}}}}}"#
+    );
+    fs::write(claude_dir.join("session.jsonl"), format!("{line}\n")).expect("write fixture");
+
+    let archive_path = home_export.join("backup.tokemon.json");
+    let archive_arg = archive_path.to_str().expect("utf8 archive path");
+    let export_out = run_in(
+        home_export,
+        &["export", archive_arg, "--offline", "--no-cost"],
+    );
+    assert!(
+        export_out.status.success(),
+        "export stderr: {}",
+        String::from_utf8_lossy(&export_out.stderr)
+    );
+    assert!(archive_path.is_file());
+
+    let tmp_import = tempfile::tempdir().expect("tempdir import");
+    let home_import = tmp_import.path();
+    let dry_before = run_in(
+        home_import,
+        &["--json", "import", archive_arg, "--dry-run", "--offline"],
+    );
+    assert!(
+        dry_before.status.success(),
+        "dry-run import stderr: {}",
+        String::from_utf8_lossy(&dry_before.stderr)
+    );
+    let dry_before_val: serde_json::Value =
+        serde_json::from_slice(&dry_before.stdout).expect("dry-run JSON");
+    assert_eq!(dry_before_val["dry_run"], true);
+    assert_eq!(dry_before_val["imported"], 1);
+    assert_eq!(dry_before_val["skipped_duplicates"], 0);
+    assert!(
+        !home_import
+            .join(".cache")
+            .join("tokemon")
+            .join("usage.db")
+            .exists(),
+        "dry-run should not create usage.db"
+    );
+
+    let import_out = run_in(home_import, &["--json", "import", archive_arg, "--offline"]);
+    assert!(
+        import_out.status.success(),
+        "import stderr: {}",
+        String::from_utf8_lossy(&import_out.stderr)
+    );
+    let import_val: serde_json::Value =
+        serde_json::from_slice(&import_out.stdout).expect("import JSON");
+    assert_eq!(import_val["dry_run"], false);
+    assert_eq!(import_val["imported"], 1);
+    assert_eq!(import_val["skipped_duplicates"], 0);
+
+    let dry_after = run_in(
+        home_import,
+        &["--json", "import", archive_arg, "--dry-run", "--offline"],
+    );
+    assert!(dry_after.status.success());
+    let dry_after_val: serde_json::Value =
+        serde_json::from_slice(&dry_after.stdout).expect("dry-run after JSON");
+    assert_eq!(dry_after_val["imported"], 0);
+    assert_eq!(dry_after_val["skipped_duplicates"], 1);
+}

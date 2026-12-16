@@ -86,7 +86,7 @@ pub fn load_with_registry_discovered(
     pricing: Option<&cost::PricingEngine>,
     prediscovered: Option<Vec<(&dyn source::Source, std::path::PathBuf)>>,
 ) -> crate::error::Result<LoadedEntries> {
-    let (mut entries, dedup_dropped) = parse_with_cache(registry, opts, prediscovered)?;
+    let (mut entries, dedup_dropped) = parse_with_cache(registry, opts, prediscovered, pricing)?;
     let mut pricing_available = false;
 
     if !opts.no_cost {
@@ -109,29 +109,22 @@ pub fn load_and_price_with_status(
     force_offline: bool,
 ) -> crate::error::Result<LoadedEntries> {
     let registry = SourceSet::new();
-    let (mut entries, dedup_dropped) = parse_with_cache(&registry, opts, None)?;
-    let mut pricing_available = false;
-
-    if !opts.no_cost {
-        let offline = force_offline || opts.offline;
+    let offline = force_offline || opts.offline;
+    let pricing_engine = if opts.no_cost {
+        None
+    } else {
         match cost::PricingEngine::load(offline) {
-            Ok(engine) => {
-                pricing_available = engine.has_prices();
-                engine.apply_costs(&mut entries);
-            }
+            Ok(engine) => Some(engine),
             Err(e) => {
                 if !force_offline {
                     eprintln!("[tokemon] Warning: pricing unavailable: {e}");
                 }
+                None
             }
         }
-    }
+    };
 
-    Ok(LoadedEntries {
-        entries,
-        pricing_available,
-        dedup_dropped,
-    })
+    load_with_registry_discovered(&registry, opts, pricing_engine.as_ref(), None)
 }
 
 /// Parse entries using cache. Strategy:
@@ -142,6 +135,7 @@ fn parse_with_cache(
     registry: &SourceSet,
     opts: &PipelineOptions,
     prediscovered: Option<Vec<(&dyn source::Source, std::path::PathBuf)>>,
+    pricing: Option<&cost::PricingEngine>,
 ) -> crate::error::Result<(Vec<types::Record>, usize)> {
     let mut cache = match Cache::open() {
         Ok(c) => Some(c),
@@ -162,7 +156,7 @@ fn parse_with_cache(
         ));
     };
 
-    parse_with_cache_inner(cache, &providers, opts, prediscovered)
+    parse_with_cache_inner(cache, &providers, opts, prediscovered, pricing)
 }
 
 #[allow(clippy::too_many_lines)]
@@ -171,6 +165,7 @@ fn parse_with_cache_inner(
     providers: &[&dyn source::Source],
     opts: &PipelineOptions,
     prediscovered: Option<Vec<(&dyn source::Source, std::path::PathBuf)>>,
+    pricing: Option<&cost::PricingEngine>,
 ) -> crate::error::Result<(Vec<types::Record>, usize)> {
     // Rebuild cached records for any source whose parser output changed since
     // they were cached (best-effort; a failure only leaves older records).
@@ -189,7 +184,7 @@ fn parse_with_cache_inner(
     // local calendar-date filtering in Rust so UTC midnight boundaries match.
     let (query_since, query_until) = match opts.timezone {
         TimezoneMode::Utc => (opts.since, opts.until),
-        TimezoneMode::Local => (
+        TimezoneMode::Local | TimezoneMode::Iana(_) => (
             opts.since.and_then(|d| d.pred_opt()),
             opts.until.and_then(|d| d.succ_opt()),
         ),
@@ -197,12 +192,24 @@ fn parse_with_cache_inner(
 
     // If cache is fresh and no --refresh/--reparse flag, skip discovery entirely
     if !opts.refresh && !opts.reparse && !cache.should_rediscover(REDISCOVERY_INTERVAL_SECS) {
+        if !opts.no_cost {
+            if let Some(engine) = pricing.filter(|p| p.has_prices()) {
+                if cache
+                    .preserved_stats()
+                    .is_ok_and(|s| s.unfrozen_preserved_entries > 0)
+                {
+                    if let Err(e) = cache.freeze_preserved_costs(engine) {
+                        eprintln!("[tokemon] Warning: failed to freeze preserved costs: {e}");
+                    }
+                }
+            }
+        }
         let (mut entries, dedup_dropped) = if has_filters {
             cache.load_entries_filtered_with_stats(query_since, query_until, &opts.providers)?
         } else {
             cache.load_all_entries_with_stats()?
         };
-        if opts.timezone == TimezoneMode::Local && (opts.since.is_some() || opts.until.is_some()) {
+        if opts.timezone != TimezoneMode::Utc && (opts.since.is_some() || opts.until.is_some()) {
             entries =
                 crate::rollup::filter_by_date_in(entries, opts.since, opts.until, opts.timezone);
         }
@@ -243,6 +250,13 @@ fn parse_with_cache_inner(
     if opts.global_run {
         if let Err(e) = cache.mark_preserved(&discovered_files) {
             eprintln!("[tokemon] Warning: failed to mark preserved entries: {e}");
+        }
+    }
+    if !opts.no_cost {
+        if let Some(engine) = pricing.filter(|p| p.has_prices()) {
+            if let Err(e) = cache.freeze_preserved_costs(engine) {
+                eprintln!("[tokemon] Warning: failed to freeze preserved costs: {e}");
+            }
         }
     }
 
@@ -333,8 +347,7 @@ fn parse_with_cache_inner(
         let (deduped, extra_dropped) = dedup::deduplicate_with_stats(entries);
         entries = crate::rollup::filter_by_date_in(deduped, opts.since, opts.until, opts.timezone);
         dedup_dropped = dedup_dropped.saturating_add(extra_dropped);
-    } else if opts.timezone == TimezoneMode::Local && (opts.since.is_some() || opts.until.is_some())
-    {
+    } else if opts.timezone != TimezoneMode::Utc && (opts.since.is_some() || opts.until.is_some()) {
         entries = crate::rollup::filter_by_date_in(entries, opts.since, opts.until, opts.timezone);
     }
 
@@ -465,7 +478,7 @@ mod tests {
             ..PipelineOptions::default()
         };
         let (day1_entries, day1_dropped) =
-            parse_with_cache_inner(&mut cache, &providers, &day1_opts, None).unwrap();
+            parse_with_cache_inner(&mut cache, &providers, &day1_opts, None, None).unwrap();
         assert_eq!(day1_dropped, 1);
         assert!(day1_entries.is_empty());
 
@@ -476,7 +489,7 @@ mod tests {
             ..PipelineOptions::default()
         };
         let (day2_entries, _) =
-            parse_with_cache_inner(&mut cache, &providers, &day2_opts, None).unwrap();
+            parse_with_cache_inner(&mut cache, &providers, &day2_opts, None, None).unwrap();
         assert_eq!(day2_entries.len(), 1);
         assert_eq!(day2_entries[0].output_tokens, 250);
 

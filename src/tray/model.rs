@@ -196,24 +196,9 @@ impl TrayPreferences {
     }
 
     pub fn save_to(&self, path: &Path) -> std::io::Result<()> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
         let encoded = toml::to_string_pretty(self)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-        let tmp = path.with_extension("toml.tmp");
-        fs::write(&tmp, encoded)?;
-        if let Err(err) = fs::rename(&tmp, path) {
-            // Windows rejects rename onto existing file with AlreadyExists/PermissionDenied
-            if path.exists() {
-                let _ = fs::remove_file(path);
-                fs::rename(&tmp, path)?;
-            } else {
-                let _ = fs::remove_file(&tmp);
-                return Err(err);
-            }
-        }
-        Ok(())
+        crate::paths::write_file_atomic_private(path, encoded.as_bytes(), true)
     }
 
     #[must_use]
@@ -563,6 +548,9 @@ fn build_trend_sparkline(
                     crate::config::TimezoneMode::Utc => rec.timestamp.hour(),
                     crate::config::TimezoneMode::Local => {
                         rec.timestamp.with_timezone(&chrono::Local).hour()
+                    }
+                    crate::config::TimezoneMode::Iana(iana) => {
+                        rec.timestamp.with_timezone(&iana).hour()
                     }
                 };
                 let idx = ((hour / 2) as usize).min(11);

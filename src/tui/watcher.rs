@@ -200,6 +200,16 @@ fn incremental_update(
     }
 
     let _ = cache.mark_preserved(&discovered_files);
+    if cache
+        .preserved_stats()
+        .is_ok_and(|s| s.unfrozen_preserved_entries > 0)
+    {
+        if let Ok(engine) = crate::cost::PricingEngine::load(true) {
+            if engine.has_prices() {
+                let _ = cache.freeze_preserved_costs(&engine);
+            }
+        }
+    }
 
     if files_to_parse.is_empty() {
         return Ok(false);

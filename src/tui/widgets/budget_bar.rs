@@ -209,6 +209,7 @@ mod tests {
             daily: Some(15.0),
             weekly: Some(75.0),
             monthly: None,
+            workdays_only: false,
         };
         assert_eq!(
             resolve_budget_for_scope(&daily_and_weekly, Scope::Today),
@@ -232,6 +233,7 @@ mod tests {
             daily: None,
             weekly: None,
             monthly: Some(250.0),
+            workdays_only: false,
         };
         for scope in Scope::ALL {
             assert_eq!(
@@ -244,6 +246,7 @@ mod tests {
             daily: Some(10.0),
             weekly: None,
             monthly: None,
+            workdays_only: false,
         };
         for scope in Scope::ALL {
             assert_eq!(
@@ -256,6 +259,7 @@ mod tests {
             daily: Some(0.0),
             weekly: Some(-5.0),
             monthly: Some(f64::NAN),
+            workdays_only: false,
         };
         for scope in Scope::ALL {
             assert_eq!(resolve_budget_for_scope(&non_positive, scope), None);

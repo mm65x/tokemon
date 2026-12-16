@@ -82,8 +82,9 @@ pub fn config_dir() -> PathBuf {
     resolve_config_dir(env_config.as_deref(), env_home.as_deref())
 }
 
-pub fn vscode_global_storage_dirs() -> Vec<PathBuf> {
-    let base = if cfg!(target_os = "macos") {
+#[must_use]
+fn app_support_dir() -> PathBuf {
+    if cfg!(target_os = "macos") {
         home_dir().join("Library/Application Support")
     } else if cfg!(target_os = "linux") {
         home_dir().join(".config")
@@ -91,7 +92,17 @@ pub fn vscode_global_storage_dirs() -> Vec<PathBuf> {
         home.join("AppData/Roaming")
     } else {
         directories::BaseDirs::new().map_or_else(PathBuf::new, |d| d.data_dir().to_path_buf())
-    };
+    }
+}
+
+/// Return the Cursor globalStorage SQLite database path (`state.vscdb`), whether or not it exists yet.
+#[must_use]
+pub fn cursor_global_storage_db() -> PathBuf {
+    app_support_dir().join("Cursor/User/globalStorage/state.vscdb")
+}
+
+pub fn vscode_global_storage_dirs() -> Vec<PathBuf> {
+    let base = app_support_dir();
 
     VSCODE_FORKS
         .iter()

@@ -75,6 +75,14 @@ pub struct Cli {
     /// Force re-parse of all files (ignore cached data)
     #[arg(long, global = true)]
     pub reparse: bool,
+
+    /// Display currency code (e.g. USD, EUR, GBP, JPY)
+    #[arg(long, global = true, value_name = "CODE")]
+    pub currency: Option<String>,
+
+    /// Custom FX rate relative to 1 USD (overrides cached/fetched rates)
+    #[arg(long, global = true, value_name = "RATE")]
+    pub fx_rate: Option<f64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -331,6 +339,54 @@ pub enum Commands {
         #[arg(long)]
         detach: bool,
     },
+    /// Stream recent and live multi-agent usage turns in real time (read-only)
+    Tail(TailArgs),
+}
+
+/// Output format for `tokemon tail`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum TailFormat {
+    /// Rich multi-field human-readable stream
+    Pretty,
+    /// Dense single-line human-readable stream
+    Compact,
+    /// JSON snapshot (with --once) or JSON objects while streaming
+    Json,
+    /// Newline-delimited JSON objects (one event per line)
+    Ndjson,
+}
+
+/// Arguments for `tokemon tail`.
+#[derive(clap::Args, Debug, Clone)]
+pub struct TailArgs {
+    /// Filter by model substring (case-insensitive)
+    #[arg(long, value_name = "FILTER")]
+    pub model: Option<String>,
+
+    /// Number of recent matching turns to emit on startup (0 = none)
+    #[arg(
+        long,
+        default_value_t = 10,
+        value_name = "N",
+        conflicts_with = "no_backlog"
+    )]
+    pub last: usize,
+
+    /// Skip historical backlog on startup; emit only new turns and deltas
+    #[arg(long)]
+    pub no_backlog: bool,
+
+    /// Fallback poll interval in milliseconds for detecting file or SQLite WAL updates
+    #[arg(long, default_value_t = 500, value_name = "MS")]
+    pub interval: u64,
+
+    /// Emit matching backlog/snapshot and exit immediately without watching
+    #[arg(long)]
+    pub once: bool,
+
+    /// Output format: pretty, compact, json, or ndjson
+    #[arg(long, value_enum)]
+    pub format: Option<TailFormat>,
 }
 
 #[derive(Subcommand, Debug, Clone)]
@@ -679,5 +735,56 @@ mod tests {
         clap_complete::generate(clap_complete::Shell::Zsh, &mut cmd, "tokemon", &mut buf);
         let script = String::from_utf8(buf).expect("utf8 completion script");
         assert!(script.contains("#compdef tokemon"), "{script}");
+    }
+
+    #[test]
+    fn cli_parses_currency_and_tail_flags_and_enforces_conflicts() {
+        let parsed = Cli::try_parse_from([
+            "tokemon",
+            "--currency",
+            "EUR",
+            "--fx-rate",
+            "0.9",
+            "-p",
+            "claude-code",
+            "tail",
+            "--model",
+            "opus",
+            "--last",
+            "5",
+            "--interval",
+            "250",
+            "--once",
+            "--format",
+            "compact",
+        ])
+        .expect("parse tail flags");
+        assert_eq!(parsed.currency.as_deref(), Some("EUR"));
+        assert_eq!(parsed.fx_rate, Some(0.9));
+        assert_eq!(parsed.providers, ["claude-code"]);
+        match parsed.command {
+            Commands::Tail(args) => {
+                assert_eq!(args.model.as_deref(), Some("opus"));
+                assert_eq!(args.last, 5);
+                assert!(!args.no_backlog);
+                assert_eq!(args.interval, 250);
+                assert!(args.once);
+                assert_eq!(args.format, Some(TailFormat::Compact));
+            }
+            _ => panic!("expected tail command"),
+        }
+
+        let no_backlog =
+            Cli::try_parse_from(["tokemon", "tail", "--no-backlog", "--format", "ndjson"])
+                .expect("parse tail --no-backlog");
+        match no_backlog.command {
+            Commands::Tail(args) => {
+                assert!(args.no_backlog);
+                assert_eq!(args.format, Some(TailFormat::Ndjson));
+            }
+            _ => panic!("expected tail command"),
+        }
+
+        assert!(Cli::try_parse_from(["tokemon", "tail", "--last", "5", "--no-backlog"]).is_err());
     }
 }

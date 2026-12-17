@@ -840,6 +840,11 @@ impl App {
     /// Create a new app and perform the initial data load.
     pub fn new(config: &Config, initial_scope: Scope, offline: bool) -> Self {
         super::theme::set_theme(config.theme);
+        crate::currency::set_active_from_config(
+            Some(config.display_currency.as_str()),
+            config.fx_rate,
+            offline || config.offline,
+        );
         let mut app = Self::empty_state(config, initial_scope, false);
         app.persist_config = true;
         // Load pricing engine once. Online loading already uses a fresh cache
@@ -875,6 +880,11 @@ impl App {
     #[must_use]
     pub fn new_sample_at(config: &Config, initial_scope: Scope, anchor: DateTime<Utc>) -> Self {
         super::theme::set_theme(config.theme);
+        crate::currency::set_active_from_config(
+            Some(config.display_currency.as_str()),
+            config.fx_rate,
+            true,
+        );
         let mut app = Self::empty_state(config, initial_scope, true);
         app.sample_anchor = Some(anchor);
         app.rebuild_sample_records();
@@ -3633,6 +3643,13 @@ impl App {
     fn apply_saved_config(&mut self, old_config: &Config, load_io: bool) {
         self.config = self.settings_state.draft.clone();
         super::theme::set_theme(self.config.theme);
+        crate::currency::set_active_from_config(
+            Some(self.config.display_currency.as_str()),
+            self.config.fx_rate,
+            self.config.offline || !load_io || self.sample_mode,
+        );
+        let currency_changed = self.config.display_currency != old_config.display_currency
+            || self.config.fx_rate != old_config.fx_rate;
         self.no_cost = self.settings_state.draft.no_cost;
         self.last_today = timestamp::today_in(self.config.timezone);
         let allow_io = load_io && self.cache_enabled && !self.sample_mode;
@@ -3675,6 +3692,7 @@ impl App {
             self.recompute_detail();
             self.dirty = true;
         }
+        self.dirty |= currency_changed;
         if allow_io || self.sample_mode {
             if self.fullscreen != FullscreenView::None {
                 self.refresh_active_visual();
@@ -7575,5 +7593,27 @@ mod tests {
             series.start.date_naive(),
             NaiveDate::from_ymd_opt(2026, 7, 15).unwrap()
         );
+    }
+
+    #[test]
+    fn apply_saved_config_updates_active_display_currency() {
+        let _guard = super::super::theme::TEST_THEME_LOCK.lock().unwrap();
+        let initial = Config::default();
+        let mut app = App::new_sample(&initial, Scope::Today);
+        assert_eq!(crate::currency::active_code(), "USD");
+
+        let old = app.config.clone();
+        app.settings_state.draft.display_currency = "EUR".to_string();
+        app.settings_state.draft.fx_rate = Some(0.9);
+        app.dirty = false;
+        app.apply_saved_config(&old, false);
+
+        assert_eq!(crate::currency::active_code(), "EUR");
+        assert_eq!(crate::currency::active_symbol(), "€");
+        assert!((crate::currency::active_rate() - 0.9).abs() < f64::EPSILON);
+        assert_eq!(crate::currency::format_cost_active(10.0), "€9.00");
+        assert!(app.dirty);
+
+        crate::currency::reset_to_usd();
     }
 }

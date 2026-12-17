@@ -158,8 +158,12 @@ pub fn render_interactive(frame: &mut Frame, area: Rect, budget: ActiveBudget, h
     } else {
         " "
     };
-    let suffix_len = 2 + pct_str.len() + 2 + amount_str.len() + edit_hint.chars().count();
-    let bar_width = usize::from(area.width).saturating_sub(prefix.len() + suffix_len);
+    let suffix_len = 2
+        + Span::raw(&pct_str).width()
+        + 2
+        + Span::raw(&amount_str).width()
+        + Span::raw(edit_hint).width();
+    let bar_width = usize::from(area.width).saturating_sub(Span::raw(&prefix).width() + suffix_len);
 
     let line = if bar_width >= 4 {
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
@@ -383,5 +387,31 @@ mod tests {
         assert_eq!(buf[(2, 0)].bg, theme::surface_hover());
         assert!(hit_test(area, 5, 0));
         assert!(!hit_test(area, 5, 1));
+    }
+
+    #[test]
+    fn multibyte_currency_preserves_display_width_on_budget_bar() {
+        let _guard = theme::TEST_THEME_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        crate::currency::set_active_from_config(Some("EUR"), Some(0.9), true);
+        let budget = ActiveBudget {
+            label: "Daily budget",
+            spent: 10.0,
+            limit: 20.0,
+        };
+        let area = Rect::new(0, 0, 60, 1);
+        let mut terminal = Terminal::new(TestBackend::new(60, 1)).unwrap();
+        terminal
+            .draw(|f| render_interactive(f, area, budget, false))
+            .unwrap();
+        let buf = terminal.backend().buffer();
+        let row: String = (0..60).map(|x| buf[(x, 0)].symbol()).collect();
+        assert!(row.contains("€9.00 / €18.00"), "{row}");
+        assert!(row.contains('█') && row.contains('░'), "{row}");
+        // Exact display width fill leaves no trailing unrendered gap after the amount.
+        assert_eq!(buf[(59, 0)].symbol(), " ");
+        assert_eq!(buf[(58, 0)].symbol(), "0");
+        crate::currency::reset_to_usd();
     }
 }

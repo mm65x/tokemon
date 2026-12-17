@@ -92,6 +92,11 @@ async fn run_async(
     sample: bool,
 ) -> anyhow::Result<()> {
     theme::set_theme(config.theme);
+    crate::currency::set_active_from_config(
+        Some(config.display_currency.as_str()),
+        config.fx_rate,
+        offline || config.offline,
+    );
     let mut terminal = terminal::init()?;
     let mut terminal_area = Rect::from(terminal.size()?);
     let mut app = if sample {

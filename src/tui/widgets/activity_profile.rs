@@ -756,7 +756,7 @@ fn render_provider_share_interactive(
         .unwrap_or(6);
     let max_cost_w = formatted
         .iter()
-        .map(|(_, _, _, cost, _, _)| cost.len())
+        .map(|(_, _, _, cost, _, _)| crate::render::helpers::display_width(cost))
         .max()
         .unwrap_or(0);
     let max_tok_w = formatted
@@ -836,8 +836,9 @@ fn render_provider_share_interactive(
         ));
 
         if show_cost {
+            let cost_padded = crate::render::helpers::pad_left_width(&cost_str, max_cost_w);
             spans.push(Span::styled(
-                format!("  {cost_str:>max_cost_w$}"),
+                format!("  {cost_padded}"),
                 theme::card().bg(row_bg),
             ));
         }

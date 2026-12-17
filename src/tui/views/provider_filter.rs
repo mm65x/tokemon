@@ -283,7 +283,7 @@ fn build_header_line(
 
     let mut b = LineBuilder::new();
     b.push_raw("      ", style);
-    let raw_name = format!("Provider{}", arrow_for(ProviderSortColumn::Name));
+    let raw_name = format!("Client{}", arrow_for(ProviderSortColumn::Name));
     let name_clipped = if raw_name.chars().count() > name_width {
         truncate_label(&raw_name, name_width)
     } else {
@@ -374,9 +374,9 @@ pub fn render(frame: &mut Frame, app: &App) {
     frame.render_widget(Clear, popup_area);
 
     let title = if app.has_provider_filter() {
-        format!(" Providers Filter ({enabled_count}/{total}) ")
+        format!(" Clients Filter ({enabled_count}/{total}) ")
     } else {
-        format!(" Providers Filter (all {total}) ")
+        format!(" Clients Filter (all {total}) ")
     };
 
     let border_color = if app.has_provider_filter() {
@@ -388,13 +388,7 @@ pub fn render(frame: &mut Frame, app: &App) {
     let selected = state.selected.min(options.len().saturating_sub(1));
     let scroll_offset = layout.scroll_offset;
 
-    let mut title_spans = vec![Span::styled(
-        title,
-        Style::default()
-            .fg(theme::cyan())
-            .bg(theme::surface())
-            .add_modifier(Modifier::BOLD),
-    )];
+    let mut title_spans = vec![Span::styled(title, theme::surface_header())];
     if layout.visible_rows > 0 && total > layout.visible_rows {
         let first = scroll_offset + 1;
         let last = (scroll_offset + layout.visible_rows).min(total);
@@ -408,6 +402,7 @@ pub fn render(frame: &mut Frame, app: &App) {
     let mut block = Block::default()
         .title(Line::from(title_spans))
         .borders(Borders::ALL)
+        .border_type(ratatui::widgets::BorderType::Rounded)
         .border_style(Style::default().fg(border_color).bg(theme::surface()))
         .style(theme::card());
     if popup_area.width >= 20 {
@@ -441,7 +436,7 @@ pub fn render(frame: &mut Frame, app: &App) {
     let visible_rows = usize::from(chunks[1].height);
     if options.is_empty() {
         let empty = Paragraph::new(Line::from(Span::styled(
-            "  No providers discovered in loaded records",
+            "  No clients discovered in loaded records",
             theme::card_secondary(),
         )));
         frame.render_widget(empty, chunks[1]);
@@ -710,12 +705,12 @@ mod tests {
             .expect("render dashboard with provider filter modal");
 
         let rendered = buffer_text(&terminal);
-        assert!(rendered.contains("Providers Filter (1/2)"), "{rendered}");
+        assert!(rendered.contains("Clients Filter (1/2)"), "{rendered}");
         assert!(rendered.contains("[x]"), "{rendered}");
         assert!(rendered.contains("[ ]"), "{rendered}");
         assert!(rendered.contains("Claude Code"), "{rendered}");
         assert!(rendered.contains("Codex CLI"), "{rendered}");
-        assert!(rendered.contains("prov:1/2"), "{rendered}");
+        assert!(rendered.contains("clients:1/2"), "{rendered}");
     }
 
     #[test]

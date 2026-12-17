@@ -351,6 +351,7 @@ pub(crate) fn render_with_profile_tab(
 
     let mut block = Block::default()
         .borders(Borders::ALL)
+        .border_type(ratatui::widgets::BorderType::Rounded)
         .border_style(theme::border())
         .style(theme::text());
 

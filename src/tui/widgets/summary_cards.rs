@@ -112,6 +112,7 @@ fn render_card(
 
     let block = Block::default()
         .borders(Borders::ALL)
+        .border_type(ratatui::widgets::BorderType::Rounded)
         .border_style(border_style)
         .style(theme::card().bg(surface));
 
@@ -200,8 +201,8 @@ fn render_card(
         theme::card_label().bg(surface)
     };
     let trend_color = match card.trend.cmp(&0) {
-        std::cmp::Ordering::Greater => theme::green(),
-        std::cmp::Ordering::Less => theme::red(),
+        std::cmp::Ordering::Greater => theme::yellow(),
+        std::cmp::Ordering::Less => theme::green(),
         std::cmp::Ordering::Equal => theme::dim(),
     };
     let label = Line::from(vec![
@@ -499,5 +500,56 @@ mod tests {
         let (tok_txt, tok_color) = super::format_card_delta(&down, true, 30);
         assert_eq!(tok_txt, "-50% (-50.0K)");
         assert_eq!(tok_color, theme::green());
+    }
+
+    #[test]
+    fn card_trend_arrows_color_rising_spend_yellow_and_falling_green() {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+
+        use crate::tui::app::CardData;
+        use crate::tui::theme;
+
+        let _guard = theme::TEST_THEME_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        theme::set_theme(crate::config::TuiTheme::Dark);
+
+        let rising = CardData {
+            label: "Today",
+            cost: 12.0,
+            tokens: 100_000,
+            sparkline: Vec::new(),
+            trend: 1,
+            comparison: None,
+        };
+        let falling = CardData {
+            trend: -1,
+            ..rising.clone()
+        };
+        let opts = super::CardRenderOpts {
+            active: false,
+            hovered: false,
+            show_sparklines: false,
+            show_compare: false,
+            no_cost: false,
+        };
+        let scale = crate::render::CostScale::Daily { budget: None };
+        let mut terminal = Terminal::new(TestBackend::new(40, 6)).unwrap();
+        terminal
+            .draw(|f| {
+                super::render_card(f, Rect::new(0, 0, 20, 6), &rising, scale, opts);
+                super::render_card(f, Rect::new(20, 0, 20, 6), &falling, scale, opts);
+            })
+            .unwrap();
+        let buf = terminal.backend().buffer();
+        let up_cell = (0_u16..20)
+            .find_map(|x| (buf[(x, 1)].symbol() == "↑").then_some(&buf[(x, 1)]))
+            .expect("rising trend symbol");
+        let down_cell = (20_u16..40)
+            .find_map(|x| (buf[(x, 1)].symbol() == "↓").then_some(&buf[(x, 1)]))
+            .expect("falling trend symbol");
+        assert_eq!(up_cell.fg, theme::yellow());
+        assert_eq!(down_cell.fg, theme::green());
     }
 }

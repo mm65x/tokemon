@@ -39,6 +39,7 @@ use super::widgets::bento::{
     self, BentoClick, BentoData, BentoTileId, BottomRightMode, BreakdownMode, InlineProfileMode,
     ProfileControl, TokenMixSegment, VelocityMode,
 };
+use super::widgets::filter_strip::FilterStripAction;
 use super::widgets::header::HeaderAction;
 use super::widgets::heatmap::{self, HeatmapBase, HeatmapClick, HeatmapDay, HeatmapHover};
 use super::widgets::spike_chart::{self, SpikeClick, SpikeHover, SpikeSeries, SpikeViewMode};
@@ -342,6 +343,7 @@ pub(crate) enum HoverTarget {
     ProfileMatrixCell(usize, usize),
     ProfileStats,
     ProfileApiRow(usize),
+    FilterStrip(FilterStripAction),
     StatusItem(StatusBarAction),
     FullscreenHeatmap(HeatmapHover),
     FullscreenSpike(SpikeHover),
@@ -633,6 +635,8 @@ pub struct App {
     pub(crate) top_sessions_scroll: usize,
     /// Whether the help overlay's `[×]` button is hovered.
     pub help_close_hovered: bool,
+    /// Vertical scroll offset inside the help overlay.
+    pub help_scroll: usize,
     /// Daily contribution data loaded on demand.
     pub heatmap_data: Vec<HeatmapDay>,
     /// Selected day cursor in the contribution heatmap.
@@ -831,6 +835,7 @@ impl App {
             breakdown_scroll: 0,
             top_sessions_scroll: 0,
             help_close_hovered: false,
+            help_scroll: 0,
             heatmap_data: Vec::new(),
             heatmap_selected_date: None,
             spike_data: None,
@@ -1219,6 +1224,7 @@ impl App {
                 self.scroll_bento_tile(tile, up, terminal_area)
             }
             Some(MouseAction::RightClick(target)) => self.handle_right_click(target),
+            Some(MouseAction::FilterStrip(act)) => self.handle_filter_strip_action(act),
             Some(MouseAction::StatusBar(act)) => self.handle_status_bar_action(act, terminal_area),
             Some(MouseAction::Fullscreen(fs_act)) => self.handle_fullscreen_mouse_action(fs_act),
             None => false,
@@ -1397,7 +1403,10 @@ impl App {
         }
         match action {
             SettingsMouseAction::ActivateField(field) => {
-                if self.settings_state.confirming_save || self.settings_state.editing {
+                if self.settings_state.confirming_save
+                    || self.settings_state.confirming_discard
+                    || self.settings_state.editing
+                {
                     return false;
                 }
                 self.settings_state.selected = field;
@@ -1405,7 +1414,10 @@ impl App {
                 self.activate_current_setting()
             }
             SettingsMouseAction::ActivateFieldPrev(field) => {
-                if self.settings_state.confirming_save || self.settings_state.editing {
+                if self.settings_state.confirming_save
+                    || self.settings_state.confirming_discard
+                    || self.settings_state.editing
+                {
                     return false;
                 }
                 self.settings_state.selected = field;
@@ -1438,24 +1450,18 @@ impl App {
                     true
                 }
             }
-            SettingsMouseAction::ReviewSave => {
-                if self.settings_state.editing {
-                    self.settings_state.flash_message = None;
-                    self.apply_settings_edit();
-                    if self.settings_state.flash_message.is_some() {
-                        return true;
-                    }
-                }
-                if self.settings_state.unsaved && self.settings_state.flash_message.is_none() {
-                    self.settings_state.confirming_save = true;
-                    true
-                } else {
-                    false
-                }
-            }
+            SettingsMouseAction::ReviewSave => self.begin_settings_save_review(),
             SettingsMouseAction::ConfirmSave => self.save_settings(),
             SettingsMouseAction::CancelSave => {
                 self.settings_state.confirming_save = false;
+                true
+            }
+            SettingsMouseAction::ConfirmDiscard => {
+                self.close_settings();
+                true
+            }
+            SettingsMouseAction::CancelDiscard => {
+                self.settings_state.confirming_discard = false;
                 true
             }
             SettingsMouseAction::EditApply => self.apply_settings_edit(),
@@ -1465,25 +1471,59 @@ impl App {
                 true
             }
             SettingsMouseAction::EditToggle => {
-                if self.settings_state.editing || self.settings_state.confirming_save {
+                if self.settings_state.editing
+                    || self.settings_state.confirming_save
+                    || self.settings_state.confirming_discard
+                {
                     return false;
                 }
                 self.activate_current_setting()
             }
             SettingsMouseAction::Discard | SettingsMouseAction::Close => {
-                self.show_settings = false;
-                self.settings_state.clear_hover();
-                self.settings_state.editing = false;
-                self.settings_state.edit_buffer.clear();
-                self.settings_state.confirming_save = false;
-                if self.config_only {
-                    self.should_quit = true;
-                }
-                true
+                self.request_close_settings()
             }
             SettingsMouseAction::HoverField(_)
             | SettingsMouseAction::HoverFooter(_)
             | SettingsMouseAction::HoverClose(_) => unreachable!(),
+        }
+    }
+
+    fn close_settings(&mut self) {
+        self.show_settings = false;
+        self.settings_state.clear_hover();
+        self.settings_state.editing = false;
+        self.settings_state.edit_buffer.clear();
+        self.settings_state.confirming_save = false;
+        self.settings_state.confirming_discard = false;
+        if self.config_only {
+            self.should_quit = true;
+        }
+    }
+
+    fn request_close_settings(&mut self) -> bool {
+        if self.settings_state.unsaved {
+            self.settings_state.confirming_save = false;
+            self.settings_state.confirming_discard = true;
+        } else {
+            self.close_settings();
+        }
+        true
+    }
+
+    fn begin_settings_save_review(&mut self) -> bool {
+        if self.settings_state.editing {
+            self.settings_state.flash_message = None;
+            self.apply_settings_edit();
+            if self.settings_state.flash_message.is_some() {
+                return true;
+            }
+        }
+        if self.settings_state.unsaved && self.settings_state.flash_message.is_none() {
+            self.settings_state.confirming_discard = false;
+            self.settings_state.confirming_save = true;
+            true
+        } else {
+            false
         }
     }
 
@@ -1778,12 +1818,67 @@ impl App {
                     true
                 }
             }
+            Some(HelpMouseAction::ScrollUp) => {
+                let next = self.help_scroll.saturating_sub(1);
+                if next == self.help_scroll {
+                    false
+                } else {
+                    self.help_scroll = next;
+                    true
+                }
+            }
+            Some(HelpMouseAction::ScrollDown) => {
+                let max = help::max_scroll_offset(terminal_area);
+                let next = self.help_scroll.saturating_add(1).min(max);
+                if next == self.help_scroll {
+                    false
+                } else {
+                    self.help_scroll = next;
+                    true
+                }
+            }
             Some(HelpMouseAction::Close) => {
                 self.show_help = false;
                 self.help_close_hovered = false;
+                self.help_scroll = 0;
                 true
             }
             None => false,
+        }
+    }
+
+    fn handle_filter_strip_action(&mut self, act: FilterStripAction) -> bool {
+        match act {
+            FilterStripAction::ClearTextFilter => {
+                self.applied_filter.clear();
+                self.filter_text.clear();
+                self.reset_view_state();
+                self.set_notice("Text filter cleared".to_string());
+                true
+            }
+            FilterStripAction::OpenClientFilter => self.open_provider_filter_modal(),
+            FilterStripAction::ClearApiFilter => {
+                self.api_filter = None;
+                self.reset_view_state();
+                self.set_notice("API filter cleared".to_string());
+                true
+            }
+            FilterStripAction::OpenDateRange => self.open_date_range_modal(),
+            FilterStripAction::ToggleCompare => self.toggle_compare_mode(),
+            FilterStripAction::ClearAll => {
+                self.clear_drill_state();
+                self.applied_filter.clear();
+                self.filter_text.clear();
+                self.disabled_providers.clear();
+                self.api_filter = None;
+                self.custom_range = None;
+                self.custom_range_records = None;
+                self.custom_range_loaded_bounds = None;
+                self.show_compare = false;
+                self.apply_provider_filter_change();
+                self.set_notice("All filters cleared".to_string());
+                true
+            }
         }
     }
 
@@ -1953,12 +2048,7 @@ impl App {
                 true
             }
             StatusBarAction::MoveSelectionDown => self.move_selection_down(),
-            StatusBarAction::OpenHelp => {
-                self.hovered = None;
-                self.show_help = true;
-                self.help_close_hovered = false;
-                true
-            }
+            StatusBarAction::OpenHelp => self.open_help(),
             StatusBarAction::Quit => {
                 self.should_quit = true;
                 false
@@ -2135,11 +2225,9 @@ impl App {
             return self.handle_date_range_key(key);
         }
 
-        // If help is shown, any key dismisses it
+        // Help overlay handles scroll navigation and close keys
         if self.show_help {
-            self.show_help = false;
-            self.help_close_hovered = false;
-            return true;
+            return self.handle_help_key(key);
         }
 
         // Filter input mode (raw characters, no hotkey normalization)
@@ -2178,11 +2266,7 @@ impl App {
                     self.should_quit = true;
                     false
                 }
-                KeyCode::Char('?') => {
-                    self.hovered = None;
-                    self.show_help = true;
-                    true
-                }
+                KeyCode::Char('?') => self.open_help(),
                 KeyCode::Char('P') => self.cycle_theme(),
                 KeyCode::Char('c') => {
                     if self.fullscreen == FullscreenView::Heatmap {
@@ -2246,6 +2330,7 @@ impl App {
             KeyCode::Esc => {
                 if !self.applied_filter.is_empty() {
                     self.applied_filter.clear();
+                    self.filter_text.clear();
                     self.reset_view_state();
                     true
                 } else if self.api_filter.is_some() {
@@ -2254,18 +2339,31 @@ impl App {
                     true
                 } else if self.pop_drill() {
                     true
+                } else if self.custom_range.is_some() {
+                    self.clear_custom_range();
+                    true
+                } else if !self.disabled_providers.is_empty() {
+                    self.disabled_providers.clear();
+                    self.apply_provider_filter_change();
+                    true
+                } else if self.selected_row.take().is_some() {
+                    true
+                } else if self.inline_profile_mode == InlineProfileMode::Shown {
+                    self.inline_profile_mode = InlineProfileMode::Auto;
+                    if dashboard::can_fit_inline_profile(terminal_area, self) {
+                        self.inline_profile_mode = InlineProfileMode::Hidden;
+                    } else {
+                        self.activity_profile = None;
+                    }
+                    let _ = self.persist_bento_prefs();
+                    true
                 } else {
-                    self.should_quit = true;
-                    false
+                    self.set_notice("Press q to quit".to_string());
+                    true
                 }
             }
             KeyCode::Enter => self.drill_selected(),
-            KeyCode::Char('?') => {
-                self.hovered = None;
-                self.show_help = true;
-                self.help_close_hovered = false;
-                true
-            }
+            KeyCode::Char('?') => self.open_help(),
             KeyCode::Char('S') => self.open_settings_at(None),
             KeyCode::Char('P') => self.cycle_theme(),
             KeyCode::Char('x') => self.export_current_view(),
@@ -3520,7 +3618,7 @@ impl App {
             .iter()
             .filter(|opt| self.provider_enabled(&opt.id))
             .count();
-        Some(format!("prov:{active}/{total}"))
+        Some(format!("clients:{active}/{total}"))
     }
 
     /// Active label for the detail table scope (`Custom · ...`, preset label, or `Scope::label`).
@@ -3540,6 +3638,8 @@ impl App {
                 None
             } else if range.preset == Some(DatePreset::ThisMonth) {
                 Some("vs Last Mo TD")
+            } else if range.preset == Some(DatePreset::ThisWeek) {
+                Some("vs Last Wk TD")
             } else if range.preset == Some(DatePreset::Today) {
                 Some("vs Yesterday")
             } else {
@@ -3552,6 +3652,84 @@ impl App {
                 Scope::Month => Some("vs Last Mo TD"),
                 Scope::AllTime => None,
             }
+        }
+    }
+
+    fn open_help(&mut self) -> bool {
+        self.hovered = None;
+        self.show_help = true;
+        self.help_close_hovered = false;
+        self.help_scroll = 0;
+        true
+    }
+
+    fn handle_help_key(&mut self, key: KeyEvent) -> bool {
+        let code = match key.code {
+            KeyCode::Char(c) => KeyCode::Char(normalize_hotkey(c)),
+            other => other,
+        };
+        let max_scroll = help::max_scroll_offset(self.terminal_area);
+        let page = help::visible_rows_capacity(self.terminal_area).max(1);
+        match code {
+            KeyCode::Char('j') | KeyCode::Down => {
+                let next = self.help_scroll.saturating_add(1).min(max_scroll);
+                if next == self.help_scroll {
+                    false
+                } else {
+                    self.help_scroll = next;
+                    true
+                }
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                let next = self.help_scroll.saturating_sub(1);
+                if next == self.help_scroll {
+                    false
+                } else {
+                    self.help_scroll = next;
+                    true
+                }
+            }
+            KeyCode::PageDown => {
+                let next = self.help_scroll.saturating_add(page).min(max_scroll);
+                if next == self.help_scroll {
+                    false
+                } else {
+                    self.help_scroll = next;
+                    true
+                }
+            }
+            KeyCode::PageUp => {
+                let next = self.help_scroll.saturating_sub(page);
+                if next == self.help_scroll {
+                    false
+                } else {
+                    self.help_scroll = next;
+                    true
+                }
+            }
+            KeyCode::Home => {
+                if self.help_scroll == 0 {
+                    false
+                } else {
+                    self.help_scroll = 0;
+                    true
+                }
+            }
+            KeyCode::End => {
+                if self.help_scroll == max_scroll {
+                    false
+                } else {
+                    self.help_scroll = max_scroll;
+                    true
+                }
+            }
+            KeyCode::Esc | KeyCode::Char('?' | 'q' | ' ') | KeyCode::Enter => {
+                self.show_help = false;
+                self.help_close_hovered = false;
+                self.help_scroll = 0;
+                true
+            }
+            _ => false,
         }
     }
 
@@ -3586,7 +3764,11 @@ impl App {
     fn handle_provider_filter_key(&mut self, key: KeyEvent) -> bool {
         let count = self.cached_provider_options.len();
         let visible_rows = provider_filter::visible_rows_capacity(self.terminal_area, count);
-        match key.code {
+        let code = match key.code {
+            KeyCode::Char(c) => KeyCode::Char(normalize_hotkey(c)),
+            other => other,
+        };
+        match code {
             KeyCode::Esc | KeyCode::Char('p') => {
                 self.show_provider_filter = false;
                 self.provider_filter_state.clear_hover();
@@ -3753,7 +3935,11 @@ impl App {
         }
 
         let visible_rows = date_range::visible_body_rows(self.terminal_area);
-        match key.code {
+        let code = match key.code {
+            KeyCode::Char(c) => KeyCode::Char(normalize_hotkey(c)),
+            other => other,
+        };
+        match code {
             KeyCode::Esc | KeyCode::Char('d') => {
                 self.show_date_range = false;
                 self.date_range_state.clear_hover();
@@ -3807,7 +3993,7 @@ impl App {
             }
             KeyCode::Tab => {
                 self.date_range_state.selected = match self.date_range_state.selected {
-                    0..=7 => DateRangeState::SINCE_INDEX,
+                    idx if idx < DatePreset::ALL.len() => DateRangeState::SINCE_INDEX,
                     DateRangeState::SINCE_INDEX => DateRangeState::UNTIL_INDEX,
                     DateRangeState::UNTIL_INDEX => DateRangeState::APPLY_INDEX,
                     _ => 0,
@@ -3817,7 +4003,7 @@ impl App {
             }
             KeyCode::BackTab => {
                 self.date_range_state.selected = match self.date_range_state.selected {
-                    0..=7 => DateRangeState::APPLY_INDEX,
+                    idx if idx < DatePreset::ALL.len() => DateRangeState::APPLY_INDEX,
                     DateRangeState::SINCE_INDEX => 0,
                     DateRangeState::UNTIL_INDEX => DateRangeState::SINCE_INDEX,
                     _ => DateRangeState::UNTIL_INDEX,
@@ -4462,6 +4648,24 @@ impl App {
 
     #[allow(clippy::too_many_lines)]
     fn handle_settings_key(&mut self, key: KeyEvent) -> bool {
+        if self.settings_state.confirming_discard {
+            let confirm_code = match key.code {
+                KeyCode::Char(c) => KeyCode::Char(normalize_hotkey(c)),
+                other => other,
+            };
+            return match confirm_code {
+                KeyCode::Char('y' | 'Y') | KeyCode::Enter => {
+                    self.close_settings();
+                    true
+                }
+                KeyCode::Char('n' | 'N') | KeyCode::Esc => {
+                    self.settings_state.confirming_discard = false;
+                    true
+                }
+                _ => false,
+            };
+        }
+
         if self.settings_state.confirming_save {
             let confirm_code = match key.code {
                 KeyCode::Char(c) => KeyCode::Char(normalize_hotkey(c)),
@@ -4475,6 +4679,12 @@ impl App {
                 }
                 _ => false,
             };
+        }
+
+        if key.modifiers.contains(KeyModifiers::CONTROL)
+            && matches!(key.code, KeyCode::Char('s' | 'S'))
+        {
+            return self.begin_settings_save_review();
         }
 
         let settings_content_h =
@@ -4521,15 +4731,7 @@ impl App {
             other => other,
         };
         match nav_code {
-            KeyCode::Esc | KeyCode::Char('S') => {
-                // Close settings, discard unsaved changes
-                self.show_settings = false;
-                self.settings_state.clear_hover();
-                if self.config_only {
-                    self.should_quit = true;
-                }
-                true
-            }
+            KeyCode::Esc | KeyCode::Char('S') => self.request_close_settings(),
             KeyCode::Char('j') | KeyCode::Down => {
                 state.selected = (state.selected + 1).min(SettingField::COUNT - 1);
                 state.ensure_selected_visible(settings_content_h);
@@ -4561,9 +4763,13 @@ impl App {
                     false
                 }
             }
-            KeyCode::Char('W') => {
-                self.settings_state.confirming_save = self.settings_state.unsaved;
-                true
+            KeyCode::Char('s' | 'W') => {
+                if self.settings_state.unsaved {
+                    self.settings_state.confirming_save = true;
+                    true
+                } else {
+                    false
+                }
             }
             _ => false,
         }
@@ -4586,10 +4792,11 @@ impl App {
 
     fn save_settings(&mut self) -> bool {
         let old_config = self.config.clone();
+        self.settings_state.confirming_save = false;
+        self.settings_state.confirming_discard = false;
         if self.sample_mode {
             self.apply_saved_config(&old_config, false);
             self.settings_state.unsaved = false;
-            self.settings_state.confirming_save = false;
             self.settings_state.flash_message =
                 Some(("Applied (sample mode)".to_string(), Instant::now()));
             return true;
@@ -4598,11 +4805,9 @@ impl App {
             Ok(()) => {
                 self.apply_saved_config(&old_config, true);
                 self.settings_state.unsaved = false;
-                self.settings_state.confirming_save = false;
                 self.settings_state.flash_message = Some(("Saved!".to_string(), Instant::now()));
             }
             Err(error) => {
-                self.settings_state.confirming_save = false;
                 self.settings_state.flash_message =
                     Some((format!("Failed to save config: {error}"), Instant::now()));
             }
@@ -7786,7 +7991,7 @@ mod tests {
             .iter()
             .map(ratatui::buffer::Cell::symbol)
             .collect();
-        assert!(heatmap_rendered.contains("Open 24×7 activity profile"));
+        assert!(heatmap_rendered.contains("24×7 Profile (inline / full)"));
     }
 
     fn key_event(code: KeyCode) -> KeyEvent {
@@ -7872,7 +8077,7 @@ mod tests {
         // Options sorted by cost desc: [claude-code ($4.00), codex ($1.50)]
         // Press Space to uncheck claude-code -> only codex remains
         assert!(app.handle_key(key_event(KeyCode::Char(' '))));
-        assert_eq!(app.provider_filter_badge().as_deref(), Some("prov:1/2"));
+        assert_eq!(app.provider_filter_badge().as_deref(), Some("clients:1/2"));
         assert!((app.cards[0].cost - 1.5).abs() < 1e-9);
         assert_eq!(app.detail_total_tokens, 500);
         assert_eq!(app.detail_models.len(), 1);
@@ -7910,7 +8115,7 @@ mod tests {
 
         // Press 'a' while all enabled -> disables all known providers
         assert!(app.handle_key(key_event(KeyCode::Char('a'))));
-        assert_eq!(app.provider_filter_badge().as_deref(), Some("prov:0/2"));
+        assert_eq!(app.provider_filter_badge().as_deref(), Some("clients:0/2"));
         assert!(app.all_providers_disabled());
         assert!((app.cards[0].cost - 0.0).abs() < 1e-9);
         assert!(!app.burn_rate.is_active());
@@ -7919,7 +8124,7 @@ mod tests {
         assert!(app.handle_key(key_event(KeyCode::Char('j'))));
         assert_eq!(app.provider_filter_state.selected, 1);
         assert!(app.handle_key(key_event(KeyCode::Enter)));
-        assert_eq!(app.provider_filter_badge().as_deref(), Some("prov:1/2"));
+        assert_eq!(app.provider_filter_badge().as_deref(), Some("clients:1/2"));
         assert!(app.handle_key(key_event(KeyCode::Esc)));
         assert!(!app.show_provider_filter);
     }
@@ -8095,7 +8300,7 @@ mod tests {
         let dashboard_txt = render_dashboard_text(&app, 160, 30);
         assert!(dashboard_txt.contains("dates"), "{dashboard_txt}");
         assert!(dashboard_txt.contains("compare"), "{dashboard_txt}");
-        assert!(dashboard_txt.contains("providers"), "{dashboard_txt}");
+        assert!(dashboard_txt.contains("clients"), "{dashboard_txt}");
 
         app.show_help = true;
         let help_txt = render_dashboard_text(&app, 100, 32);
@@ -8108,7 +8313,7 @@ mod tests {
             "{help_txt}"
         );
         assert!(
-            help_txt.contains("Filter providers (multi-select)"),
+            help_txt.contains("Filter clients (multi-select)"),
             "{help_txt}"
         );
     }
@@ -8394,7 +8599,7 @@ mod tests {
         assert!(app.provider_enabled("codex"));
         assert!(app.provider_enabled("cursor"));
         assert!(app.detail_models.iter().any(|m| m.provider == "cursor"));
-        assert_eq!(app.provider_filter_badge().as_deref(), Some("prov:2/3"));
+        assert_eq!(app.provider_filter_badge().as_deref(), Some("clients:2/3"));
 
         // A brand-new provider arriving later is visible by default under denylist semantics.
         assert!(app.provider_enabled("gemini"));
@@ -8522,7 +8727,7 @@ mod tests {
             ),
         ];
 
-        // 1) 80x24 header & status bar with all badges active: zero clipping of prov:1/2 (in header), cmp, date badge, ? help, q quit.
+        // 1) 80x24 header, Active Filter Strip & status bar: active filters consolidated in Filter Strip cleanly without duplicating in header or status bar.
         let mut app = App::from_records_for_test(cfg.clone(), Scope::Today, records.clone());
         app.disabled_providers.insert("codex".to_string());
         app.show_compare = true;
@@ -8533,16 +8738,20 @@ mod tests {
         let rendered_80x24 = render_dashboard_text(&app, 80, 24);
         let first_line = rendered_80x24.lines().next().unwrap_or("");
         let last_line = rendered_80x24.lines().last().unwrap_or("");
-        assert!(first_line.contains("prov:1/2"), "header: {first_line}");
+        assert!(!first_line.contains("clients:1/2"), "header: {first_line}");
         assert!(
-            !last_line.contains("prov:1/2"),
-            "status bar must not duplicate header prov badge: {last_line}"
+            !last_line.contains("clients:1/2")
+                && !last_line.contains("cmp")
+                && !last_line.contains("2026-12-01..12-15"),
+            "status bar must not duplicate Filter Strip chips: {last_line}"
         );
-        assert!(last_line.contains("cmp"), "status: {last_line}");
+        assert!(rendered_80x24.contains("clients:1/2"), "{rendered_80x24}");
+        assert!(rendered_80x24.contains("compare ×"), "{rendered_80x24}");
         assert!(
-            last_line.contains("2026-12-01..12-15"),
-            "status: {last_line}"
+            rendered_80x24.contains("2026-12-01..12-15 ×"),
+            "{rendered_80x24}"
         );
+        assert!(rendered_80x24.contains("[Clear all]"), "{rendered_80x24}");
         assert!(last_line.contains("? help"), "status: {last_line}");
         assert!(last_line.contains("q quit"), "status: {last_line}");
 
@@ -9271,7 +9480,7 @@ mod tests {
         assert!(app.handle_event(&Event::Key(KeyEvent::from(KeyCode::Left)), area));
         assert_eq!(app.settings_state.draft.theme, expected_prev);
 
-        // Active Settings numeric edit commits cleanly when clicking "W: Review save".
+        // Active Settings numeric edit commits cleanly when clicking "s / Ctrl+S: Save".
         app.settings_state.selected = 0; // TickInterval
         assert!(app.handle_event(&Event::Key(KeyEvent::from(KeyCode::Enter)), area));
         assert!(app.settings_state.editing);
@@ -9286,10 +9495,10 @@ mod tests {
         let (save_x, save_y) = (0..area.height)
             .find_map(|y| {
                 let row: String = (0..area.width).map(|x| buf[(x, y)].symbol()).collect();
-                row.find("W: Review save")
+                row.find("s / Ctrl+S: Save")
                     .map(|idx| (u16::try_from(row[..idx].chars().count()).unwrap() + 1, y))
             })
-            .expect("rendered Review save button");
+            .expect("rendered Save button");
         let lclk = |column, row| {
             Event::Mouse(crossterm::event::MouseEvent {
                 kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
@@ -9323,5 +9532,113 @@ mod tests {
         assert!(app.show_date_range);
         assert!(!app.date_range_state.editing);
         assert!(app.date_range_state.validation().is_err());
+    }
+
+    #[test]
+    fn wave3_safe_esc_hotkeys_modals_help_scroll_and_filter_strip_clear_all() {
+        let _guard = crate::tui::theme::TEST_THEME_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let area = Rect::new(0, 0, 100, 30);
+        let mut app = App::new_sample(&Config::default(), Scope::Month);
+
+        // Safe Esc ladder: drill -> text filter -> api filter -> custom range -> client filter -> selected row -> notice.
+        app.selected_row = Some(0);
+        assert!(app.drill_selected());
+        assert!(app.show_sessions);
+        app.applied_filter = "claude".to_string();
+        app.api_filter = Some("Anthropic".to_string());
+        app.custom_range = Some(DatePreset::ThisWeek.resolve(Utc::now().date_naive()));
+        app.disabled_providers.insert("codex".to_string());
+
+        assert!(app.handle_event(&Event::Key(KeyEvent::from(KeyCode::Esc)), area));
+        assert!(app.applied_filter.is_empty());
+        assert!(app.show_sessions);
+
+        assert!(app.handle_event(&Event::Key(KeyEvent::from(KeyCode::Esc)), area));
+        assert_eq!(app.api_filter, None);
+        assert!(app.show_sessions);
+
+        assert!(app.handle_event(&Event::Key(KeyEvent::from(KeyCode::Esc)), area));
+        assert!(!app.show_sessions);
+        app.selected_row = Some(0);
+
+        assert!(app.handle_event(&Event::Key(KeyEvent::from(KeyCode::Esc)), area));
+        assert!(app.custom_range.is_none());
+
+        assert!(app.handle_event(&Event::Key(KeyEvent::from(KeyCode::Esc)), area));
+        assert!(app.disabled_providers.is_empty());
+
+        app.selected_row = Some(0);
+        assert!(app.handle_event(&Event::Key(KeyEvent::from(KeyCode::Esc)), area));
+        assert_eq!(app.selected_row, None);
+
+        assert!(app.handle_event(&Event::Key(KeyEvent::from(KeyCode::Esc)), area));
+        assert!(!app.should_quit);
+        assert_eq!(app.active_notice(), Some("Press q to quit"));
+
+        // `q` quits immediately.
+        assert!(!app.handle_event(&Event::Key(KeyEvent::from(KeyCode::Char('q'))), area));
+        assert!(app.should_quit);
+        app.should_quit = false;
+
+        // `normalize_hotkey` inside Clients Filter ('о' -> 'j', 'з' -> 'p') & Date Range ('к' -> 'r', 'в' -> 'd').
+        app.open_provider_filter_modal();
+        assert!(app.handle_event(&Event::Key(KeyEvent::from(KeyCode::Char('о'))), area));
+        assert_eq!(app.provider_filter_state.selected, 1);
+        assert!(app.handle_event(&Event::Key(KeyEvent::from(KeyCode::Char('з'))), area));
+        assert!(!app.show_provider_filter);
+
+        app.apply_custom_range(DatePreset::ThisWeek.resolve(Utc::now().date_naive()));
+        app.open_date_range_modal();
+        assert!(app.handle_event(&Event::Key(KeyEvent::from(KeyCode::Char('к'))), area));
+        assert!(app.custom_range.is_none());
+        assert!(!app.show_date_range);
+
+        // Settings discard confirmation & Ctrl+S save review.
+        app.open_settings_at(None);
+        app.settings_state.unsaved = true;
+        assert!(app.handle_event(&Event::Key(KeyEvent::from(KeyCode::Esc)), area));
+        assert!(app.settings_state.confirming_discard);
+        assert!(app.handle_event(&Event::Key(KeyEvent::from(KeyCode::Char('n'))), area));
+        assert!(!app.settings_state.confirming_discard);
+        assert!(app.show_settings);
+        assert!(app.handle_event(
+            &Event::Key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL)),
+            area,
+        ));
+        assert!(app.settings_state.confirming_save);
+        assert!(app.handle_event(&Event::Key(KeyEvent::from(KeyCode::Esc)), area));
+        assert!(app.handle_event(&Event::Key(KeyEvent::from(KeyCode::Esc)), area));
+        assert!(app.handle_event(&Event::Key(KeyEvent::from(KeyCode::Char('y'))), area));
+        assert!(!app.show_settings);
+
+        // Help scroll on short 80x14 terminal & Filter Strip `[Clear all]` click.
+        let short = Rect::new(0, 0, 80, 14);
+        assert!(app.handle_event(&Event::Key(KeyEvent::from(KeyCode::Char('?'))), short));
+        assert!(app.handle_event(&Event::Key(KeyEvent::from(KeyCode::Char('j'))), short));
+        assert_eq!(app.help_scroll, 1);
+        assert!(app.handle_event(&Event::Key(KeyEvent::from(KeyCode::Char('?'))), short));
+        assert!(!app.show_help);
+
+        app.applied_filter = "sonnet".to_string();
+        app.disabled_providers.insert("codex".to_string());
+        app.api_filter = Some("Anthropic".to_string());
+        app.show_compare = true;
+        let layout = dashboard::dashboard_layout_for_app(area, &app);
+        let strip = layout.filter_strip.expect("active filter strip");
+        let lclk = |column, row| {
+            Event::Mouse(crossterm::event::MouseEvent {
+                kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+                column,
+                row,
+                modifiers: crossterm::event::KeyModifiers::NONE,
+            })
+        };
+        assert!(app.handle_event(&lclk(strip.x + strip.width - 3, strip.y), area));
+        assert!(app.applied_filter.is_empty());
+        assert!(app.disabled_providers.is_empty());
+        assert_eq!(app.api_filter, None);
+        assert!(!app.show_compare);
     }
 }

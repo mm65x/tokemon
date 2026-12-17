@@ -496,8 +496,12 @@ pub fn render(frame: &mut Frame, state: &State) {
     frame.render_widget(Clear, layout.popup);
     let close_hovered = state.hovered_close.then_some(());
     let mut block = Block::default()
-        .title(Span::styled(" Source configuration ", theme::header()))
+        .title(Span::styled(
+            " Source configuration ",
+            theme::surface_header(),
+        ))
         .borders(Borders::ALL)
+        .border_type(ratatui::widgets::BorderType::Rounded)
         .border_style(theme::border())
         .style(theme::card());
     if layout.popup.width >= 16 {
@@ -561,6 +565,7 @@ fn render_sources_pane(frame: &mut Frame, layout: EditorLayout, state: &State) {
         Block::default()
             .title(" Sources ")
             .borders(Borders::ALL)
+            .border_type(ratatui::widgets::BorderType::Rounded)
             .border_style(theme::border()),
     );
     frame.render_widget(sources, layout.sources_outer);
@@ -604,6 +609,7 @@ fn render_fields_pane(frame: &mut Frame, layout: EditorLayout, state: &State) {
         Block::default()
             .title(" Definition ")
             .borders(Borders::ALL)
+            .border_type(ratatui::widgets::BorderType::Rounded)
             .border_style(theme::border()),
     );
     frame.render_widget(fields, layout.fields_outer);

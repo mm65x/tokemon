@@ -9,7 +9,7 @@ use crate::tui::views::{date_range, help, provider_filter, settings};
 use crate::tui::widgets::{
     activity_profile,
     bento::{self, BentoClick, BentoTileId, BottomRightMode, BreakdownMode, InlineProfileMode},
-    budget_bar, header, heatmap, spike_chart, status_bar, summary_cards,
+    budget_bar, filter_strip, header, heatmap, spike_chart, status_bar, summary_cards,
     usage_table::{self, SortColumn, TableTab},
 };
 
@@ -27,6 +27,7 @@ const WIDE_AUTO_PROFILE_MIN_BODY_HEIGHT: u16 = 38;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct BentoLayoutHints {
     pub bento_enabled: bool,
+    pub filter_strip_visible: bool,
     pub inline_profile: InlineProfileMode,
     /// Stable data-row count (excluding header, TOTAL, and borders) used for content-aware height.
     pub table_rows_hint: u16,
@@ -39,6 +40,7 @@ impl BentoLayoutHints {
     const fn default_for(bento_enabled: bool) -> Self {
         Self {
             bento_enabled,
+            filter_strip_visible: false,
             inline_profile: InlineProfileMode::Auto,
             table_rows_hint: 8,
             breakdown_items_hint: 4,
@@ -53,6 +55,7 @@ impl BentoLayoutHints {
         };
         Self {
             bento_enabled: app.bento_enabled,
+            filter_strip_visible: filter_strip::has_active_filters(app),
             inline_profile: app.inline_profile_mode,
             table_rows_hint: u16::try_from(app.layout_table_row_hint()).unwrap_or(u16::MAX),
             breakdown_items_hint: u16::try_from(breakdown_items).unwrap_or(u16::MAX),
@@ -97,6 +100,7 @@ pub(crate) enum MouseAction {
     Bento(BentoClick),
     BentoScroll { tile: BentoTileId, up: bool },
     RightClick(RightClickTarget),
+    FilterStrip(filter_strip::FilterStripAction),
     StatusBar(status_bar::StatusBarAction),
     Fullscreen(FullscreenMouseAction),
 }
@@ -106,6 +110,7 @@ pub(crate) struct DashboardLayout {
     header: Rect,
     summary_cards: Option<Rect>,
     pub budget_bar: Option<Rect>,
+    pub filter_strip: Option<Rect>,
     pub usage_table: Rect,
     pub bento_cache_mix: Option<Rect>,
     pub bento_breakdown: Option<Rect>,
@@ -229,9 +234,10 @@ pub fn render(frame: &mut Frame, app: &App) {
         BentoLayoutHints::from_app(app),
     );
     let profile_tab = can_fit_inline_profile(area, app).then_some(layout.bento_profile.is_some());
+    let show_filter_strip = layout.filter_strip.is_some();
 
     // Header
-    header::render(frame, layout.header, app);
+    header::render_with_options(frame, layout.header, app, !show_filter_strip);
 
     // Summary cards (if space and at least one card is visible)
     if let Some(cards_area) = layout.summary_cards {
@@ -244,6 +250,11 @@ pub fn render(frame: &mut Frame, app: &App) {
         budget_bar::render_interactive(frame, bar_area, budget, bar_hovered);
     }
 
+    // Active filter strip (when any filter or compare mode is active and height permits)
+    if let Some(strip_area) = layout.filter_strip {
+        filter_strip::render(frame, strip_area, app);
+    }
+
     // Usage table
     usage_table::render_with_profile_tab(frame, layout.usage_table, app, profile_tab);
 
@@ -251,12 +262,15 @@ pub fn render(frame: &mut Frame, app: &App) {
     render_bento_tiles(frame, &layout, app);
 
     // Status bar
-    status_bar::render(frame, layout.status_bar, app);
+    status_bar::render_with_options(frame, layout.status_bar, app, !show_filter_strip);
 
     render_modals(frame, app);
 }
 
 fn render_modals(frame: &mut Frame, app: &App) {
+    if app.show_provider_filter || app.show_date_range || app.show_help || app.show_settings {
+        theme::render_modal_scrim(frame, frame.area());
+    }
     if app.show_provider_filter {
         provider_filter::render(frame, app);
     }
@@ -264,7 +278,7 @@ fn render_modals(frame: &mut Frame, app: &App) {
         date_range::render(frame, app);
     }
     if app.show_help {
-        help::render_with_hover(frame, app.help_close_hovered);
+        help::render_with_hover_and_scroll(frame, app.help_close_hovered, app.help_scroll);
     }
     if app.show_settings {
         settings::render(frame, app);
@@ -338,10 +352,11 @@ pub(crate) fn can_fit_inline_profile(area: Rect, app: &App) -> bool {
     if !app.bento_enabled {
         return false;
     }
-    let (_, _, _, body, _) = split_chrome(
+    let (_, _, _, _, body, _) = split_chrome(
         area,
         app.card_visibility.any_visible(),
         budget_bar::has_active_budget(app),
+        filter_strip::has_active_filters(app),
     );
     let regime_allows =
         body.width >= BENTO_SIDEBAR_MIN_WIDTH || area.height >= NARROW_REFLOW_MIN_TERMINAL_HEIGHT;
@@ -399,8 +414,13 @@ pub(crate) fn dashboard_layout_with_hints(
     budget_visible: bool,
     hints: BentoLayoutHints,
 ) -> DashboardLayout {
-    let (header, summary_cards, budget_bar_area, body, status_bar) =
-        split_chrome(area, cards_visible, budget_visible);
+    let (header, summary_cards, budget_bar_area, filter_strip_area, body, status_bar) =
+        split_chrome(
+            area,
+            cards_visible,
+            budget_visible,
+            hints.filter_strip_visible,
+        );
 
     let split = if !hints.bento_enabled {
         BodySplit {
@@ -425,6 +445,7 @@ pub(crate) fn dashboard_layout_with_hints(
         header,
         summary_cards,
         budget_bar: budget_bar_area,
+        filter_strip: filter_strip_area,
         usage_table: split.usage_table,
         bento_cache_mix: split.bento_cache_mix,
         bento_breakdown: split.bento_breakdown,
@@ -440,14 +461,20 @@ fn split_chrome(
     area: Rect,
     cards_visible: bool,
     budget_visible: bool,
-) -> (Rect, Option<Rect>, Option<Rect>, Rect, Rect) {
+    filter_strip_visible: bool,
+) -> (Rect, Option<Rect>, Option<Rect>, Option<Rect>, Rect, Rect) {
     let card_height = summary_card_height(area.height, cards_visible);
     let show_budget = budget_visible && area.height >= budget_bar::MIN_TERMINAL_HEIGHT;
+    let show_filter_strip =
+        filter_strip_visible && area.height >= filter_strip::MIN_TERMINAL_HEIGHT;
     let mut constraints = vec![Constraint::Length(1)];
     if card_height > 0 {
         constraints.push(Constraint::Length(card_height));
     }
     if show_budget {
+        constraints.push(Constraint::Length(1));
+    }
+    if show_filter_strip {
         constraints.push(Constraint::Length(1));
     }
     constraints.push(Constraint::Min(5));
@@ -471,9 +498,23 @@ fn split_chrome(
     } else {
         None
     };
+    let filter_strip_area = if show_filter_strip {
+        let strip = areas[index];
+        index += 1;
+        Some(strip)
+    } else {
+        None
+    };
     let body = areas[index];
     let status_bar = areas[index + 1];
-    (header, summary_cards, budget_bar_area, body, status_bar)
+    (
+        header,
+        summary_cards,
+        budget_bar_area,
+        filter_strip_area,
+        body,
+        status_bar,
+    )
 }
 
 fn layout_wide_body(body: Rect, hints: BentoLayoutHints) -> BodySplit {
@@ -856,10 +897,11 @@ fn fullscreen_hover_target(area: Rect, app: &App, event: MouseEvent) -> Option<H
     ])
     .areas(area);
 
-    if let Some(act) = header::hover_at(hdr, app, event.column, event.row) {
+    if let Some(act) = header::hover_at_with_options(hdr, app, event.column, event.row, true) {
         return Some(HoverTarget::Header(act));
     }
-    if let Some(act) = status_bar::hover_at(status, app, event.column, event.row) {
+    if let Some(act) = status_bar::hover_at_with_options(status, app, event.column, event.row, true)
+    {
         return Some(HoverTarget::StatusItem(act));
     }
     let today = crate::timestamp::today_in(app.config.timezone);
@@ -967,7 +1009,8 @@ fn dashboard_left_click(
     row: u16,
 ) -> Option<MouseAction> {
     let inline_profile_visible = layout.bento_profile.is_some();
-    header::hit_test(layout.header, app, col, row)
+    let show_filter_strip = layout.filter_strip.is_some();
+    header::hit_test_with_options(layout.header, app, col, row, !show_filter_strip)
         .map(MouseAction::Header)
         .or_else(|| {
             layout
@@ -980,6 +1023,12 @@ fn dashboard_left_click(
                 .budget_bar
                 .filter(|bar| budget_bar::hit_test(*bar, col, row))
                 .map(|_| MouseAction::OpenBudgetSettings)
+        })
+        .or_else(|| {
+            layout
+                .filter_strip
+                .and_then(|strip| filter_strip::hit_test(strip, app, col, row))
+                .map(MouseAction::FilterStrip)
         })
         .or_else(|| {
             usage_table::back_hit(layout.usage_table, app, col, row)
@@ -1056,7 +1105,8 @@ fn dashboard_left_click(
                 .map(MouseAction::Bento)
         })
         .or_else(|| {
-            status_bar::hit_test(layout.status_bar, app, col, row).map(MouseAction::StatusBar)
+            status_bar::hit_test_with_options(layout.status_bar, app, col, row, !show_filter_strip)
+                .map(MouseAction::StatusBar)
         })
 }
 
@@ -1069,96 +1119,125 @@ pub(crate) fn hover_target(area: Rect, app: &App, event: MouseEvent) -> Option<H
     let layout = dashboard_layout_for_app(area, app);
     let profile_tab = can_fit_inline_profile(area, app);
     let inline_profile_visible = layout.bento_profile.is_some();
+    let show_filter_strip = layout.filter_strip.is_some();
 
-    header::hover_at(layout.header, app, event.column, event.row)
-        .map(HoverTarget::Header)
-        .or_else(|| {
-            layout
-                .summary_cards
-                .and_then(|cards| {
-                    summary_cards::scope_at(cards, app.card_visibility, event.column, event.row)
-                })
-                .map(HoverTarget::Card)
-        })
-        .or_else(|| {
-            layout
-                .budget_bar
-                .filter(|bar| budget_bar::hit_test(*bar, event.column, event.row))
-                .map(|_| HoverTarget::BudgetBar)
-        })
-        .or_else(|| {
-            usage_table::back_hit(layout.usage_table, app, event.column, event.row)
-                .then_some(HoverTarget::TableBack)
-        })
-        .or_else(|| {
-            usage_table::breadcrumb_hit_at(layout.usage_table, app, event.column, event.row)
-                .map(HoverTarget::TableBreadcrumb)
-        })
-        .or_else(|| {
-            usage_table::view_tab_at(
-                layout.usage_table,
-                app,
-                event.column,
-                event.row,
-                profile_tab,
-            )
-            .map(HoverTarget::TableTab)
-        })
-        .or_else(|| {
-            usage_table::column_at(layout.usage_table, app, event.column, event.row)
-                .map(HoverTarget::TableColumn)
-        })
-        .or_else(|| {
-            usage_table::row_at(layout.usage_table, app, event.column, event.row)
-                .map(HoverTarget::TableRow)
-        })
-        .or_else(|| {
-            usage_table::group_by_hit(layout.usage_table, app, event.column, event.row)
-                .then_some(HoverTarget::TableGroupBy)
-        })
-        .or_else(|| {
-            usage_table::history_fold_hit(layout.usage_table, app, event.column, event.row)
-                .then_some(HoverTarget::TableHistoryFoldAll)
-        })
-        .or_else(|| {
-            layout
-                .bento_breakdown
-                .and_then(|rect| bento::breakdown_hover(rect, app, event.column, event.row))
-        })
+    header::hover_at_with_options(
+        layout.header,
+        app,
+        event.column,
+        event.row,
+        !show_filter_strip,
+    )
+    .map(HoverTarget::Header)
+    .or_else(|| {
+        layout
+            .summary_cards
+            .and_then(|cards| {
+                summary_cards::scope_at(cards, app.card_visibility, event.column, event.row)
+            })
+            .map(HoverTarget::Card)
+    })
+    .or_else(|| {
+        layout
+            .budget_bar
+            .filter(|bar| budget_bar::hit_test(*bar, event.column, event.row))
+            .map(|_| HoverTarget::BudgetBar)
+    })
+    .or_else(|| {
+        layout
+            .filter_strip
+            .and_then(|strip| filter_strip::hover_at(strip, app, event.column, event.row))
+            .map(HoverTarget::FilterStrip)
+    })
+    .or_else(|| {
+        usage_table::back_hit(layout.usage_table, app, event.column, event.row)
+            .then_some(HoverTarget::TableBack)
+    })
+    .or_else(|| {
+        usage_table::breadcrumb_hit_at(layout.usage_table, app, event.column, event.row)
+            .map(HoverTarget::TableBreadcrumb)
+    })
+    .or_else(|| {
+        usage_table::view_tab_at(
+            layout.usage_table,
+            app,
+            event.column,
+            event.row,
+            profile_tab,
+        )
+        .map(HoverTarget::TableTab)
+    })
+    .or_else(|| {
+        usage_table::column_at(layout.usage_table, app, event.column, event.row)
+            .map(HoverTarget::TableColumn)
+    })
+    .or_else(|| {
+        usage_table::row_at(layout.usage_table, app, event.column, event.row)
+            .map(HoverTarget::TableRow)
+    })
+    .or_else(|| {
+        usage_table::group_by_hit(layout.usage_table, app, event.column, event.row)
+            .then_some(HoverTarget::TableGroupBy)
+    })
+    .or_else(|| {
+        usage_table::history_fold_hit(layout.usage_table, app, event.column, event.row)
+            .then_some(HoverTarget::TableHistoryFoldAll)
+    })
+    .or_else(|| {
+        bento_hover_at(
+            &layout,
+            app,
+            event.column,
+            event.row,
+            inline_profile_visible,
+        )
+    })
+    .or_else(|| {
+        status_bar::hover_at_with_options(
+            layout.status_bar,
+            app,
+            event.column,
+            event.row,
+            !show_filter_strip,
+        )
+        .map(HoverTarget::StatusItem)
+    })
+}
+
+fn bento_hover_at(
+    layout: &DashboardLayout,
+    app: &App,
+    col: u16,
+    row: u16,
+    inline_profile_visible: bool,
+) -> Option<HoverTarget> {
+    layout
+        .bento_breakdown
+        .and_then(|rect| bento::breakdown_hover(rect, app, col, row))
         .or_else(|| {
             layout
                 .bento_pace
-                .and_then(|rect| bento::pace_hover(rect, app, event.column, event.row))
+                .and_then(|rect| bento::pace_hover(rect, app, col, row))
         })
         .or_else(|| {
             layout
                 .bento_velocity
-                .and_then(|rect| bento::velocity_hover(rect, app, event.column, event.row))
+                .and_then(|rect| bento::velocity_hover(rect, app, col, row))
         })
         .or_else(|| {
             layout.bento_bottom_right.and_then(|rect| {
-                bento::bottom_right_hover_with_options(
-                    rect,
-                    app,
-                    event.column,
-                    event.row,
-                    inline_profile_visible,
-                )
+                bento::bottom_right_hover_with_options(rect, app, col, row, inline_profile_visible)
             })
         })
         .or_else(|| {
             layout
                 .bento_profile
-                .and_then(|rect| bento::profile_hover_at(rect, app, event.column, event.row))
+                .and_then(|rect| bento::profile_hover_at(rect, app, col, row))
         })
         .or_else(|| {
             layout
                 .bento_cache_mix
-                .and_then(|rect| bento::cache_mix_hover(rect, app, event.column, event.row))
-        })
-        .or_else(|| {
-            status_bar::hover_at(layout.status_bar, app, event.column, event.row)
-                .map(HoverTarget::StatusItem)
+                .and_then(|rect| bento::cache_mix_hover(rect, app, col, row))
         })
 }
 
@@ -1631,8 +1710,18 @@ mod tests {
         assert!(!interactive.disabled_providers.is_empty());
         assert!(!interactive.detail_models.is_empty());
         assert!(interactive.detail_models.len() <= all_models_count);
-        // Clicking the same row again restores all clients.
-        assert!(interactive.handle_event(&crate::tui::event::Event::Mouse(click_row0), area));
+        // Active Filter Strip appears above the body when filtering; clicking client 0 again restores all clients.
+        let brk_filtered = super::dashboard_layout_for_app(area, &interactive)
+            .bento_breakdown
+            .expect("breakdown tile while filtered");
+        let click_row0_filtered = mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            brk_filtered.x + 4,
+            brk_filtered.y + 1,
+        );
+        assert!(
+            interactive.handle_event(&crate::tui::event::Event::Mouse(click_row0_filtered), area)
+        );
         assert!(interactive.disabled_providers.is_empty());
         assert_eq!(interactive.detail_models.len(), all_models_count);
     }
@@ -1674,8 +1763,7 @@ mod tests {
         assert_eq!(pace.width, 84);
         assert_eq!(pace.y + pace.height, layout_84.status_bar.y);
 
-        // Cursor stability in narrow+tall mode: solo-filtering a client keeps Breakdown at
-        // the exact same vertical coordinates so clicking again immediately restores all clients.
+        // Solo-filtering activates the 1-line Filter Strip above body while preserving Breakdown height/width.
         let click_client0 = mouse(
             MouseEventKind::Down(MouseButton::Left),
             brk.x + 4,
@@ -1683,12 +1771,26 @@ mod tests {
         );
         assert!(app.handle_event(&crate::tui::event::Event::Mouse(click_client0), area_84));
         assert!(!app.disabled_providers.is_empty());
+        let filtered_84 = super::dashboard_layout_for_app(area_84, &app);
+        assert!(filtered_84.filter_strip.is_some());
+        assert_eq!(
+            filtered_84.bento_breakdown,
+            Some(Rect::new(brk.x, brk.y + 1, brk.width, brk.height))
+        );
+        let click_client0_filtered = mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            brk.x + 4,
+            brk.y + 2,
+        );
+        assert!(app.handle_event(
+            &crate::tui::event::Event::Mouse(click_client0_filtered),
+            area_84
+        ));
+        assert!(app.disabled_providers.is_empty());
         assert_eq!(
             super::dashboard_layout_for_app(area_84, &app).bento_breakdown,
             Some(brk)
         );
-        assert!(app.handle_event(&crate::tui::event::Event::Mouse(click_client0), area_84));
-        assert!(app.disabled_providers.is_empty());
 
         // Very narrow tall pane (64x46, < 76 cols): stacks tiles 1-per-row full-width.
         let area_64 = Rect::new(0, 0, 64, 46);
@@ -1950,8 +2052,9 @@ mod tests {
                 }
                 // Total covered tile area must equal exact body area (zero wasted cells!).
                 let body_top = layout
-                    .budget_bar
-                    .map(|b| b.y + b.height)
+                    .filter_strip
+                    .map(|s| s.y + s.height)
+                    .or_else(|| layout.budget_bar.map(|b| b.y + b.height))
                     .or_else(|| layout.summary_cards.map(|c| c.y + c.height))
                     .unwrap_or(layout.header.y + layout.header.height);
                 let body_area =

@@ -578,11 +578,9 @@ fn render_placeholder(
     let controls = build_fullscreen_controls(FullscreenView::ActivityProfile, area.width, 76);
     let mut outer = Block::default()
         .borders(Borders::ALL)
+        .border_type(ratatui::widgets::BorderType::Rounded)
         .border_style(theme::border())
-        .title(Span::styled(
-            " Activity profile · 24×7 distribution ",
-            theme::header(),
-        ))
+        .title(Span::styled(" 24×7 Profile ", theme::header()))
         .style(theme::text());
     if area.width >= 24 {
         outer = outer.title_top(controls.into_line(hovered_ctrl.as_ref(), Alignment::Right));
@@ -602,6 +600,7 @@ fn render_matrix_section(
     let controls = build_fullscreen_controls(FullscreenView::ActivityProfile, area.width, 76);
     let mut block = Block::default()
         .borders(Borders::ALL)
+        .border_type(ratatui::widgets::BorderType::Rounded)
         .border_style(theme::border())
         .title(Span::styled(
             " 24×7 Activity Matrix (Mon–Sun × 00–23) ",
@@ -748,12 +747,13 @@ fn render_provider_share_interactive(
     hovered_provider: Option<usize>,
 ) {
     let title = if !no_cost && profile.total_cost > 0.0 {
-        " Provider Share (by cost) "
+        " API Share (by cost) "
     } else {
-        " Provider Share (by tokens) "
+        " API Share (by tokens) "
     };
     let block = Block::default()
         .borders(Borders::ALL)
+        .border_type(ratatui::widgets::BorderType::Rounded)
         .border_style(theme::border())
         .title(Span::styled(title, theme::header()))
         .style(theme::card());
@@ -766,7 +766,7 @@ fn render_provider_share_interactive(
 
     if profile.providers.is_empty() {
         frame.render_widget(
-            Paragraph::new("No provider data").style(theme::card_secondary()),
+            Paragraph::new("No API data").style(theme::card_secondary()),
             inner,
         );
         return;
@@ -938,6 +938,7 @@ fn render_session_shape(
     };
     let block = Block::default()
         .borders(Borders::ALL)
+        .border_type(ratatui::widgets::BorderType::Rounded)
         .border_style(border_style)
         .title(Span::styled(title, theme::header()))
         .style(theme::card());
@@ -1264,8 +1265,8 @@ mod tests {
             assert!(text.contains(day), "missing weekday {day}");
         }
         assert!(text.contains("Peak "));
-        // Provider share subtitle
-        assert!(text.contains("Provider Share (by cost)"));
+        // API share subtitle
+        assert!(text.contains("API Share (by cost)"));
         // All 4 Session Shape KPI rows intact without clipping
         assert!(text.contains("Session Shape"));
         assert!(text.contains("Sessions"));
@@ -1388,7 +1389,7 @@ mod tests {
             .unwrap();
 
         let text = buffer_text(&terminal);
-        assert!(text.contains("Provider Share (by tokens)"));
+        assert!(text.contains("API Share (by tokens)"));
         assert!(!text.contains("$0.00"));
         assert!(!text.contains("Cost / sess"));
         assert!(text.contains("Sessions"));
@@ -1421,7 +1422,7 @@ mod tests {
             if width == 120 {
                 let text = buffer_text(&terminal);
                 assert!(text.contains("24×7 Activity Matrix"));
-                assert!(text.contains("Provider Share (by cost)"));
+                assert!(text.contains("API Share (by cost)"));
                 assert!(text.contains("Session Shape"));
                 assert!(text.contains("Anthropic"));
                 assert!(text.contains("14:00"));

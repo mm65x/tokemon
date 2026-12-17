@@ -1,6 +1,7 @@
 pub mod activity_profile;
 pub mod bento;
 pub mod budget_bar;
+pub mod filter_strip;
 pub mod header;
 pub mod heatmap;
 pub mod spike_chart;

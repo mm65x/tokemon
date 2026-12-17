@@ -193,6 +193,7 @@ pub fn render_in(frame: &mut Frame, area: Rect, series: Option<&SpikeSeries>, tz
     let bucket_label = series.map_or(5, |data| data.bucket_seconds / 60);
     let block = Block::default()
         .borders(Borders::ALL)
+        .border_type(ratatui::widgets::BorderType::Rounded)
         .border_style(theme::border())
         .title(Span::styled(
             format!(" Token spikes · {bucket_label}m buckets "),
@@ -236,6 +237,7 @@ pub(crate) fn render_interactive(
     let controls = build_fullscreen_controls(FullscreenView::SpikeChart, area.width, 74);
     let mut block = Block::default()
         .borders(Borders::ALL)
+        .border_type(ratatui::widgets::BorderType::Rounded)
         .border_style(theme::border())
         .title(tabs.into_line(hovered_mode.as_ref(), Alignment::Left))
         .style(theme::text());

@@ -690,7 +690,7 @@ fn token_mix_bar_segments(
             theme::yellow(),
         ),
         (TokenMixSegment::Output, mix.output, theme::cyan()),
-        (TokenMixSegment::Thinking, mix.thinking, theme::red()),
+        (TokenMixSegment::Thinking, mix.thinking, theme::purple()),
     ];
     let mut counts = [0_usize; 5];
     if width > 0 && mix.total_tokens > 0 {
@@ -741,6 +741,11 @@ fn token_mix_legend_builder(
 ) -> LineBuilder<TokenMixSegment> {
     let tot = mix.total_tokens.max(1) as f64;
     let pct_str = |v: u64| -> String { format!("{:.0}%", (v as f64 / tot) * 100.0) };
+    let (c_read_lbl, c_write_lbl, think_lbl) = if inner_width >= 44 {
+        ("C.Read", "C.Write", "Think")
+    } else {
+        ("C.R", "C.W", "Th")
+    };
     let dim = theme::text_dim();
     let mut b = LineBuilder::new();
     push_legend_entry(
@@ -754,14 +759,14 @@ fn token_mix_legend_builder(
         &mut b,
         dim,
         theme::green(),
-        format!("CR {} ", pct_str(mix.cache_read)),
+        format!("{c_read_lbl} {} ", pct_str(mix.cache_read)),
         TokenMixSegment::CacheRead,
     );
     push_legend_entry(
         &mut b,
         dim,
         theme::yellow(),
-        format!("CW {} ", pct_str(mix.cache_write)),
+        format!("{c_write_lbl} {} ", pct_str(mix.cache_write)),
         TokenMixSegment::CacheWrite,
     );
     push_legend_entry(
@@ -776,8 +781,8 @@ fn token_mix_legend_builder(
         push_legend_entry(
             &mut b,
             dim,
-            theme::red(),
-            format!("Th {}", pct_str(mix.thinking)),
+            theme::purple(),
+            format!("{think_lbl} {}", pct_str(mix.thinking)),
             TokenMixSegment::Thinking,
         );
     }
@@ -829,6 +834,7 @@ pub fn render_cache_mix(frame: &mut Frame, area: Rect, app: &App, _hovered: bool
     };
     let block = Block::default()
         .borders(Borders::ALL)
+        .border_type(ratatui::widgets::BorderType::Rounded)
         .border_style(tile_border_style(hovered_seg.is_some()))
         .title(Span::styled(" Cache & Token Mix ", theme::header()))
         .style(theme::text());
@@ -1048,7 +1054,7 @@ fn cache_hit_color(mix: &TokenMixMetrics) -> Color {
     } else if pct >= 35.0 {
         theme::yellow()
     } else {
-        theme::red()
+        theme::dim()
     }
 }
 
@@ -1133,6 +1139,7 @@ pub fn render_breakdown(frame: &mut Frame, area: Rect, app: &App, hovered: bool)
     let title = title_builder.into_line(hovered_hdr.as_ref(), Alignment::Left);
     let mut block = Block::default()
         .borders(Borders::ALL)
+        .border_type(ratatui::widgets::BorderType::Rounded)
         .border_style(tile_border_style(hovered))
         .title(title)
         .style(theme::text());
@@ -1396,7 +1403,7 @@ fn breakdown_bar_color(idx: usize) -> Color {
         1 => theme::cyan(),
         2 => theme::green(),
         3 => theme::yellow(),
-        _ => theme::red(),
+        _ => theme::purple(),
     }
 }
 
@@ -1591,6 +1598,7 @@ pub fn render_pace_forecast(frame: &mut Frame, area: Rect, app: &App, _hovered: 
     );
     let block = Block::default()
         .borders(Borders::ALL)
+        .border_type(ratatui::widgets::BorderType::Rounded)
         .border_style(tile_border_style(pace_hovered))
         .title(Span::styled(" Pace & Forecast ", theme::header()))
         .style(theme::text());
@@ -1784,6 +1792,7 @@ pub fn render_velocity(frame: &mut Frame, area: Rect, app: &App, hovered: bool) 
     let title = velocity_tabs_builder(app).into_line(hovered_hdr.as_ref(), Alignment::Left);
     let mut block = Block::default()
         .borders(Borders::ALL)
+        .border_type(ratatui::widgets::BorderType::Rounded)
         .border_style(tile_border_style(hovered))
         .title(title)
         .style(theme::text());
@@ -2252,6 +2261,7 @@ pub fn render_bottom_right_with_options(
     let title = tabs.into_line(hovered_hdr.as_ref(), Alignment::Left);
     let mut block = Block::default()
         .borders(Borders::ALL)
+        .border_type(ratatui::widgets::BorderType::Rounded)
         .border_style(tile_border_style(hovered))
         .title(title)
         .style(theme::text());
@@ -3194,8 +3204,9 @@ pub fn render_inline_profile(frame: &mut Frame, area: Rect, app: &App, hovered: 
 
     let mut block = Block::default()
         .borders(Borders::ALL)
+        .border_type(ratatui::widgets::BorderType::Rounded)
         .border_style(tile_border_style(hovered))
-        .title(Span::styled(" Activity Profile · 24×7 ", theme::header()))
+        .title(Span::styled(" 24×7 Profile ", theme::header()))
         .style(theme::text());
     if area.width >= 36 {
         block = block.title_top(
@@ -3764,7 +3775,7 @@ mod tests {
             let buf = terminal.backend().buffer();
             let top_row: String = (0..w).map(|x| buf[(x, 0)].symbol()).collect();
             assert!(
-                top_row.contains("Activity Profile · 24×7"),
+                top_row.contains("24×7 Profile"),
                 "top row missing title at {w}x{h}: {top_row:?}"
             );
             assert!(
@@ -4333,5 +4344,43 @@ mod tests {
             profile_hit_at(rect, &app, stats_x, stats_y),
             Some(BentoClick::ShowSessionsView)
         );
+    }
+
+    #[test]
+    fn wave3_token_mix_legend_colors_and_cold_cache_use_semantic_palette() {
+        let _guard = theme::TEST_THEME_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        theme::set_theme(crate::config::TuiTheme::Dark);
+
+        assert_eq!(breakdown_bar_color(4), theme::purple());
+
+        let cold_mix = TokenMixMetrics {
+            input: 9_000,
+            output: 500,
+            cache_read: 100,
+            cache_write: 100,
+            thinking: 300,
+            total_tokens: 10_000,
+            ..TokenMixMetrics::default()
+        };
+        assert_eq!(cache_hit_color(&cold_mix), theme::dim());
+        let segs = token_mix_bar_segments(&cold_mix, 40);
+        assert_eq!(segs[4].0, TokenMixSegment::Thinking);
+        assert_eq!(segs[4].2, theme::purple());
+
+        let wide_legend = token_mix_legend_builder(&cold_mix, 48)
+            .into_line(None, Alignment::Left)
+            .to_string();
+        assert!(wide_legend.contains("C.Read"), "{wide_legend}");
+        assert!(wide_legend.contains("C.Write"), "{wide_legend}");
+        assert!(wide_legend.contains("Think"), "{wide_legend}");
+
+        let narrow_legend = token_mix_legend_builder(&cold_mix, 40)
+            .into_line(None, Alignment::Left)
+            .to_string();
+        assert!(narrow_legend.contains("C.R"), "{narrow_legend}");
+        assert!(narrow_legend.contains("C.W"), "{narrow_legend}");
+        assert!(narrow_legend.contains("Th"), "{narrow_legend}");
     }
 }

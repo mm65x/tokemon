@@ -4763,13 +4763,9 @@ impl App {
                     false
                 }
             }
-            KeyCode::Char('s' | 'W') => {
-                if self.settings_state.unsaved {
-                    self.settings_state.confirming_save = true;
-                    true
-                } else {
-                    false
-                }
+            KeyCode::Char('s' | 'W') if self.settings_state.unsaved => {
+                self.settings_state.confirming_save = true;
+                true
             }
             _ => false,
         }

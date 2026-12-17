@@ -1,6 +1,6 @@
-use ratatui::layout::{Constraint, Rect};
+use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
-use ratatui::text::{Line, Span};
+use ratatui::text::Span;
 use ratatui::widgets::{Block, Borders, Cell, Row, Table, TableState};
 use ratatui::Frame;
 
@@ -11,6 +11,7 @@ use crate::tui::app::{
     compute_cost_delta_pct, compute_tokens_delta_pct, model_compare_key, App, HoverTarget,
 };
 use crate::tui::diff::RowKey;
+use crate::tui::hit::{block_top_title_area, default_hover_style, rect_contains, LineBuilder};
 use crate::tui::theme;
 
 /// Clickable view tabs rendered on the top-right border of the usage table.
@@ -22,15 +23,114 @@ pub(crate) enum TableTab {
     Profile,
 }
 
-const VIEW_TABS_WIDTH: u16 = 29; // " Models │ History │ Sessions "
-const VIEW_TABS_WITH_PROFILE_WIDTH: u16 = 40; // " Models │ History │ Sessions  [Profile] "
+/// Clickable / sortable table column identifiers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SortColumn {
+    Name,
+    Api,
+    Client,
+    Requests,
+    Input,
+    Output,
+    CacheRead,
+    CacheWrite,
+    CacheHit,
+    Thinking,
+    Total,
+    Cost,
+    Delta,
+}
+
+impl SortColumn {
+    #[must_use]
+    pub(crate) const fn default_descending(self) -> bool {
+        !matches!(self, Self::Name | Self::Api | Self::Client)
+    }
+
+    #[must_use]
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::Name => "Model",
+            Self::Api => "API",
+            Self::Client => "Client",
+            Self::Requests => "Reqs",
+            Self::Input => "Input",
+            Self::Output => "Output",
+            Self::CacheRead => "C.Read",
+            Self::CacheWrite => "C.Write",
+            Self::CacheHit => "Cache%",
+            Self::Thinking => "Think",
+            Self::Total => "Total",
+            Self::Cost => "Cost",
+            Self::Delta => "Δ%",
+        }
+    }
+}
+
 const MIN_WIDTH_FOR_VIEW_TABS: u16 = 54;
 const MIN_WIDTH_FOR_PROFILE_TAB: u16 = 70;
+const MIN_WIDTH_FOR_BACK_BUTTON: u16 = 34;
 
 /// Render the main usage detail table without an inline profile toggle pill.
 #[cfg_attr(not(test), allow(dead_code))]
 pub fn render(frame: &mut Frame, area: Rect, app: &App) {
     render_with_profile_tab(frame, area, app, None);
+}
+
+fn render_empty_table_state(frame: &mut Frame, inner: Rect, app: &App) {
+    let msg = if app.all_providers_disabled() {
+        "All providers disabled — press p to enable".to_string()
+    } else if app.applied_filter.is_empty() {
+        if app.show_sessions {
+            "No sessions found for this period".to_string()
+        } else {
+            "No usage data found for this period".to_string()
+        }
+    } else if app.show_sessions {
+        format!("No sessions matching \"{}\"", app.applied_filter)
+    } else {
+        format!("No models matching \"{}\"", app.applied_filter)
+    };
+    let paragraph = ratatui::widgets::Paragraph::new(ratatui::text::Line::from(Span::styled(
+        msg,
+        theme::text_dim(),
+    )))
+    .alignment(Alignment::Center);
+    let centered_area = Rect::new(inner.x, inner.y + inner.height / 2, inner.width, 1);
+    frame.render_widget(paragraph, centered_area);
+}
+
+fn build_table_header(cols: ColumnSet, app: &App) -> Row<'static> {
+    let hovered_col = match app.hovered {
+        Some(HoverTarget::TableColumn(col)) if !app.show_history => Some(col),
+        _ => None,
+    };
+    let header_cells: Vec<Cell> = cols
+        .columns()
+        .into_iter()
+        .map(|(col, label)| {
+            let is_sorted = !app.show_history && app.sort_column == col;
+            let is_hovered = hovered_col == Some(col);
+            let text = if is_sorted {
+                let arrow = if app.sort_descending { "▼" } else { "▲" };
+                format!("{label}{arrow}")
+            } else {
+                label.to_string()
+            };
+            let mut style = theme::header();
+            if is_sorted {
+                style = style.fg(theme::accent()).add_modifier(Modifier::BOLD);
+            }
+            if is_hovered {
+                style = style
+                    .fg(theme::fg_bright())
+                    .bg(theme::surface_hover())
+                    .add_modifier(Modifier::UNDERLINED);
+            }
+            Cell::from(Span::styled(text, style))
+        })
+        .collect();
+    Row::new(header_cells).height(1)
 }
 
 /// Render the main usage detail table, optionally showing a clickable `[Profile]` toggle pill
@@ -62,9 +162,22 @@ pub(crate) fn render_with_profile_tab(
         .title(Span::styled(title, theme::header()))
         .style(theme::text());
 
-    if app.drill_breadcrumb.is_none() && area.width >= MIN_WIDTH_FOR_VIEW_TABS {
+    if app.drill_breadcrumb.is_some() {
+        if area.width >= MIN_WIDTH_FOR_BACK_BUTTON {
+            let hovered_back = matches!(app.hovered, Some(HoverTarget::TableBack)).then_some(());
+            block = block.title_top(
+                back_button_builder().into_line(hovered_back.as_ref(), Alignment::Right),
+            );
+        }
+    } else if area.width >= MIN_WIDTH_FOR_VIEW_TABS {
         let show_profile = profile_tab.filter(|_| area.width >= MIN_WIDTH_FOR_PROFILE_TAB);
-        block = block.title_top(build_view_tabs_line(app, show_profile));
+        let hovered_tab = match app.hovered {
+            Some(HoverTarget::TableTab(tab)) => Some(tab),
+            _ => None,
+        };
+        block = block.title_top(
+            view_tabs_builder(app, show_profile).into_line(hovered_tab.as_ref(), Alignment::Right),
+        );
     }
 
     let inner = block.inner(area);
@@ -75,26 +188,7 @@ pub(crate) fn render_with_profile_tab(
     }
 
     if is_table_empty(app) {
-        let msg = if app.all_providers_disabled() {
-            "All providers disabled — press p to enable".to_string()
-        } else if app.applied_filter.is_empty() {
-            if app.show_sessions {
-                "No sessions found for this period".to_string()
-            } else {
-                "No usage data found for this period".to_string()
-            }
-        } else if app.show_sessions {
-            format!("No sessions matching \"{}\"", app.applied_filter)
-        } else {
-            format!("No models matching \"{}\"", app.applied_filter)
-        };
-        let paragraph = ratatui::widgets::Paragraph::new(ratatui::text::Line::from(Span::styled(
-            msg,
-            theme::text_dim(),
-        )))
-        .alignment(ratatui::layout::Alignment::Center);
-        let centered_area = Rect::new(inner.x, inner.y + inner.height / 2, inner.width, 1);
-        frame.render_widget(paragraph, centered_area);
+        render_empty_table_state(frame, inner, app);
         return;
     }
 
@@ -110,21 +204,13 @@ pub(crate) fn render_with_profile_tab(
         && !app.show_history
         && app.detail_prev_total_cost.is_some();
 
-    // Use precomputed natural widths across ALL rows (including TOTAL) so column
-    // layouts stay stable while scrolling and rendering stays O(visible_rows).
     let cols = choose_columns_for_compare(
         inner.width as usize,
         app.cached_column_widths,
         &app.config.columns,
         show_delta_col,
     );
-
-    let header_cells: Vec<Cell> = cols
-        .headers()
-        .into_iter()
-        .map(|h| Cell::from(Span::styled(h, theme::header())))
-        .collect();
-    let header = Row::new(header_cells).height(1);
+    let header = build_table_header(cols, app);
 
     let data_end = visible_end.min(data_row_count);
     let mut visible_specs = build_visible_row_specs(app, offset, data_end, cols.show_delta);
@@ -152,7 +238,16 @@ pub(crate) fn render_with_profile_tab(
     frame.render_stateful_widget(table, inner, &mut table_state);
 }
 
-fn build_view_tabs_line(app: &App, profile_visible: Option<bool>) -> Line<'static> {
+fn back_button_builder() -> LineBuilder<()> {
+    let dim = theme::text_dim();
+    let mut b = LineBuilder::new();
+    b.push_raw(" ", dim);
+    b.push_action("[← Back]", dim, default_hover_style(dim), ());
+    b.push_raw(" ", dim);
+    b
+}
+
+fn view_tabs_builder(app: &App, profile_visible: Option<bool>) -> LineBuilder<TableTab> {
     let active_tab = if app.show_sessions {
         TableTab::Sessions
     } else if app.show_history {
@@ -160,48 +255,50 @@ fn build_view_tabs_line(app: &App, profile_visible: Option<bool>) -> Line<'stati
     } else {
         TableTab::Models
     };
-    let tab_style = |tab: TableTab, active: bool| {
-        let hovered = matches!(app.hovered, Some(HoverTarget::TableTab(h)) if h == tab);
-        if active {
-            Style::default()
-                .fg(theme::accent())
-                .bg(theme::bg())
-                .add_modifier(Modifier::BOLD)
-        } else if hovered {
-            Style::default()
-                .fg(theme::fg_bright())
-                .bg(theme::bg())
-                .add_modifier(Modifier::BOLD)
-        } else {
-            theme::text_dim()
-        }
-    };
-    let mut spans = vec![
-        Span::styled(" ", theme::text_dim()),
-        Span::styled(
-            "Models",
-            tab_style(TableTab::Models, active_tab == TableTab::Models),
-        ),
-        Span::styled(" │ ", theme::text_dim()),
-        Span::styled(
-            "History",
-            tab_style(TableTab::History, active_tab == TableTab::History),
-        ),
-        Span::styled(" │ ", theme::text_dim()),
-        Span::styled(
-            "Sessions",
-            tab_style(TableTab::Sessions, active_tab == TableTab::Sessions),
-        ),
-    ];
+    let active_style = Style::default()
+        .fg(theme::accent())
+        .bg(theme::bg())
+        .add_modifier(Modifier::BOLD);
+    let dim = theme::text_dim();
+    let tab_style = |active: bool| if active { active_style } else { dim };
+
+    let mut b = LineBuilder::new();
+    b.push_raw(" ", dim);
+    let models_s = tab_style(active_tab == TableTab::Models);
+    b.push_action(
+        "Models",
+        models_s,
+        default_hover_style(models_s),
+        TableTab::Models,
+    );
+    b.push_raw(" │ ", dim);
+    let hist_s = tab_style(active_tab == TableTab::History);
+    b.push_action(
+        "History",
+        hist_s,
+        default_hover_style(hist_s),
+        TableTab::History,
+    );
+    b.push_raw(" │ ", dim);
+    let sess_s = tab_style(active_tab == TableTab::Sessions);
+    b.push_action(
+        "Sessions",
+        sess_s,
+        default_hover_style(sess_s),
+        TableTab::Sessions,
+    );
     if let Some(is_visible) = profile_visible {
-        spans.push(Span::styled("  ", theme::text_dim()));
-        spans.push(Span::styled(
+        b.push_raw("  ", dim);
+        let prof_s = tab_style(is_visible);
+        b.push_action(
             "[Profile]",
-            tab_style(TableTab::Profile, is_visible),
-        ));
+            prof_s,
+            default_hover_style(prof_s),
+            TableTab::Profile,
+        );
     }
-    spans.push(Span::styled(" ", theme::text_dim()));
-    Line::from(spans).right_aligned()
+    b.push_raw(" ", dim);
+    b
 }
 
 fn build_total_row_spec(app: &App, show_delta: bool) -> TableRowSpec {
@@ -249,6 +346,17 @@ pub(crate) fn is_table_empty(app: &App) -> bool {
     }
 }
 
+/// Resolve a pointer click on the usage table's top-right `[← Back]` control when drilled in.
+#[must_use]
+pub(crate) fn back_hit(area: Rect, app: &App, column: u16, row: u16) -> bool {
+    if app.drill_breadcrumb.is_none() || area.width < MIN_WIDTH_FOR_BACK_BUTTON || row != area.y {
+        return false;
+    }
+    back_button_builder()
+        .hit_at(block_top_title_area(area), Alignment::Right, column, row)
+        .is_some()
+}
+
 /// Resolve a pointer coordinate on the usage table's top-right view tabs
 /// (`Models │ History │ Sessions` plus optional `[Profile]` toggle pill).
 #[must_use]
@@ -262,43 +370,45 @@ pub(crate) fn view_tab_at(
     if app.drill_breadcrumb.is_some() || area.width < MIN_WIDTH_FOR_VIEW_TABS || row != area.y {
         return None;
     }
-    let show_profile = profile_tab_available && area.width >= MIN_WIDTH_FOR_PROFILE_TAB;
-    let total_width = if show_profile {
-        VIEW_TABS_WITH_PROFILE_WIDTH
-    } else {
-        VIEW_TABS_WIDTH
-    };
-    let right_end = area.x.saturating_add(area.width).saturating_sub(1);
-    let start = right_end.saturating_sub(total_width);
-    if column < start || column >= right_end {
-        return None;
-    }
-    let rel = column - start;
-    // " Models │ History │ Sessions  [Profile] "
-    //  0123456789012345678901234567890123456789
-    if (1..=6).contains(&rel) {
-        Some(TableTab::Models)
-    } else if (10..=16).contains(&rel) {
-        Some(TableTab::History)
-    } else if (20..=27).contains(&rel) {
-        Some(TableTab::Sessions)
-    } else if show_profile && (30..=38).contains(&rel) {
-        Some(TableTab::Profile)
-    } else {
-        None
-    }
+    let show_profile = profile_tab_available
+        .then_some(false)
+        .filter(|_| area.width >= MIN_WIDTH_FOR_PROFILE_TAB);
+    view_tabs_builder(app, show_profile).hit_at(
+        block_top_title_area(area),
+        Alignment::Right,
+        column,
+        row,
+    )
 }
 
-/// Return `true` when `(column, row)` lies on the rendered table header row.
+/// Return the rendered column `SortColumn` under `(column, row)` on the table header row.
 #[must_use]
-pub(crate) fn is_header_at(area: Rect, app: &App, column: u16, row: u16) -> bool {
+pub(crate) fn column_at(area: Rect, app: &App, column: u16, row: u16) -> Option<SortColumn> {
+    if app.show_history {
+        return None;
+    }
     let inner = Block::default().borders(Borders::ALL).inner(area);
-    inner.height >= 3
-        && inner.width >= 20
-        && !is_table_empty(app)
-        && column >= inner.x
-        && column < inner.x.saturating_add(inner.width)
-        && row == inner.y
+    if inner.height < 3 || inner.width < 20 || is_table_empty(app) || row != inner.y {
+        return None;
+    }
+    let show_delta_col =
+        app.show_compare && !app.show_sessions && app.detail_prev_total_cost.is_some();
+    let cols = choose_columns_for_compare(
+        usize::from(inner.width),
+        app.cached_column_widths,
+        &app.config.columns,
+        show_delta_col,
+    );
+    let header_rect = Rect::new(inner.x, inner.y, inner.width, 1);
+    let rects = Layout::horizontal(cols.widths())
+        .spacing(1)
+        .split(header_rect);
+    cols.columns()
+        .into_iter()
+        .zip(rects.iter())
+        .find_map(|((sort_col, _), &col_rect)| {
+            rect_contains(col_rect, column, row).then_some(sort_col)
+        })
 }
 
 /// Return the 0-based data-row index under `(column, row)`, accounting for
@@ -375,7 +485,7 @@ fn build_visible_session_row_specs(app: &App, start: usize, end: usize) -> Vec<T
                     sess.session_id,
                     display::display_model(raw_model)
                 ),
-                col1: display::infer_api_provider(raw_model).to_string(),
+                col1: super::api_provider_label(raw_model).to_string(),
                 col2: client_label,
                 requests: 0,
                 input: sess.input_tokens,
@@ -607,15 +717,20 @@ fn model_columns(
     mu: &crate::types::ModelUsage,
     prefix: &str,
 ) -> (String, String, String) {
+    let api_label = if mu.model.is_empty() && mu.raw_model.is_empty() {
+        String::new()
+    } else {
+        super::api_provider_label(mu.effective_raw_model()).to_string()
+    };
     match group_by {
         crate::types::GroupBy::Model => (
             format!("{prefix}{}", display::display_model(&mu.model)),
-            display::infer_api_provider(mu.effective_raw_model()).to_string(),
+            api_label,
             String::new(),
         ),
         crate::types::GroupBy::ModelClient => (
             format!("{prefix}{}", display::display_model(&mu.model)),
-            display::infer_api_provider(mu.effective_raw_model()).to_string(),
+            api_label,
             display::display_client(&mu.provider).into_owned(),
         ),
         crate::types::GroupBy::Client => (
@@ -770,7 +885,7 @@ impl ColumnWidths {
         let mut w = Self::default();
         if app.show_sessions && !app.detail_sessions.is_empty() {
             for sess in &app.detail_sessions {
-                let api = display::infer_api_provider(sess.effective_raw_dominant_model());
+                let api = super::api_provider_label(sess.effective_raw_dominant_model());
                 let client = if sess.raw_client.is_empty() {
                     std::borrow::Cow::Borrowed(sess.client.as_str())
                 } else {
@@ -859,7 +974,36 @@ impl ColumnWidths {
             app.detail_total_cost,
             true,
         );
+        if !app.show_history {
+            w.reserve_sort_arrow(app.sort_column);
+        }
         w
+    }
+
+    fn reserve_sort_arrow(&mut self, col: SortColumn) {
+        let need = display_width(col.label()).saturating_add(1);
+        match col {
+            SortColumn::Name | SortColumn::Delta => {}
+            SortColumn::Api => self.api = self.api.max(need),
+            SortColumn::Client => self.client = self.client.max(need),
+            SortColumn::Requests => self.requests = self.requests.max(need),
+            SortColumn::Input => {
+                self.input_raw = self.input_raw.max(need);
+                self.input_no_read = self.input_no_read.max(need);
+                self.input_no_write = self.input_no_write.max(need);
+                self.input_folded = self.input_folded.max(need);
+            }
+            SortColumn::Output => {
+                self.output_raw = self.output_raw.max(need);
+                self.output_folded = self.output_folded.max(need);
+            }
+            SortColumn::CacheRead => self.cache_read = self.cache_read.max(need),
+            SortColumn::CacheWrite => self.cache_write = self.cache_write.max(need),
+            SortColumn::CacheHit => self.cache_hit = self.cache_hit.max(need),
+            SortColumn::Thinking => self.thinking = self.thinking.max(need),
+            SortColumn::Total => self.total = self.total.max(need),
+            SortColumn::Cost => self.cost = self.cost.max(need),
+        }
     }
 
     #[cfg(test)]
@@ -1188,45 +1332,54 @@ impl ColumnSet {
         (shown_input, shown_output)
     }
 
-    fn headers(self) -> Vec<String> {
-        let mut h = vec!["Model".to_string()];
+    #[must_use]
+    fn columns(self) -> Vec<(SortColumn, &'static str)> {
+        let mut h = vec![(SortColumn::Name, SortColumn::Name.label())];
         if self.show_api {
-            h.push("API".to_string());
+            h.push((SortColumn::Api, SortColumn::Api.label()));
         }
         if self.show_client {
-            h.push("Client".to_string());
+            h.push((SortColumn::Client, SortColumn::Client.label()));
         }
         if self.show_requests {
-            h.push("Reqs".to_string());
+            h.push((SortColumn::Requests, SortColumn::Requests.label()));
         }
         if self.show_input {
-            h.push("Input".to_string());
+            h.push((SortColumn::Input, SortColumn::Input.label()));
         }
         if self.show_output {
-            h.push("Output".to_string());
+            h.push((SortColumn::Output, SortColumn::Output.label()));
         }
         if self.show_cache_read {
-            h.push("C.Read".to_string());
+            h.push((SortColumn::CacheRead, SortColumn::CacheRead.label()));
         }
         if self.show_cache_write {
-            h.push("C.Write".to_string());
+            h.push((SortColumn::CacheWrite, SortColumn::CacheWrite.label()));
         }
         if self.show_cache_hit {
-            h.push("Cache%".to_string());
+            h.push((SortColumn::CacheHit, SortColumn::CacheHit.label()));
         }
         if self.show_thinking {
-            h.push("Think".to_string());
+            h.push((SortColumn::Thinking, SortColumn::Thinking.label()));
         }
         if self.show_total {
-            h.push("Total".to_string());
+            h.push((SortColumn::Total, SortColumn::Total.label()));
         }
         if self.show_cost {
-            h.push("Cost".to_string());
+            h.push((SortColumn::Cost, SortColumn::Cost.label()));
         }
         if self.show_delta {
-            h.push("Δ%".to_string());
+            h.push((SortColumn::Delta, SortColumn::Delta.label()));
         }
         h
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn headers(self) -> Vec<String> {
+        self.columns()
+            .into_iter()
+            .map(|(_, label)| label.to_string())
+            .collect()
     }
 
     #[allow(clippy::cast_possible_truncation)]
@@ -2180,5 +2333,110 @@ mod tests {
         assert_eq!(format_cost_delta_cell(0.0, Some(0.0)).text, "—");
         assert_eq!(format_cost_delta_cell(5.0, None).text, "—");
         assert_eq!(format_cost_delta_cell(200.0, Some(1.0)).text, "+999%+");
+    }
+
+    #[test]
+    fn rendered_headers_tabs_and_back_button_align_with_hit_tests() {
+        let _guard = theme::TEST_THEME_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut app = App::new_sample(
+            &crate::config::Config::default(),
+            crate::tui::app::Scope::Month,
+        );
+        app.show_compare = true;
+        app.sort_column = SortColumn::Total;
+        app.sort_descending = true;
+        app.cached_column_widths = ColumnWidths::from_app(&app);
+
+        for width in [80_u16, 120_u16, 160_u16] {
+            let area = Rect::new(0, 0, width, 16);
+            let mut terminal =
+                ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, 16)).unwrap();
+            terminal
+                .draw(|f| render_with_profile_tab(f, area, &app, Some(false)))
+                .unwrap();
+            let buf = terminal.backend().buffer();
+            let top_row: String = (0..width).map(|x| buf[(x, 0)].symbol()).collect();
+            let header_row: String = (0..width).map(|x| buf[(x, 1)].symbol()).collect();
+
+            assert!(top_row.contains("Models"));
+            assert!(top_row.contains("History"));
+            assert!(top_row.contains("Sessions"));
+            assert!(top_row.contains("[Profile]"));
+            for (needle, expected) in [
+                ("Models", TableTab::Models),
+                ("History", TableTab::History),
+                ("Sessions", TableTab::Sessions),
+                ("[Profile]", TableTab::Profile),
+            ] {
+                let byte_idx = top_row.find(needle).unwrap();
+                let col = top_row[..byte_idx].chars().count() as u16 + 1;
+                assert_eq!(
+                    view_tab_at(area, &app, col, 0, true),
+                    Some(expected),
+                    "tab {needle} at width {width}"
+                );
+            }
+
+            assert!(
+                header_row.contains("Total▼"),
+                "missing sort arrow: {header_row}"
+            );
+            for (needle, expected) in [
+                ("Model", SortColumn::Name),
+                ("Total▼", SortColumn::Total),
+                ("Cost", SortColumn::Cost),
+                ("Δ%", SortColumn::Delta),
+            ] {
+                if let Some(byte_idx) = header_row.find(needle) {
+                    let col = header_row[..byte_idx].chars().count() as u16;
+                    assert_eq!(
+                        column_at(area, &app, col, 1),
+                        Some(expected),
+                        "column {needle} at width {width} row `{header_row}`"
+                    );
+                }
+            }
+        }
+
+        // Drilled state shows clickable [← Back] pill matching back_hit().
+        app.drill_breadcrumb = Some("This Month › claude-sonnet-4".to_string());
+        let area = Rect::new(0, 0, 100, 16);
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 16)).unwrap();
+        terminal
+            .draw(|f| render_with_profile_tab(f, area, &app, Some(false)))
+            .unwrap();
+        let buf = terminal.backend().buffer();
+        let top_row: String = (0..100).map(|x| buf[(x, 0)].symbol()).collect();
+        let byte_idx = top_row.find("[← Back]").expect("[← Back]");
+        let col = top_row[..byte_idx].chars().count() as u16 + 2;
+        assert!(back_hit(area, &app, col, 0));
+    }
+
+    #[test]
+    fn other_api_provider_label_renders_for_unmapped_models() {
+        let mut mu = crate::types::ModelUsage {
+            provider: "opencode".to_string(),
+            model: "local-test-model".to_string(),
+            raw_model: "local-test-model".to_string(),
+            input_tokens: 100,
+            output_tokens: 50,
+            cache_read_tokens: 0,
+            cache_creation_tokens: 0,
+            thinking_tokens: 0,
+            cost_usd: 0.5,
+            request_count: 1,
+            unpriced_requests: 0,
+        };
+        let (_, api_col, _) = model_columns(crate::types::GroupBy::Model, &mu, "");
+        assert_eq!(api_col, "Other");
+
+        // GroupBy::Client aggregate rows have empty model/raw_model and keep empty API cell.
+        mu.model.clear();
+        mu.raw_model.clear();
+        let (_, client_api_col, _) = model_columns(crate::types::GroupBy::Client, &mu, "");
+        assert_eq!(client_api_col, "");
     }
 }

@@ -1,15 +1,22 @@
-use ratatui::layout::{Constraint, Flex, Layout};
+use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+use ratatui::layout::{Alignment, Constraint, Flex, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 use ratatui::Frame;
 
+use crate::tui::hit::{block_top_title_area, rect_contains, surface_pill_hover_style, LineBuilder};
 use crate::tui::theme;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MouseAction {
+    HoverClose(bool),
+    Close,
+}
+
 /// Return the centered popup rect for the help overlay inside `area`.
-#[cfg(test)]
 #[must_use]
-pub(crate) fn popup_rect(area: ratatui::layout::Rect) -> ratatui::layout::Rect {
+pub(crate) fn popup_rect(area: Rect) -> Rect {
     let popup_width = area.width.min(56);
     #[allow(clippy::cast_possible_truncation)]
     let popup_height = area.height.min((HELP_BINDINGS.len() as u16) + 2);
@@ -21,6 +28,16 @@ pub(crate) fn popup_rect(area: ratatui::layout::Rect) -> ratatui::layout::Rect {
                 .areas::<1>(area)[0],
         );
     popup_area
+}
+
+fn build_close_control() -> LineBuilder<()> {
+    let base = Style::default().fg(theme::dim()).bg(theme::surface());
+    let hover = surface_pill_hover_style(base);
+    let mut b = LineBuilder::new();
+    b.push_raw(" ", base);
+    b.push_action("[×]", base, hover, ());
+    b.push_raw(" ", base);
+    b
 }
 
 const HELP_BINDINGS: &[(&str, &str)] = &[
@@ -45,26 +62,21 @@ const HELP_BINDINGS: &[(&str, &str)] = &[
     ("S", "Open settings editor"),
     ("? / q", "Toggle this help / quit"),
     ("", ""),
-    ("", "  Auto-refreshes · Bar durations configurable via S."),
+    ("", "  Click/key close · Bar durations configurable via S."),
 ];
 
 /// Render the help overlay as a centered popup.
+#[allow(dead_code)]
 pub fn render(frame: &mut Frame) {
+    render_with_hover(frame, false);
+}
+
+/// Render the help overlay with pointer hover feedback on its `[×]` close control.
+pub fn render_with_hover(frame: &mut Frame, close_hovered: bool) {
     let area = frame.area();
     let bindings = HELP_BINDINGS;
 
-    // Size the popup so all lines fit inside a standard 80x24 terminal (inner.height <= 22).
-    let popup_width = area.width.min(56);
-    let desired_height = u16::try_from(bindings.len() + 2).unwrap_or(24);
-    let popup_height = area.height.min(desired_height);
-
-    let [popup_area] = Layout::horizontal([Constraint::Length(popup_width)])
-        .flex(Flex::Center)
-        .areas(
-            Layout::vertical([Constraint::Length(popup_height)])
-                .flex(Flex::Center)
-                .areas::<1>(area)[0],
-        );
+    let popup_area = popup_rect(area);
 
     // Clear the area behind the popup
     frame.render_widget(Clear, popup_area);
@@ -73,7 +85,8 @@ pub fn render(frame: &mut Frame) {
         .fg(theme::cyan())
         .bg(theme::surface())
         .add_modifier(Modifier::BOLD);
-    let block = Block::default()
+    let hovered = close_hovered.then_some(());
+    let mut block = Block::default()
         .title(Span::styled(
             concat!(" Help · tokemon v", env!("CARGO_PKG_VERSION"), " "),
             title_style,
@@ -81,11 +94,15 @@ pub fn render(frame: &mut Frame) {
         .borders(Borders::ALL)
         .border_style(Style::default().fg(theme::accent()).bg(theme::surface()))
         .style(theme::card());
+    if popup_area.width >= 20 {
+        block =
+            block.title_top(build_close_control().into_line(hovered.as_ref(), Alignment::Right));
+    }
 
     let inner = block.inner(popup_area);
 
-    let dim_on_surface = Style::default().fg(theme::dim());
-    let fg_on_surface = Style::default().fg(theme::fg());
+    let dim_on_surface = Style::default().fg(theme::dim()).bg(theme::surface());
+    let fg_on_surface = Style::default().fg(theme::fg()).bg(theme::surface());
     let lines: Vec<Line> = bindings
         .iter()
         .map(|(key, desc)| {
@@ -104,4 +121,99 @@ pub fn render(frame: &mut Frame) {
 
     frame.render_widget(block, popup_area);
     frame.render_widget(paragraph, inner);
+}
+
+/// Resolve a pointer event over the help modal (`[×]` hover/click, or click anywhere to close).
+#[must_use]
+pub(crate) fn mouse_action(area: Rect, event: MouseEvent) -> Option<MouseAction> {
+    let popup_area = popup_rect(area);
+    if popup_area.width >= 20 && event.row == popup_area.y {
+        let on_close = build_close_control()
+            .hit_at(
+                block_top_title_area(popup_area),
+                Alignment::Right,
+                event.column,
+                event.row,
+            )
+            .is_some();
+        if on_close {
+            return match event.kind {
+                MouseEventKind::Moved => Some(MouseAction::HoverClose(true)),
+                MouseEventKind::Down(MouseButton::Left) => Some(MouseAction::Close),
+                _ => None,
+            };
+        }
+    }
+    match event.kind {
+        MouseEventKind::Moved => Some(MouseAction::HoverClose(false)),
+        MouseEventKind::Down(MouseButton::Left)
+            if rect_contains(popup_area, event.column, event.row) =>
+        {
+            Some(MouseAction::Close)
+        }
+        MouseEventKind::Down(MouseButton::Left) => Some(MouseAction::Close),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crossterm::event::KeyModifiers;
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
+
+    use super::*;
+
+    #[test]
+    fn help_close_control_renders_with_hover_and_hits_cleanly() {
+        let _guard = theme::TEST_THEME_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let area = Rect::new(0, 0, 80, 26);
+        let mut terminal = Terminal::new(TestBackend::new(80, 26)).unwrap();
+        terminal.draw(|f| render_with_hover(f, true)).unwrap();
+
+        let popup = popup_rect(area);
+        let buf = terminal.backend().buffer();
+        let top_row: String = (0..80).map(|x| buf[(x, popup.y)].symbol()).collect();
+        let close_byte = top_row.find("[×]").expect("[×]");
+        let close_x = u16::try_from(top_row[..close_byte].chars().count()).unwrap() + 1;
+
+        assert_eq!(
+            mouse_action(
+                area,
+                MouseEvent {
+                    kind: MouseEventKind::Moved,
+                    column: close_x,
+                    row: popup.y,
+                    modifiers: KeyModifiers::NONE,
+                }
+            ),
+            Some(MouseAction::HoverClose(true))
+        );
+        assert_eq!(
+            mouse_action(
+                area,
+                MouseEvent {
+                    kind: MouseEventKind::Down(MouseButton::Left),
+                    column: close_x,
+                    row: popup.y,
+                    modifiers: KeyModifiers::NONE,
+                }
+            ),
+            Some(MouseAction::Close)
+        );
+        assert_eq!(
+            mouse_action(
+                area,
+                MouseEvent {
+                    kind: MouseEventKind::Moved,
+                    column: popup.x + 2,
+                    row: popup.y + 2,
+                    modifiers: KeyModifiers::NONE,
+                }
+            ),
+            Some(MouseAction::HoverClose(false))
+        );
+    }
 }

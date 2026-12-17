@@ -1,7 +1,8 @@
 use std::collections::HashMap;
 use std::fmt::Write;
 
-use ratatui::layout::{Constraint, Flex, Layout};
+use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+use ratatui::layout::{Alignment, Constraint, Flex, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph};
@@ -10,6 +11,7 @@ use ratatui::Frame;
 use crate::display::display_client;
 use crate::render::{format_cost, format_tokens_short};
 use crate::tui::app::App;
+use crate::tui::hit::{block_top_title_area, rect_contains, surface_pill_hover_style, LineBuilder};
 use crate::tui::theme;
 use crate::types::{ModelUsage, Record};
 
@@ -23,10 +25,53 @@ pub struct ProviderOption {
     pub cost_usd: f64,
 }
 
+/// Interactive footer button targets inside the provider filter modal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ProviderFooterButton {
+    ToggleAllNone,
+    Close,
+}
+
+/// Pointer actions inside the provider filter modal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MouseAction {
+    HoverRow(Option<usize>),
+    HoverFooter(Option<ProviderFooterButton>),
+    HoverClose(bool),
+    ToggleRow(usize),
+    ToggleAllNone,
+    ScrollUp,
+    ScrollDown,
+    Close,
+}
+
 /// Interactive cursor state for the provider filter modal.
 #[derive(Debug, Clone, Default)]
 pub struct ProviderFilterState {
     pub selected: usize,
+    pub scroll_offset: usize,
+    pub hovered_row: Option<usize>,
+    pub(crate) hovered_footer: Option<ProviderFooterButton>,
+    pub hovered_close: bool,
+}
+
+impl ProviderFilterState {
+    pub fn ensure_selected_visible(&mut self, visible_rows: usize) {
+        if visible_rows == 0 {
+            return;
+        }
+        if self.selected < self.scroll_offset {
+            self.scroll_offset = self.selected;
+        } else if self.selected >= self.scroll_offset.saturating_add(visible_rows) {
+            self.scroll_offset = self.selected.saturating_add(1).saturating_sub(visible_rows);
+        }
+    }
+
+    pub fn clear_hover(&mut self) {
+        self.hovered_row = None;
+        self.hovered_footer = None;
+        self.hovered_close = false;
+    }
 }
 
 /// Build the sorted list of distinct providers discovered in `records`.
@@ -98,17 +143,17 @@ pub fn build_provider_options_with_history(
     options
 }
 
-/// Render the centered Providers Filter modal overlay.
-#[allow(clippy::too_many_lines)]
-pub fn render(frame: &mut Frame, app: &App) {
-    let area = frame.area();
-    let options = app.provider_options();
-    let total = options.len();
-    let enabled_count = options
-        .iter()
-        .filter(|opt| app.provider_enabled(&opt.id))
-        .count();
+#[derive(Debug, Clone, Copy)]
+struct ProviderModalLayout {
+    popup: Rect,
+    inner: Rect,
+    body: Rect,
+    footer: Rect,
+    scroll_offset: usize,
+    visible_rows: usize,
+}
 
+fn modal_layout(area: Rect, total: usize, state: &ProviderFilterState) -> ProviderModalLayout {
     let desired_height = u16::try_from(total.clamp(1, 16) + 6).unwrap_or(22);
     let popup_width = area.width.min(68).max(area.width.min(36));
     let popup_height = area.height.min(desired_height);
@@ -120,6 +165,85 @@ pub fn render(frame: &mut Frame, app: &App) {
                 .flex(Flex::Center)
                 .areas::<1>(area)[0],
         );
+
+    let inner = Rect::new(
+        popup_area.x.saturating_add(1),
+        popup_area.y.saturating_add(1),
+        popup_area.width.saturating_sub(2),
+        popup_area.height.saturating_sub(2),
+    );
+    let chunks = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Min(1),
+        Constraint::Length(1),
+    ])
+    .split(inner);
+
+    let visible_rows = usize::from(chunks[1].height);
+    let max_scroll = total.saturating_sub(visible_rows);
+    let scroll_offset = state.scroll_offset.min(max_scroll);
+
+    ProviderModalLayout {
+        popup: popup_area,
+        inner,
+        body: chunks[1],
+        footer: chunks[2],
+        scroll_offset,
+        visible_rows,
+    }
+}
+
+/// Number of visible provider rows in the modal body for `area` and `total` options.
+#[must_use]
+pub(crate) fn visible_rows_capacity(area: Rect, total: usize) -> usize {
+    modal_layout(area, total, &ProviderFilterState::default()).visible_rows
+}
+
+fn build_close_control() -> LineBuilder<()> {
+    let base = Style::default().fg(theme::dim()).bg(theme::surface());
+    let hover = surface_pill_hover_style(base);
+    let mut b = LineBuilder::new();
+    b.push_raw(" ", base);
+    b.push_action("[×]", base, hover, ());
+    b.push_raw(" ", base);
+    b
+}
+
+fn build_footer_line() -> LineBuilder<ProviderFooterButton> {
+    let key = theme::status_key();
+    let desc = theme::status_bar();
+    let hover = surface_pill_hover_style(key);
+    let mut b = LineBuilder::new();
+    b.push_raw(" ", desc);
+    b.push_raw("j/k", key);
+    b.push_raw(" move  ", desc);
+    b.push_raw("Space/Enter", key);
+    b.push_raw(" toggle  ", desc);
+    b.push_action(
+        "a all/none",
+        key,
+        hover,
+        ProviderFooterButton::ToggleAllNone,
+    );
+    b.push_raw("  ", desc);
+    b.push_action("p/Esc close", key, hover, ProviderFooterButton::Close);
+    b
+}
+
+/// Render the centered Providers Filter modal overlay.
+#[allow(clippy::too_many_lines)]
+pub fn render(frame: &mut Frame, app: &App) {
+    let area = frame.area();
+    let options = app.provider_options();
+    let total = options.len();
+    let enabled_count = options
+        .iter()
+        .filter(|opt| app.provider_enabled(&opt.id))
+        .count();
+
+    let state = &app.provider_filter_state;
+    let layout = modal_layout(area, total, state);
+    let popup_area = layout.popup;
 
     frame.render_widget(Clear, popup_area);
 
@@ -135,40 +259,34 @@ pub fn render(frame: &mut Frame, app: &App) {
         theme::accent()
     };
 
-    let inner_height_est = usize::from(popup_height.saturating_sub(2));
-    let visible_rows_est = inner_height_est.saturating_sub(2);
-    let selected = app
-        .provider_filter_state
-        .selected
-        .min(options.len().saturating_sub(1));
-    let scroll_offset = if visible_rows_est > 0 && selected >= visible_rows_est {
-        selected + 1 - visible_rows_est
-    } else {
-        0
-    };
+    let selected = state.selected.min(options.len().saturating_sub(1));
+    let scroll_offset = layout.scroll_offset;
 
+    let mut title_spans = vec![Span::styled(
+        title,
+        Style::default()
+            .fg(theme::cyan())
+            .bg(theme::surface())
+            .add_modifier(Modifier::BOLD),
+    )];
+    if layout.visible_rows > 0 && total > layout.visible_rows {
+        let first = scroll_offset + 1;
+        let last = (scroll_offset + layout.visible_rows).min(total);
+        title_spans.push(Span::styled(
+            format!("({first}–{last}/{total}) "),
+            Style::default().fg(theme::dim()).bg(theme::surface()),
+        ));
+    }
+
+    let close_hovered = state.hovered_close.then_some(());
     let mut block = Block::default()
-        .title(Span::styled(
-            title,
-            Style::default()
-                .fg(theme::cyan())
-                .bg(theme::surface())
-                .add_modifier(Modifier::BOLD),
-        ))
+        .title(Line::from(title_spans))
         .borders(Borders::ALL)
         .border_style(Style::default().fg(border_color).bg(theme::surface()))
         .style(theme::card());
-
-    if visible_rows_est > 0 && total > visible_rows_est {
-        let first = scroll_offset + 1;
-        let last = (scroll_offset + visible_rows_est).min(total);
-        block = block.title(
-            Line::from(Span::styled(
-                format!(" {first}–{last}/{total} "),
-                Style::default().fg(theme::dim()).bg(theme::surface()),
-            ))
-            .right_aligned(),
-        );
+    if popup_area.width >= 20 {
+        block = block
+            .title_top(build_close_control().into_line(close_hovered.as_ref(), Alignment::Right));
     }
 
     let inner = block.inner(popup_area);
@@ -226,6 +344,7 @@ pub fn render(frame: &mut Frame, app: &App) {
             .take(visible_rows)
         {
             let is_selected = idx == selected;
+            let is_hovered = !is_selected && state.hovered_row == Some(idx);
             let is_enabled = app.provider_enabled(&opt.id);
             let checkbox = if is_enabled { "[x]" } else { "[ ]" };
             let name = truncate_label(&opt.display_name, name_width);
@@ -241,6 +360,8 @@ pub fn render(frame: &mut Frame, app: &App) {
 
             let bg = if is_selected {
                 theme::accent_dim()
+            } else if is_hovered {
+                theme::surface_hover()
             } else {
                 theme::surface()
             };
@@ -257,12 +378,14 @@ pub fn render(frame: &mut Frame, app: &App) {
             };
             let text_fg = if is_selected {
                 theme::selection_fg()
+            } else if is_hovered {
+                theme::fg_bright()
             } else if is_enabled {
                 theme::fg()
             } else {
                 theme::dim()
             };
-            let base = if is_selected {
+            let base = if is_selected || is_hovered {
                 Style::default()
                     .fg(text_fg)
                     .bg(bg)
@@ -290,18 +413,70 @@ pub fn render(frame: &mut Frame, app: &App) {
         frame.render_widget(Paragraph::new(lines), chunks[1]);
     }
 
-    // Footer keybinding hints
-    let footer = Line::from(vec![
-        Span::styled(" j/k", theme::status_key()),
-        Span::styled(" move  ", theme::status_bar()),
-        Span::styled("Space/Enter", theme::status_key()),
-        Span::styled(" toggle  ", theme::status_bar()),
-        Span::styled("a", theme::status_key()),
-        Span::styled(" all/none  ", theme::status_bar()),
-        Span::styled("p/Esc", theme::status_key()),
-        Span::styled(" close", theme::status_bar()),
-    ]);
+    let footer = build_footer_line().into_line(state.hovered_footer.as_ref(), Alignment::Left);
     frame.render_widget(Paragraph::new(footer), chunks[2]);
+}
+
+/// Translate a pointer event into a provider filter modal action.
+#[must_use]
+pub(crate) fn mouse_action(area: Rect, app: &App, event: MouseEvent) -> Option<MouseAction> {
+    let options = app.provider_options();
+    let total = options.len();
+    let layout = modal_layout(area, total, &app.provider_filter_state);
+
+    if layout.popup.width >= 20
+        && event.row == layout.popup.y
+        && build_close_control()
+            .hit_at(
+                block_top_title_area(layout.popup),
+                Alignment::Right,
+                event.column,
+                event.row,
+            )
+            .is_some()
+    {
+        return match event.kind {
+            MouseEventKind::Moved => Some(MouseAction::HoverClose(true)),
+            MouseEventKind::Down(MouseButton::Left) => Some(MouseAction::Close),
+            _ => None,
+        };
+    }
+
+    if layout.inner.height >= 3 && layout.inner.width >= 20 {
+        if let Some(btn) =
+            build_footer_line().hit_at(layout.footer, Alignment::Left, event.column, event.row)
+        {
+            return match event.kind {
+                MouseEventKind::Moved => Some(MouseAction::HoverFooter(Some(btn))),
+                MouseEventKind::Down(MouseButton::Left) => Some(match btn {
+                    ProviderFooterButton::ToggleAllNone => MouseAction::ToggleAllNone,
+                    ProviderFooterButton::Close => MouseAction::Close,
+                }),
+                _ => None,
+            };
+        }
+
+        if rect_contains(layout.body, event.column, event.row) {
+            let rel_row = usize::from(event.row.saturating_sub(layout.body.y));
+            let row_idx = layout.scroll_offset.saturating_add(rel_row);
+            return match event.kind {
+                MouseEventKind::Moved => {
+                    Some(MouseAction::HoverRow((row_idx < total).then_some(row_idx)))
+                }
+                MouseEventKind::Down(MouseButton::Left) if row_idx < total => {
+                    Some(MouseAction::ToggleRow(row_idx))
+                }
+                MouseEventKind::ScrollUp => Some(MouseAction::ScrollUp),
+                MouseEventKind::ScrollDown => Some(MouseAction::ScrollDown),
+                _ => None,
+            };
+        }
+    }
+
+    match event.kind {
+        MouseEventKind::Moved => Some(MouseAction::HoverRow(None)),
+        _ => None,
+    }
 }
 
 fn truncate_label(s: &str, max_chars: usize) -> String {
@@ -322,6 +497,7 @@ mod tests {
     use std::collections::BTreeSet;
 
     use chrono::Utc;
+    use crossterm::event::KeyModifiers;
     use ratatui::backend::TestBackend;
     use ratatui::Terminal;
 
@@ -437,10 +613,91 @@ mod tests {
         assert!(rendered.contains("1–18/20"), "{rendered}");
 
         app.provider_filter_state.selected = 19;
+        app.provider_filter_state
+            .ensure_selected_visible(visible_rows_capacity(Rect::new(0, 0, 100, 32), 20));
         terminal
             .draw(|frame| dashboard::render(frame, &app))
             .expect("render scrolled provider modal");
         let scrolled = buffer_text(&terminal);
         assert!(scrolled.contains("3–20/20"), "{scrolled}");
+    }
+
+    #[test]
+    fn provider_filter_mouse_clicks_rows_footer_and_close_with_hover() {
+        let _guard = theme::TEST_THEME_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut app = App::new_sample(&Config::default(), Scope::Today);
+        app.show_provider_filter = true;
+        let area = Rect::new(0, 0, 100, 30);
+        let layout = modal_layout(
+            area,
+            app.provider_options().len(),
+            &app.provider_filter_state,
+        );
+
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        terminal.draw(|f| render(f, &app)).unwrap();
+        let buf = terminal.backend().buffer();
+        let top_row: String = (0..100)
+            .map(|x| buf[(x, layout.popup.y)].symbol())
+            .collect();
+        let footer_row: String = (0..100)
+            .map(|x| buf[(x, layout.footer.y)].symbol())
+            .collect();
+
+        let close_x =
+            u16::try_from(top_row[..top_row.find("[×]").unwrap()].chars().count()).unwrap() + 1;
+        let all_x = u16::try_from(
+            footer_row[..footer_row.find("a all/none").unwrap()]
+                .chars()
+                .count(),
+        )
+        .unwrap()
+            + 1;
+        let done_x = u16::try_from(
+            footer_row[..footer_row.find("p/Esc close").unwrap()]
+                .chars()
+                .count(),
+        )
+        .unwrap()
+            + 1;
+
+        let mv = |x, y| MouseEvent {
+            kind: MouseEventKind::Moved,
+            column: x,
+            row: y,
+            modifiers: KeyModifiers::NONE,
+        };
+        let clk = |x, y| MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: x,
+            row: y,
+            modifiers: KeyModifiers::NONE,
+        };
+        assert_eq!(
+            mouse_action(area, &app, mv(close_x, layout.popup.y)),
+            Some(MouseAction::HoverClose(true))
+        );
+        assert_eq!(
+            mouse_action(area, &app, clk(close_x, layout.popup.y)),
+            Some(MouseAction::Close)
+        );
+        assert_eq!(
+            mouse_action(area, &app, clk(all_x, layout.footer.y)),
+            Some(MouseAction::ToggleAllNone)
+        );
+        assert_eq!(
+            mouse_action(area, &app, clk(done_x, layout.footer.y)),
+            Some(MouseAction::Close)
+        );
+        assert_eq!(
+            mouse_action(area, &app, mv(layout.body.x + 3, layout.body.y)),
+            Some(MouseAction::HoverRow(Some(0)))
+        );
+        assert_eq!(
+            mouse_action(area, &app, clk(layout.body.x + 3, layout.body.y)),
+            Some(MouseAction::ToggleRow(0))
+        );
     }
 }

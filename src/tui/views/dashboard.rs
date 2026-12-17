@@ -10,7 +10,7 @@ use crate::tui::widgets::{
     activity_profile,
     bento::{self, BentoClick, BentoTileId, BreakdownMode, InlineProfileMode},
     budget_bar, header, heatmap, spike_chart, status_bar, summary_cards,
-    usage_table::{self, TableTab},
+    usage_table::{self, SortColumn, TableTab},
 };
 
 const BENTO_SIDEBAR_MIN_WIDTH: u16 = 110;
@@ -61,14 +61,26 @@ impl BentoLayoutHints {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum FullscreenMouseAction {
+    Heatmap(heatmap::HeatmapClick),
+    Spike(spike_chart::SpikeClick),
+    Profile(activity_profile::ActivityProfileClick),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum MouseAction {
+    Header(header::HeaderAction),
+    OpenBudgetSettings,
     SelectScope(crate::tui::app::Scope),
+    TableBack,
     SwitchTableTab(TableTab),
-    ClickTableHeader,
+    SortColumn(SortColumn),
     SelectRow(usize),
     ScrollUp,
     ScrollDown,
     Bento(BentoClick),
+    StatusBar(status_bar::StatusBarAction),
+    Fullscreen(FullscreenMouseAction),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -114,40 +126,62 @@ pub fn render(frame: &mut Frame, app: &App) {
         .split(area);
         header::render(frame, layout[0], app);
         match app.fullscreen {
-            FullscreenView::Heatmap => heatmap::render_in(
-                frame,
-                layout[1],
-                &app.heatmap_data,
-                crate::timestamp::today_in(app.config.timezone),
-                app.heatmap_selected_date,
-                app.config.no_cost,
-            ),
+            FullscreenView::Heatmap => {
+                let hovered = match app.hovered {
+                    Some(HoverTarget::FullscreenHeatmap(h)) => Some(h),
+                    _ => None,
+                };
+                heatmap::render_interactive(
+                    frame,
+                    layout[1],
+                    &app.heatmap_data,
+                    crate::timestamp::today_in(app.config.timezone),
+                    app.heatmap_selected_date,
+                    app.config.no_cost,
+                    hovered,
+                );
+            }
             FullscreenView::SpikeChart => {
-                spike_chart::render_in(
+                let hovered = match app.hovered {
+                    Some(HoverTarget::FullscreenSpike(s)) => Some(s),
+                    _ => None,
+                };
+                let selected_date = app
+                    .custom_range
+                    .as_ref()
+                    .filter(|r| !r.all_time && r.since == r.until)
+                    .map(|r| r.since);
+                spike_chart::render_interactive(
                     frame,
                     layout[1],
                     app.spike_data.as_ref(),
+                    &app.bento,
+                    app.spike_view_mode,
                     app.config.timezone,
+                    app.config.no_cost,
+                    selected_date,
+                    hovered,
                 );
             }
             FullscreenView::ActivityProfile => {
-                activity_profile::render(
+                let hovered = match app.hovered {
+                    Some(HoverTarget::FullscreenProfile(p)) => Some(p),
+                    _ => None,
+                };
+                activity_profile::render_interactive(
                     frame,
                     layout[1],
                     app.activity_profile.as_ref(),
                     app.config.no_cost,
+                    app.api_filter.as_deref(),
+                    hovered,
                 );
             }
             FullscreenView::None => {}
         }
         status_bar::render(frame, layout[2], app);
 
-        if app.show_help {
-            help::render(frame);
-        }
-        if app.show_settings {
-            settings::render(frame, app);
-        }
+        render_modals(frame, app);
         return;
     }
 
@@ -170,7 +204,8 @@ pub fn render(frame: &mut Frame, app: &App) {
 
     // Live budget progress gauge strip (if configured and terminal height permits)
     if let (Some(bar_area), Some(budget)) = (layout.budget_bar, active_budget) {
-        budget_bar::render(frame, bar_area, budget);
+        let bar_hovered = matches!(app.hovered, Some(HoverTarget::BudgetBar));
+        budget_bar::render_interactive(frame, bar_area, budget, bar_hovered);
     }
 
     // Usage table
@@ -182,7 +217,10 @@ pub fn render(frame: &mut Frame, app: &App) {
     // Status bar
     status_bar::render(frame, layout.status_bar, app);
 
-    // Overlays (rendered on top of everything)
+    render_modals(frame, app);
+}
+
+fn render_modals(frame: &mut Frame, app: &App) {
     if app.show_provider_filter {
         provider_filter::render(frame, app);
     }
@@ -190,7 +228,7 @@ pub fn render(frame: &mut Frame, app: &App) {
         date_range::render(frame, app);
     }
     if app.show_help {
-        help::render(frame);
+        help::render_with_hover(frame, app.help_close_hovered);
     }
     if app.show_settings {
         settings::render(frame, app);
@@ -211,6 +249,7 @@ const fn summary_card_height(terminal_height: u16, has_visible_cards: bool) -> u
 }
 
 fn render_bento_tiles(frame: &mut Frame, layout: &DashboardLayout, app: &App) {
+    let inline_profile_visible = layout.bento_profile.is_some();
     if let Some(tile_area) = layout.bento_cache_mix {
         let hovered = matches!(app.hovered, Some(HoverTarget::Tile(BentoTileId::CacheMix)));
         bento::render_cache_mix(frame, tile_area, app, hovered);
@@ -235,7 +274,13 @@ fn render_bento_tiles(frame: &mut Frame, layout: &DashboardLayout, app: &App) {
             app.hovered,
             Some(HoverTarget::Tile(BentoTileId::BottomRight))
         );
-        bento::render_bottom_right(frame, tile_area, app, hovered);
+        bento::render_bottom_right_with_options(
+            frame,
+            tile_area,
+            app,
+            hovered,
+            inline_profile_visible,
+        );
     }
     if let Some(tile_area) = layout.bento_profile {
         let hovered = matches!(app.hovered, Some(HoverTarget::Tile(BentoTileId::Profile)));
@@ -691,64 +736,116 @@ fn materialize_narrow_bands(body: Rect, bands: &[(NarrowBandKind, u16)]) -> Body
     split
 }
 
-/// Translate a raw mouse event into a dashboard action.
+fn fullscreen_mouse_action(area: Rect, app: &App, event: MouseEvent) -> Option<MouseAction> {
+    if !matches!(event.kind, MouseEventKind::Down(MouseButton::Left)) {
+        return None;
+    }
+    let [hdr, content, status] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Min(1),
+        Constraint::Length(1),
+    ])
+    .areas(area);
+
+    if let Some(act) = header::hit_test(hdr, app, event.column, event.row) {
+        return Some(MouseAction::Header(act));
+    }
+    if let Some(act) = status_bar::hit_test(status, app, event.column, event.row) {
+        return Some(MouseAction::StatusBar(act));
+    }
+    let today = crate::timestamp::today_in(app.config.timezone);
+    match app.fullscreen {
+        FullscreenView::Heatmap => heatmap::hit_test(
+            content,
+            &app.heatmap_data,
+            today,
+            app.heatmap_selected_date,
+            app.config.no_cost,
+            event.column,
+            event.row,
+        )
+        .map(FullscreenMouseAction::Heatmap)
+        .map(MouseAction::Fullscreen),
+        FullscreenView::SpikeChart => spike_chart::hit_test(
+            content,
+            &app.bento,
+            app.spike_view_mode,
+            event.column,
+            event.row,
+        )
+        .map(FullscreenMouseAction::Spike)
+        .map(MouseAction::Fullscreen),
+        FullscreenView::ActivityProfile => activity_profile::hit_test(
+            content,
+            app.activity_profile.as_ref(),
+            event.column,
+            event.row,
+        )
+        .map(FullscreenMouseAction::Profile)
+        .map(MouseAction::Fullscreen),
+        FullscreenView::None => None,
+    }
+}
+
+fn fullscreen_hover_target(area: Rect, app: &App, event: MouseEvent) -> Option<HoverTarget> {
+    let [hdr, content, status] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Min(1),
+        Constraint::Length(1),
+    ])
+    .areas(area);
+
+    if let Some(act) = header::hover_at(hdr, app, event.column, event.row) {
+        return Some(HoverTarget::Header(act));
+    }
+    if let Some(act) = status_bar::hover_at(status, app, event.column, event.row) {
+        return Some(HoverTarget::StatusItem(act));
+    }
+    let today = crate::timestamp::today_in(app.config.timezone);
+    match app.fullscreen {
+        FullscreenView::Heatmap => heatmap::hover_at(
+            content,
+            &app.heatmap_data,
+            today,
+            app.heatmap_selected_date,
+            app.config.no_cost,
+            event.column,
+            event.row,
+        )
+        .map(HoverTarget::FullscreenHeatmap),
+        FullscreenView::SpikeChart => spike_chart::hover_at(
+            content,
+            app.spike_data.as_ref(),
+            &app.bento,
+            app.spike_view_mode,
+            event.column,
+            event.row,
+        )
+        .map(HoverTarget::FullscreenSpike),
+        FullscreenView::ActivityProfile => activity_profile::hover_at(
+            content,
+            app.activity_profile.as_ref(),
+            event.column,
+            event.row,
+        )
+        .map(HoverTarget::FullscreenProfile),
+        FullscreenView::None => None,
+    }
+}
+
+/// Translate a raw mouse event into a dashboard or fullscreen action.
 #[must_use]
 pub(crate) fn mouse_action(area: Rect, app: &App, event: MouseEvent) -> Option<MouseAction> {
     if app.fullscreen != FullscreenView::None {
-        return None;
+        return fullscreen_mouse_action(area, app, event);
     }
     let layout = dashboard_layout_for_app(area, app);
     let profile_tab = can_fit_inline_profile(area, app);
 
     match event.kind {
-        MouseEventKind::Down(MouseButton::Left) => layout
-            .summary_cards
-            .and_then(|cards| {
-                summary_cards::scope_at(cards, app.card_visibility, event.column, event.row)
-            })
-            .map(MouseAction::SelectScope)
-            .or_else(|| {
-                usage_table::view_tab_at(
-                    layout.usage_table,
-                    app,
-                    event.column,
-                    event.row,
-                    profile_tab,
-                )
-                .map(MouseAction::SwitchTableTab)
-            })
-            .or_else(|| {
-                usage_table::is_header_at(layout.usage_table, app, event.column, event.row)
-                    .then_some(MouseAction::ClickTableHeader)
-            })
-            .or_else(|| {
-                usage_table::data_row_at(layout.usage_table, app, event.column, event.row)
-                    .map(MouseAction::SelectRow)
-            })
-            .or_else(|| {
-                layout
-                    .bento_breakdown
-                    .and_then(|rect| bento::breakdown_hit(rect, app, event.column, event.row))
-                    .map(MouseAction::Bento)
-            })
-            .or_else(|| {
-                layout
-                    .bento_velocity
-                    .and_then(|rect| bento::velocity_hit(rect, app, event.column, event.row))
-                    .map(MouseAction::Bento)
-            })
-            .or_else(|| {
-                layout
-                    .bento_bottom_right
-                    .and_then(|rect| bento::bottom_right_hit(rect, app, event.column, event.row))
-                    .map(MouseAction::Bento)
-            })
-            .or_else(|| {
-                layout
-                    .bento_profile
-                    .and_then(|rect| bento::profile_hit(rect, event.column, event.row))
-                    .map(MouseAction::Bento)
-            }),
+        MouseEventKind::Down(MouseButton::Left) => {
+            dashboard_left_click(&layout, app, profile_tab, event.column, event.row)
+        }
         MouseEventKind::ScrollUp if contains(layout.usage_table, event.column, event.row) => {
             Some(MouseAction::ScrollUp)
         }
@@ -759,18 +856,115 @@ pub(crate) fn mouse_action(area: Rect, app: &App, event: MouseEvent) -> Option<M
     }
 }
 
+fn dashboard_left_click(
+    layout: &DashboardLayout,
+    app: &App,
+    profile_tab: bool,
+    col: u16,
+    row: u16,
+) -> Option<MouseAction> {
+    let inline_profile_visible = layout.bento_profile.is_some();
+    header::hit_test(layout.header, app, col, row)
+        .map(MouseAction::Header)
+        .or_else(|| {
+            layout
+                .summary_cards
+                .and_then(|cards| summary_cards::scope_at(cards, app.card_visibility, col, row))
+                .map(MouseAction::SelectScope)
+        })
+        .or_else(|| {
+            layout
+                .budget_bar
+                .filter(|bar| budget_bar::hit_test(*bar, col, row))
+                .map(|_| MouseAction::OpenBudgetSettings)
+        })
+        .or_else(|| {
+            usage_table::back_hit(layout.usage_table, app, col, row)
+                .then_some(MouseAction::TableBack)
+        })
+        .or_else(|| {
+            usage_table::view_tab_at(layout.usage_table, app, col, row, profile_tab)
+                .map(MouseAction::SwitchTableTab)
+        })
+        .or_else(|| {
+            usage_table::column_at(layout.usage_table, app, col, row).map(MouseAction::SortColumn)
+        })
+        .or_else(|| {
+            usage_table::data_row_at(layout.usage_table, app, col, row).map(MouseAction::SelectRow)
+        })
+        .or_else(|| {
+            layout
+                .bento_breakdown
+                .and_then(|rect| bento::breakdown_hit(rect, app, col, row))
+                .map(MouseAction::Bento)
+        })
+        .or_else(|| {
+            layout
+                .bento_pace
+                .and_then(|rect| bento::pace_hit(rect, app, col, row))
+                .map(MouseAction::Bento)
+        })
+        .or_else(|| {
+            layout
+                .bento_velocity
+                .and_then(|rect| bento::velocity_hit(rect, app, col, row))
+                .map(MouseAction::Bento)
+        })
+        .or_else(|| {
+            layout
+                .bento_bottom_right
+                .and_then(|rect| {
+                    bento::bottom_right_hit_with_options(
+                        rect,
+                        app,
+                        col,
+                        row,
+                        inline_profile_visible,
+                    )
+                })
+                .map(MouseAction::Bento)
+        })
+        .or_else(|| {
+            layout
+                .bento_profile
+                .and_then(|rect| bento::profile_hit_at(rect, app, col, row))
+                .map(MouseAction::Bento)
+        })
+        .or_else(|| {
+            status_bar::hit_test(layout.status_bar, app, col, row).map(MouseAction::StatusBar)
+        })
+}
+
 /// Resolve pointer movement to a rendered interactive region.
 #[must_use]
 pub(crate) fn hover_target(area: Rect, app: &App, event: MouseEvent) -> Option<HoverTarget> {
+    if app.fullscreen != FullscreenView::None {
+        return fullscreen_hover_target(area, app, event);
+    }
     let layout = dashboard_layout_for_app(area, app);
     let profile_tab = can_fit_inline_profile(area, app);
+    let inline_profile_visible = layout.bento_profile.is_some();
 
-    layout
-        .summary_cards
-        .and_then(|cards| {
-            summary_cards::scope_at(cards, app.card_visibility, event.column, event.row)
+    header::hover_at(layout.header, app, event.column, event.row)
+        .map(HoverTarget::Header)
+        .or_else(|| {
+            layout
+                .summary_cards
+                .and_then(|cards| {
+                    summary_cards::scope_at(cards, app.card_visibility, event.column, event.row)
+                })
+                .map(HoverTarget::Card)
         })
-        .map(HoverTarget::Card)
+        .or_else(|| {
+            layout
+                .budget_bar
+                .filter(|bar| budget_bar::hit_test(*bar, event.column, event.row))
+                .map(|_| HoverTarget::BudgetBar)
+        })
+        .or_else(|| {
+            usage_table::back_hit(layout.usage_table, app, event.column, event.row)
+                .then_some(HoverTarget::TableBack)
+        })
         .or_else(|| {
             usage_table::view_tab_at(
                 layout.usage_table,
@@ -782,22 +976,53 @@ pub(crate) fn hover_target(area: Rect, app: &App, event: MouseEvent) -> Option<H
             .map(HoverTarget::TableTab)
         })
         .or_else(|| {
+            usage_table::column_at(layout.usage_table, app, event.column, event.row)
+                .map(HoverTarget::TableColumn)
+        })
+        .or_else(|| {
             usage_table::row_at(layout.usage_table, app, event.column, event.row)
                 .map(HoverTarget::TableRow)
         })
         .or_else(|| {
-            let tiles = [
-                (layout.bento_cache_mix, BentoTileId::CacheMix),
-                (layout.bento_breakdown, BentoTileId::Breakdown),
-                (layout.bento_pace, BentoTileId::PaceForecast),
-                (layout.bento_velocity, BentoTileId::Velocity),
-                (layout.bento_bottom_right, BentoTileId::BottomRight),
-                (layout.bento_profile, BentoTileId::Profile),
-            ];
-            tiles.into_iter().find_map(|(rect, id)| {
-                rect.filter(|r| contains(*r, event.column, event.row))
-                    .map(|_| HoverTarget::Tile(id))
+            layout
+                .bento_breakdown
+                .and_then(|rect| bento::breakdown_hover(rect, app, event.column, event.row))
+        })
+        .or_else(|| {
+            layout
+                .bento_pace
+                .and_then(|rect| bento::pace_hover(rect, app, event.column, event.row))
+        })
+        .or_else(|| {
+            layout
+                .bento_velocity
+                .and_then(|rect| bento::velocity_hover(rect, app, event.column, event.row))
+        })
+        .or_else(|| {
+            layout.bento_bottom_right.and_then(|rect| {
+                bento::bottom_right_hover_with_options(
+                    rect,
+                    app,
+                    event.column,
+                    event.row,
+                    inline_profile_visible,
+                )
             })
+        })
+        .or_else(|| {
+            layout
+                .bento_profile
+                .and_then(|rect| bento::profile_hover_at(rect, app, event.column, event.row))
+        })
+        .or_else(|| {
+            layout
+                .bento_cache_mix
+                .filter(|r| contains(*r, event.column, event.row))
+                .map(|_| HoverTarget::Tile(BentoTileId::CacheMix))
+        })
+        .or_else(|| {
+            status_bar::hover_at(layout.status_bar, app, event.column, event.row)
+                .map(HoverTarget::StatusItem)
         })
 }
 
@@ -913,7 +1138,7 @@ mod tests {
             app.card_visibility.toggle(scope);
         }
         // Cards reclaimed rows 1..=7 for the usage table: row 1 is the table border (None),
-        // and row 2 is now the table header (ClickTableHeader), never SelectScope.
+        // and row 2 is now the table header (SortColumn), never SelectScope.
         assert_eq!(
             mouse_action(
                 area,
@@ -928,7 +1153,7 @@ mod tests {
                 &app,
                 mouse(MouseEventKind::Down(MouseButton::Left), 5, 2)
             ),
-            Some(MouseAction::ClickTableHeader)
+            Some(MouseAction::SortColumn(super::SortColumn::Name))
         );
     }
 
@@ -947,7 +1172,7 @@ mod tests {
                 &app,
                 mouse(MouseEventKind::Down(MouseButton::Left), 10, 9),
             ),
-            Some(MouseAction::ClickTableHeader)
+            Some(MouseAction::SortColumn(super::SortColumn::Name))
         );
         // Border click does nothing.
         assert_eq!(
@@ -1231,7 +1456,7 @@ mod tests {
             mouse_action(
                 area,
                 &app,
-                mouse(MouseEventKind::Down(MouseButton::Left), br.x + 15, br.y)
+                mouse(MouseEventKind::Down(MouseButton::Left), br.x + 19, br.y)
             ),
             Some(MouseAction::Bento(super::BentoClick::SetBottomRightMode(
                 crate::tui::widgets::bento::BottomRightMode::Heatmap

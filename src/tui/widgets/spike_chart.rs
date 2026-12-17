@@ -1,18 +1,46 @@
 use std::collections::BTreeMap;
 
-use chrono::{DateTime, Duration, Utc};
-use ratatui::layout::Rect;
-use ratatui::style::Style;
-use ratatui::text::{Line, Span};
+use chrono::{DateTime, Duration, NaiveDate, Utc};
+use ratatui::layout::{Alignment, Rect};
+use ratatui::style::{Modifier, Style};
+use ratatui::text::Span;
 use ratatui::widgets::{Block, Borders, Paragraph};
 use ratatui::Frame;
 
+use super::bento::BentoData;
+use super::{
+    build_fullscreen_controls, provider_name, render_vertical_bars_colored, vertical_bar_slot_at,
+    FullscreenControl,
+};
 use crate::config::TimezoneMode;
-use crate::display;
-use crate::render::format_tokens_short;
+use crate::render::{format_cost, format_tokens_short};
 use crate::timestamp;
+use crate::tui::app::FullscreenView;
+use crate::tui::hit::{block_top_title_area, default_hover_style, rect_contains, LineBuilder};
 use crate::tui::theme;
 use crate::types::Record;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum SpikeViewMode {
+    #[default]
+    Spikes5m,
+    HourlyToday,
+    Daily14d,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SpikeClick {
+    Control(FullscreenControl),
+    SetMode(SpikeViewMode),
+    SelectDate(NaiveDate),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SpikeHover {
+    Control(FullscreenControl),
+    Mode(SpikeViewMode),
+    Bucket(usize),
+}
 
 /// One token-usage bucket in the spike chart.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -109,13 +137,48 @@ pub fn build_spike_data(
     }
 }
 
-fn provider_name(record: &Record) -> String {
-    let provider = display::infer_api_provider(record.model.as_deref().unwrap_or(""));
-    if provider.is_empty() {
-        "Other".to_string()
+fn build_mode_tabs(mode: SpikeViewMode, width: u16) -> LineBuilder<SpikeViewMode> {
+    let mut b = LineBuilder::new();
+    let dim = theme::text_dim();
+    let active_style = Style::default()
+        .fg(theme::accent())
+        .bg(theme::bg())
+        .add_modifier(Modifier::BOLD);
+    let hover = |base: Style| default_hover_style(base);
+    let tab_style = |m: SpikeViewMode| if mode == m { active_style } else { dim };
+
+    b.push_raw(" ", dim);
+    if width >= 54 {
+        b.push_action(
+            "5m Spikes",
+            tab_style(SpikeViewMode::Spikes5m),
+            hover(tab_style(SpikeViewMode::Spikes5m)),
+            SpikeViewMode::Spikes5m,
+        );
+        b.push_raw(" │ ", dim);
+        b.push_action(
+            "1h Today",
+            tab_style(SpikeViewMode::HourlyToday),
+            hover(tab_style(SpikeViewMode::HourlyToday)),
+            SpikeViewMode::HourlyToday,
+        );
+        b.push_raw(" │ ", dim);
+        b.push_action(
+            "14d Trend",
+            tab_style(SpikeViewMode::Daily14d),
+            hover(tab_style(SpikeViewMode::Daily14d)),
+            SpikeViewMode::Daily14d,
+        );
     } else {
-        provider.to_string()
+        let label = match mode {
+            SpikeViewMode::Spikes5m => "Token spikes · 5m buckets",
+            SpikeViewMode::HourlyToday => "Today hourly",
+            SpikeViewMode::Daily14d => "14d Trend",
+        };
+        b.push_raw(label, theme::header());
     }
+    b.push_raw(" ", dim);
+    b
 }
 
 /// Render recent token volume as provider-coloured spikes (UTC footer).
@@ -138,6 +201,68 @@ pub fn render_in(frame: &mut Frame, area: Rect, series: Option<&SpikeSeries>, tz
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
+    render_5m_spikes_body(frame, inner, series, tz, None);
+}
+
+/// Render the fullscreen Velocity / Token Spikes view with mode switcher, unified bars, and hover.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_interactive(
+    frame: &mut Frame,
+    area: Rect,
+    series: Option<&SpikeSeries>,
+    bento: &BentoData,
+    mode: SpikeViewMode,
+    tz: TimezoneMode,
+    no_cost: bool,
+    selected_date: Option<NaiveDate>,
+    hovered: Option<SpikeHover>,
+) {
+    let hovered_ctrl = match hovered {
+        Some(SpikeHover::Control(c)) => Some(c),
+        _ => None,
+    };
+    let hovered_mode = match hovered {
+        Some(SpikeHover::Mode(m)) => Some(m),
+        _ => None,
+    };
+    let hovered_bucket = match hovered {
+        Some(SpikeHover::Bucket(idx)) => Some(idx),
+        _ => None,
+    };
+
+    let tabs = build_mode_tabs(mode, area.width);
+    let controls = build_fullscreen_controls(FullscreenView::SpikeChart, area.width, 68);
+    let mut block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(theme::border())
+        .title(tabs.into_line(hovered_mode.as_ref(), Alignment::Left))
+        .style(theme::text());
+    if area.width >= 24 {
+        block = block.title_top(controls.into_line(hovered_ctrl.as_ref(), Alignment::Right));
+    }
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    match mode {
+        SpikeViewMode::Spikes5m => {
+            render_5m_spikes_body(frame, inner, series, tz, hovered_bucket);
+        }
+        SpikeViewMode::HourlyToday => {
+            render_hourly_today_body(frame, inner, bento, no_cost, hovered_bucket);
+        }
+        SpikeViewMode::Daily14d => {
+            render_daily_14d_body(frame, inner, bento, no_cost, selected_date, hovered_bucket);
+        }
+    }
+}
+
+fn render_5m_spikes_body(
+    frame: &mut Frame,
+    inner: Rect,
+    series: Option<&SpikeSeries>,
+    tz: TimezoneMode,
+    hovered_bucket: Option<usize>,
+) {
     if inner.width < 12 || inner.height < 4 {
         render_message(frame, inner, "Terminal too small for spike chart");
         return;
@@ -161,26 +286,31 @@ pub fn render_in(frame: &mut Frame, area: Rect, series: Option<&SpikeSeries>, tz
     }
 
     let chart_height = inner.height.saturating_sub(1) as usize;
-    for row in 0..chart_height {
-        let mut spans = Vec::with_capacity(visible_count);
-        for bucket in visible {
-            let tokens = bucket.total_tokens();
-            #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
-            let height =
-                ((tokens as f64 / max_tokens as f64) * chart_height as f64).ceil() as usize;
-            let filled = height > 0 && row >= chart_height.saturating_sub(height);
-            if filled {
-                spans.push(Span::styled(
-                    "█",
-                    Style::default().fg(theme::provider_color(&bucket.dominant_provider)),
-                ));
-            } else {
-                spans.push(Span::raw(" "));
-            }
-        }
+    let bar_inputs: Vec<(f64, ratatui::style::Color)> = visible
+        .iter()
+        .map(|bucket| {
+            (
+                bucket.total_tokens() as f64,
+                theme::provider_color(&bucket.dominant_provider),
+            )
+        })
+        .collect();
+    let lines = render_vertical_bars_colored(
+        &bar_inputs,
+        usize::from(inner.width),
+        chart_height,
+        None,
+        hovered_bucket,
+    );
+    for (row, line) in lines.into_iter().enumerate() {
         frame.render_widget(
-            Line::from(spans),
-            Rect::new(inner.x, inner.y + row as u16, inner.width, 1),
+            line,
+            Rect::new(
+                inner.x,
+                inner.y + u16::try_from(row).unwrap_or(0),
+                inner.width,
+                1,
+            ),
         );
     }
 
@@ -194,12 +324,26 @@ pub fn render_in(frame: &mut Frame, area: Rect, series: Option<&SpikeSeries>, tz
                 output.saturating_add(bucket.output_tokens),
             )
         });
-    let footer = format!(
+    let mut footer = format!(
         "{}  in {}  out {}  → now",
         timestamp::format_hhmm_in(visible_start, tz),
         format_tokens_short(totals.0),
         format_tokens_short(totals.1)
     );
+    if let Some(slot) = hovered_bucket {
+        if let Some(bucket) = visible.get(slot) {
+            let bucket_ts =
+                visible_start + Duration::seconds((slot as i64) * i64::from(series.bucket_seconds));
+            footer = format!(
+                "{} · {} · {} tok (in {} / out {})",
+                timestamp::format_hhmm_in(bucket_ts, tz),
+                bucket.dominant_provider,
+                format_tokens_short(bucket.total_tokens()),
+                format_tokens_short(bucket.input_tokens),
+                format_tokens_short(bucket.output_tokens),
+            );
+        }
+    }
     frame.render_widget(
         Paragraph::new(footer).style(theme::text_dim()),
         Rect::new(
@@ -209,6 +353,324 @@ pub fn render_in(frame: &mut Frame, area: Rect, series: Option<&SpikeSeries>, tz
             1,
         ),
     );
+}
+
+fn render_hourly_today_body(
+    frame: &mut Frame,
+    inner: Rect,
+    bento: &BentoData,
+    no_cost: bool,
+    hovered_bucket: Option<usize>,
+) {
+    if inner.width < 24 || inner.height < 4 {
+        render_message(frame, inner, "Terminal too small for hourly chart");
+        return;
+    }
+    let use_tokens = no_cost || !bento.today_hourly_cost.iter().any(|&c| c > 0.0);
+    let max_val = if use_tokens {
+        bento.today_hourly_tokens.iter().copied().max().unwrap_or(0) as f64
+    } else {
+        bento
+            .today_hourly_cost
+            .iter()
+            .copied()
+            .fold(0.0_f64, f64::max)
+    };
+    if max_val <= 0.0 {
+        render_message(frame, inner, "No token activity for today");
+        return;
+    }
+    let bar_inputs: Vec<(f64, ratatui::style::Color)> = (0..24)
+        .map(|h| {
+            let val = if use_tokens {
+                bento.today_hourly_tokens[h] as f64
+            } else {
+                bento.today_hourly_cost[h]
+            };
+            let color = match bento.today_hourly_dominant[h].as_deref() {
+                Some(prov) => theme::provider_color(prov),
+                None => theme::cyan(),
+            };
+            (val, color)
+        })
+        .collect();
+    let chart_h = usize::from(inner.height.saturating_sub(2)).max(1);
+    let lines = render_vertical_bars_colored(
+        &bar_inputs,
+        usize::from(inner.width),
+        chart_h,
+        None,
+        hovered_bucket,
+    );
+    for (row, line) in lines.into_iter().enumerate() {
+        frame.render_widget(
+            line,
+            Rect::new(
+                inner.x,
+                inner.y + u16::try_from(row).unwrap_or(0),
+                inner.width,
+                1,
+            ),
+        );
+    }
+
+    let axis = super::bento::axis_labels_pub(
+        usize::from(inner.width),
+        &["00h", "06h", "12h", "18h", "23h"],
+    );
+    frame.render_widget(
+        Paragraph::new(axis).style(theme::text_dim()),
+        Rect::new(inner.x, inner.y + chart_h as u16, inner.width, 1),
+    );
+    let summary = if let Some(h) = hovered_bucket.filter(|&h| h < 24) {
+        let val = if use_tokens {
+            format_tokens_short(bento.today_hourly_tokens[h])
+        } else {
+            format!(
+                "{} · {}",
+                format_cost(bento.today_hourly_cost[h]),
+                format_tokens_short(bento.today_hourly_tokens[h])
+            )
+        };
+        let prov = bento.today_hourly_dominant[h].as_deref().unwrap_or("—");
+        format!("{h:02}:00–{h:02}:59 · {prov} · {val}")
+    } else {
+        let peak_h = (0..24)
+            .max_by(|&a, &b| bar_inputs[a].0.total_cmp(&bar_inputs[b].0))
+            .unwrap_or(0);
+        let val = if use_tokens {
+            format_tokens_short(bento.today_hourly_tokens[peak_h])
+        } else {
+            format_cost(bento.today_hourly_cost[peak_h])
+        };
+        format!("Today hourly · Peak {peak_h:02}:00 ({val})")
+    };
+    frame.render_widget(
+        Paragraph::new(summary).style(theme::text_dim()),
+        Rect::new(
+            inner.x,
+            inner.y + inner.height.saturating_sub(1),
+            inner.width,
+            1,
+        ),
+    );
+}
+
+fn render_daily_14d_body(
+    frame: &mut Frame,
+    inner: Rect,
+    bento: &BentoData,
+    no_cost: bool,
+    selected_date: Option<NaiveDate>,
+    hovered_bucket: Option<usize>,
+) {
+    if inner.width < 20 || inner.height < 4 {
+        render_message(frame, inner, "Terminal too small for 14d chart");
+        return;
+    }
+    let trend = &bento.daily_trend;
+    if trend.is_empty() || trend.iter().all(|d| d.tokens == 0) {
+        render_message(frame, inner, "No activity in last 14 days");
+        return;
+    }
+    let use_tokens = no_cost || !trend.iter().any(|d| d.cost > 0.0);
+    let selected_idx = selected_date.and_then(|date| trend.iter().position(|d| d.date == date));
+    let bar_inputs: Vec<(f64, ratatui::style::Color)> = trend
+        .iter()
+        .map(|d| {
+            let val = if use_tokens { d.tokens as f64 } else { d.cost };
+            let color = match d.dominant_provider.as_deref() {
+                Some(prov) => theme::provider_color(prov),
+                None => theme::accent(),
+            };
+            (val, color)
+        })
+        .collect();
+    let chart_h = usize::from(inner.height.saturating_sub(2)).max(1);
+    let lines = render_vertical_bars_colored(
+        &bar_inputs,
+        usize::from(inner.width),
+        chart_h,
+        selected_idx,
+        hovered_bucket,
+    );
+    for (row, line) in lines.into_iter().enumerate() {
+        frame.render_widget(
+            line,
+            Rect::new(
+                inner.x,
+                inner.y + u16::try_from(row).unwrap_or(0),
+                inner.width,
+                1,
+            ),
+        );
+    }
+
+    let first_lbl = trend
+        .first()
+        .map_or_else(String::new, |d| d.date.format("%b %d").to_string());
+    let mid_lbl = trend
+        .get(trend.len() / 2)
+        .map_or_else(String::new, |d| d.date.format("%b %d").to_string());
+    let last_lbl = trend
+        .last()
+        .map_or_else(String::new, |d| d.date.format("%b %d").to_string());
+    let axis =
+        super::bento::axis_labels_pub(usize::from(inner.width), &[&first_lbl, &mid_lbl, &last_lbl]);
+    frame.render_widget(
+        Paragraph::new(axis).style(theme::text_dim()),
+        Rect::new(inner.x, inner.y + chart_h as u16, inner.width, 1),
+    );
+
+    let summary = if let Some(d) = hovered_bucket.and_then(|idx| trend.get(idx)) {
+        let val = if use_tokens {
+            format_tokens_short(d.tokens)
+        } else {
+            format!(
+                "{} · {}",
+                format_cost(d.cost),
+                format_tokens_short(d.tokens)
+            )
+        };
+        format!(
+            "{} · {} · click bar to scope dashboard",
+            d.date.format("%Y-%m-%d"),
+            val
+        )
+    } else {
+        "Last 14 days · click any bar to scope dashboard".to_string()
+    };
+    frame.render_widget(
+        Paragraph::new(summary).style(theme::text_dim()),
+        Rect::new(
+            inner.x,
+            inner.y + inner.height.saturating_sub(1),
+            inner.width,
+            1,
+        ),
+    );
+}
+
+/// Resolve a pointer click inside the fullscreen Velocity / Token Spikes view.
+#[must_use]
+pub(crate) fn hit_test(
+    area: Rect,
+    bento: &BentoData,
+    mode: SpikeViewMode,
+    col: u16,
+    row: u16,
+) -> Option<SpikeClick> {
+    if !rect_contains(area, col, row) {
+        return None;
+    }
+    let controls = build_fullscreen_controls(FullscreenView::SpikeChart, area.width, 68);
+    if area.width >= 24 && row == area.y {
+        if let Some(ctrl) = controls.hit_at(block_top_title_area(area), Alignment::Right, col, row)
+        {
+            return Some(SpikeClick::Control(ctrl));
+        }
+        if let Some(tab) = build_mode_tabs(mode, area.width).hit_at(
+            block_top_title_area(area),
+            Alignment::Left,
+            col,
+            row,
+        ) {
+            return Some(SpikeClick::SetMode(tab));
+        }
+    }
+    if mode == SpikeViewMode::Daily14d && !bento.daily_trend.is_empty() {
+        let inner = Block::default().borders(Borders::ALL).inner(area);
+        let chart_h = inner.height.saturating_sub(2).max(1);
+        if inner.width >= 20
+            && inner.height >= 4
+            && rect_contains(Rect::new(inner.x, inner.y, inner.width, chart_h), col, row)
+        {
+            let rel_x = usize::from(col - inner.x);
+            if let Some(slot) =
+                vertical_bar_slot_at(usize::from(inner.width), bento.daily_trend.len(), rel_x)
+            {
+                return bento
+                    .daily_trend
+                    .get(slot)
+                    .map(|p| SpikeClick::SelectDate(p.date));
+            }
+        }
+    }
+    None
+}
+
+/// Resolve pointer hover inside the fullscreen Velocity / Token Spikes view.
+#[must_use]
+pub(crate) fn hover_at(
+    area: Rect,
+    series: Option<&SpikeSeries>,
+    bento: &BentoData,
+    mode: SpikeViewMode,
+    col: u16,
+    row: u16,
+) -> Option<SpikeHover> {
+    if !rect_contains(area, col, row) {
+        return None;
+    }
+    let controls = build_fullscreen_controls(FullscreenView::SpikeChart, area.width, 68);
+    if area.width >= 24 && row == area.y {
+        if let Some(ctrl) = controls.hit_at(block_top_title_area(area), Alignment::Right, col, row)
+        {
+            return Some(SpikeHover::Control(ctrl));
+        }
+        if let Some(tab) = build_mode_tabs(mode, area.width).hit_at(
+            block_top_title_area(area),
+            Alignment::Left,
+            col,
+            row,
+        ) {
+            return Some(SpikeHover::Mode(tab));
+        }
+    }
+    let inner = Block::default().borders(Borders::ALL).inner(area);
+    match mode {
+        SpikeViewMode::Spikes5m => {
+            let series = series?;
+            if inner.width < 12 || inner.height < 4 {
+                return None;
+            }
+            let visible_count = (inner.width as usize).min(series.buckets.len());
+            let chart_h = inner.height.saturating_sub(1);
+            if rect_contains(Rect::new(inner.x, inner.y, inner.width, chart_h), col, row) {
+                let rel_x = usize::from(col - inner.x);
+                return vertical_bar_slot_at(usize::from(inner.width), visible_count, rel_x)
+                    .map(SpikeHover::Bucket);
+            }
+        }
+        SpikeViewMode::HourlyToday => {
+            let chart_h = inner.height.saturating_sub(2).max(1);
+            if inner.width >= 24
+                && inner.height >= 4
+                && rect_contains(Rect::new(inner.x, inner.y, inner.width, chart_h), col, row)
+            {
+                let rel_x = usize::from(col - inner.x);
+                return vertical_bar_slot_at(usize::from(inner.width), 24, rel_x)
+                    .map(SpikeHover::Bucket);
+            }
+        }
+        SpikeViewMode::Daily14d => {
+            let chart_h = inner.height.saturating_sub(2).max(1);
+            if inner.width >= 20
+                && inner.height >= 4
+                && !bento.daily_trend.is_empty()
+                && rect_contains(Rect::new(inner.x, inner.y, inner.width, chart_h), col, row)
+            {
+                let rel_x = usize::from(col - inner.x);
+                return vertical_bar_slot_at(
+                    usize::from(inner.width),
+                    bento.daily_trend.len(),
+                    rel_x,
+                )
+                .map(SpikeHover::Bucket);
+            }
+        }
+    }
+    None
 }
 
 fn render_message(frame: &mut Frame, area: Rect, message: &str) {
@@ -325,5 +787,61 @@ mod tests {
                 })
                 .unwrap();
         }
+    }
+
+    #[test]
+    fn interactive_mode_tabs_controls_and_14d_bar_click_align() {
+        let _guard = theme::TEST_THEME_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut bento = BentoData::default();
+        let day0 = NaiveDate::from_ymd_opt(2026, 7, 1).unwrap();
+        bento.daily_trend = (0..14)
+            .map(|i| super::super::bento::DailyTrendPoint {
+                date: day0 + chrono::Duration::days(i),
+                cost: f64::from(i as u16 + 1),
+                tokens: 1_000 * (i as u64 + 1),
+                requests: 2,
+                dominant_provider: Some("Anthropic".to_string()),
+            })
+            .collect();
+        let area = Rect::new(0, 0, 100, 16);
+        let mut terminal = Terminal::new(TestBackend::new(100, 16)).unwrap();
+        terminal
+            .draw(|frame| {
+                render_interactive(
+                    frame,
+                    area,
+                    None,
+                    &bento,
+                    SpikeViewMode::Daily14d,
+                    TimezoneMode::Utc,
+                    false,
+                    Some(day0),
+                    Some(SpikeHover::Bucket(0)),
+                );
+            })
+            .unwrap();
+
+        let buf = terminal.backend().buffer();
+        let top_row: String = (0..100).map(|x| buf[(x, 0)].symbol()).collect();
+        let col_of = |s: &str, needle: &str| {
+            let idx = s.find(needle).unwrap();
+            u16::try_from(s[..idx].chars().count()).unwrap()
+        };
+        let today_x = col_of(&top_row, "1h Today") + 2;
+        let esc_x = col_of(&top_row, "[← Esc]") + 2;
+        assert_eq!(
+            hit_test(area, &bento, SpikeViewMode::Daily14d, today_x, 0),
+            Some(SpikeClick::SetMode(SpikeViewMode::HourlyToday))
+        );
+        assert_eq!(
+            hit_test(area, &bento, SpikeViewMode::Daily14d, esc_x, 0),
+            Some(SpikeClick::Control(super::FullscreenControl::Close))
+        );
+        assert!(matches!(
+            hit_test(area, &bento, SpikeViewMode::Daily14d, 20, 4),
+            Some(SpikeClick::SelectDate(_))
+        ));
     }
 }

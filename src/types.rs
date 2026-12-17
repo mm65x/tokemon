@@ -403,6 +403,10 @@ pub struct SessionSummary {
     pub thinking_tokens: u64,
     pub total_tokens: u64,
     pub cost: f64,
+    #[serde(default)]
+    pub request_count: u64,
+    #[serde(default)]
+    pub unpriced_requests: u64,
 }
 
 impl SessionSummary {

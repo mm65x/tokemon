@@ -400,6 +400,7 @@ pub fn status_key() -> Style {
 }
 
 /// Total row (bold).
+#[allow(dead_code)]
 #[must_use]
 pub fn total_row() -> Style {
     let p = active_palette();

@@ -73,8 +73,12 @@ pub(crate) enum MouseAction {
     OpenBudgetSettings,
     SelectScope(crate::tui::app::Scope),
     TableBack,
+    TableBreadcrumb(usize),
     SwitchTableTab(TableTab),
     SortColumn(SortColumn),
+    ToggleHistoryPeriod(chrono::NaiveDate),
+    ToggleHistoryFoldAll,
+    CycleGroupBy,
     SelectRow(usize),
     ScrollUp,
     ScrollDown,
@@ -883,6 +887,10 @@ fn dashboard_left_click(
                 .then_some(MouseAction::TableBack)
         })
         .or_else(|| {
+            usage_table::breadcrumb_hit_at(layout.usage_table, app, col, row)
+                .map(MouseAction::TableBreadcrumb)
+        })
+        .or_else(|| {
             usage_table::view_tab_at(layout.usage_table, app, col, row, profile_tab)
                 .map(MouseAction::SwitchTableTab)
         })
@@ -890,7 +898,19 @@ fn dashboard_left_click(
             usage_table::column_at(layout.usage_table, app, col, row).map(MouseAction::SortColumn)
         })
         .or_else(|| {
+            usage_table::history_chevron_at(layout.usage_table, app, col, row)
+                .map(MouseAction::ToggleHistoryPeriod)
+        })
+        .or_else(|| {
             usage_table::data_row_at(layout.usage_table, app, col, row).map(MouseAction::SelectRow)
+        })
+        .or_else(|| {
+            usage_table::group_by_hit(layout.usage_table, app, col, row)
+                .then_some(MouseAction::CycleGroupBy)
+        })
+        .or_else(|| {
+            usage_table::history_fold_hit(layout.usage_table, app, col, row)
+                .then_some(MouseAction::ToggleHistoryFoldAll)
         })
         .or_else(|| {
             layout
@@ -966,6 +986,10 @@ pub(crate) fn hover_target(area: Rect, app: &App, event: MouseEvent) -> Option<H
                 .then_some(HoverTarget::TableBack)
         })
         .or_else(|| {
+            usage_table::breadcrumb_hit_at(layout.usage_table, app, event.column, event.row)
+                .map(HoverTarget::TableBreadcrumb)
+        })
+        .or_else(|| {
             usage_table::view_tab_at(
                 layout.usage_table,
                 app,
@@ -982,6 +1006,14 @@ pub(crate) fn hover_target(area: Rect, app: &App, event: MouseEvent) -> Option<H
         .or_else(|| {
             usage_table::row_at(layout.usage_table, app, event.column, event.row)
                 .map(HoverTarget::TableRow)
+        })
+        .or_else(|| {
+            usage_table::group_by_hit(layout.usage_table, app, event.column, event.row)
+                .then_some(HoverTarget::TableGroupBy)
+        })
+        .or_else(|| {
+            usage_table::history_fold_hit(layout.usage_table, app, event.column, event.row)
+                .then_some(HoverTarget::TableHistoryFoldAll)
         })
         .or_else(|| {
             layout

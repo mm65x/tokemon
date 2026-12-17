@@ -475,10 +475,8 @@ pub(crate) fn complete_input(input: &str) -> Option<String> {
             candidates[0]
         } else if let Some(pos) = candidates.iter().position(|c| *c == arg_lower) {
             candidates[(pos + 1) % candidates.len()]
-        } else if let Some(matched) = candidates.iter().find(|c| c.starts_with(&arg_lower)) {
-            matched
         } else {
-            return None;
+            candidates.iter().find(|c| c.starts_with(&arg_lower))?
         };
         return Some(format!("{cmd_part} {next}"));
     }

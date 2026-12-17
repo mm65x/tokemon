@@ -10,6 +10,8 @@ pub(crate) enum SettingField {
     TickInterval,
     Timezone,
     Theme,
+    DisplayCurrency,
+    FxRate,
     DefaultCommand,
     DefaultFormat,
     Breakdown,
@@ -45,7 +47,7 @@ pub(crate) enum SettingField {
 
 impl SettingField {
     /// Total number of settings fields.
-    pub const COUNT: usize = 34;
+    pub const COUNT: usize = 36;
 
     /// All fields in display order.
     pub const ALL: [Self; Self::COUNT] = [
@@ -60,6 +62,8 @@ impl SettingField {
         Self::SortOrder,
         Self::Timezone,
         Self::Theme,
+        Self::DisplayCurrency,
+        Self::FxRate,
         Self::ShowSparklines,
         Self::SparklineMetric,
         Self::TodayBucketMins,
@@ -92,6 +96,8 @@ impl SettingField {
             Self::TickInterval => "Tick Interval (s) *",
             Self::Timezone => "Timezone",
             Self::Theme => "Theme",
+            Self::DisplayCurrency => "Display Currency",
+            Self::FxRate => "Custom FX Rate",
             Self::DefaultCommand => "Default Command",
             Self::DefaultFormat => "Default Format",
             Self::Breakdown => "Model Breakdown",
@@ -105,9 +111,9 @@ impl SettingField {
             Self::TodayBucketMins => "Today Bar (mins)",
             Self::WeekBucketHours => "Week Bar (hours)",
             Self::MonthBucketDays => "Month Bar (days)",
-            Self::BudgetDaily => "Daily Budget ($)",
-            Self::BudgetWeekly => "Weekly Budget ($)",
-            Self::BudgetMonthly => "Monthly Budget ($)",
+            Self::BudgetDaily => "Daily Budget (USD)",
+            Self::BudgetWeekly => "Weekly Budget (USD)",
+            Self::BudgetMonthly => "Monthly Budget (USD)",
             Self::BudgetWorkdaysOnly => "Workdays-Only Pacing",
             Self::Providers => "Providers (comma-separated)",
             Self::ColDate => "Date",
@@ -174,6 +180,7 @@ impl SettingField {
         matches!(
             self,
             Self::Theme
+                | Self::DisplayCurrency
                 | Self::DefaultCommand
                 | Self::DefaultFormat
                 | Self::SortOrder
@@ -201,6 +208,11 @@ impl SettingField {
             }
             Self::Timezone => config.timezone.to_string(),
             Self::Theme => config.theme.label().to_string(),
+            Self::DisplayCurrency => config.display_currency.clone(),
+            Self::FxRate => match config.fx_rate {
+                Some(v) => format_fx_rate(v),
+                None => "auto".to_string(),
+            },
             Self::DefaultCommand => config.default_command.to_string(),
             Self::DefaultFormat => config.default_format.clone(),
             Self::Breakdown => bool_display(config.breakdown),
@@ -285,6 +297,12 @@ impl SettingField {
             Self::Theme => {
                 config.theme = config.theme.cycle();
             }
+            Self::DisplayCurrency => {
+                config.display_currency =
+                    crate::currency::next_builtin_code(&config.display_currency).to_string();
+                // Switching currencies resets any previous manual FX override back to auto.
+                config.fx_rate = None;
+            }
             Self::DefaultCommand => {
                 config.default_command = config.default_command.next();
             }
@@ -352,6 +370,7 @@ impl SettingField {
             Self::BudgetDaily => apply_budget_value(&mut config.budget.daily, value),
             Self::BudgetWeekly => apply_budget_value(&mut config.budget.weekly, value),
             Self::BudgetMonthly => apply_budget_value(&mut config.budget.monthly, value),
+            Self::FxRate => apply_fx_rate_value(&mut config.fx_rate, value),
             Self::Providers => {
                 config.providers = value
                     .split(',')
@@ -392,6 +411,10 @@ impl SettingField {
                 .budget
                 .monthly
                 .map_or(String::new(), |v| format!("{v:.2}")),
+            Self::FxRate => match config.fx_rate {
+                Some(v) => format_fx_rate(v),
+                None => String::new(),
+            },
             Self::Providers => config.providers.join(", "),
             Self::Timezone => config.timezone.to_string(),
             _ => String::new(),
@@ -419,6 +442,47 @@ fn apply_budget_value(target: &mut Option<f64>, value: &str) -> Result<(), &'sta
     }
 }
 
+fn apply_fx_rate_value(target: &mut Option<f64>, value: &str) -> Result<(), &'static str> {
+    if value.trim().is_empty() {
+        *target = None;
+        return Ok(());
+    }
+    let v = value
+        .trim()
+        .parse::<f64>()
+        .map_err(|_| "Enter a positive number or leave blank for auto")?;
+    if v > 0.0 && v.is_finite() {
+        *target = Some(v);
+        Ok(())
+    } else {
+        Err("FX rate must be a positive finite number")
+    }
+}
+
+#[must_use]
+fn format_fx_rate(rate: f64) -> String {
+    let raw = format!("{rate:.6}");
+    let trimmed = raw.trim_end_matches('0').trim_end_matches('.');
+    if trimmed.is_empty() {
+        "0".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Interactive footer button targets inside the settings overlay.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SettingsFooterButton {
+    ConfirmSave,
+    CancelSave,
+    ReviewSave,
+    Discard,
+    EditApply,
+    EditCancel,
+    EditToggle,
+    Close,
+}
+
 /// Interactive settings editor state.
 pub(crate) struct SettingsState {
     /// Working copy of config — edits happen here.
@@ -427,6 +491,14 @@ pub(crate) struct SettingsState {
     pub unsaved: bool,
     /// Currently selected field index.
     pub selected: usize,
+    /// Independent vertical scroll offset (lines) for the settings body.
+    pub scroll_offset: usize,
+    /// Field currently under the mouse pointer, if any.
+    pub hovered_field: Option<usize>,
+    /// Footer button currently under the mouse pointer, if any.
+    pub hovered_footer: Option<SettingsFooterButton>,
+    /// Whether the top-right `[×]` close button is hovered.
+    pub hovered_close: bool,
     /// Whether we're currently editing a text/numeric field.
     pub editing: bool,
     /// Whether the user is reviewing a save before it is written.
@@ -443,11 +515,55 @@ impl SettingsState {
             draft: config.clone(),
             unsaved: false,
             selected: 0,
+            scroll_offset: 0,
+            hovered_field: None,
+            hovered_footer: None,
+            hovered_close: false,
             editing: false,
             confirming_save: false,
             edit_buffer: String::new(),
             flash_message: None,
         }
+    }
+
+    /// Select a field by enum variant and ensure it is scrolled into view on next render.
+    pub fn select_field(&mut self, target: SettingField, content_height: usize) {
+        if let Some(idx) = SettingField::ALL.iter().position(|&f| f == target) {
+            self.selected = idx;
+            self.ensure_selected_visible(content_height);
+        }
+    }
+
+    /// Adjust `scroll_offset` minimally so `selected` stays inside a viewport of `content_height` lines.
+    pub fn ensure_selected_visible(&mut self, content_height: usize) {
+        if content_height == 0 {
+            return;
+        }
+        let line_indices = field_line_indices();
+        let Some(&selected_line) = line_indices.get(self.selected) else {
+            return;
+        };
+        if selected_line < self.scroll_offset {
+            self.scroll_offset = selected_line;
+        } else if selected_line >= self.scroll_offset.saturating_add(content_height) {
+            self.scroll_offset = selected_line
+                .saturating_add(1)
+                .saturating_sub(content_height);
+        }
+    }
+
+    /// Maximum valid scroll offset for the settings body given `content_height` and flash presence.
+    #[must_use]
+    pub fn max_scroll_offset(&self, content_height: usize) -> usize {
+        let total_lines = total_content_lines(self.flash_message.is_some());
+        total_lines.saturating_sub(content_height)
+    }
+
+    /// Clear pointer hover state when closing or resetting the overlay.
+    pub fn clear_hover(&mut self) {
+        self.hovered_field = None;
+        self.hovered_footer = None;
+        self.hovered_close = false;
     }
 
     /// The currently selected field.
@@ -464,6 +580,34 @@ impl SettingsState {
             }
         }
     }
+}
+
+/// Line indices in the rendered settings content corresponding to each [`SettingField`].
+#[must_use]
+pub(crate) fn field_line_indices() -> Vec<usize> {
+    let mut lines = 3; // source, path, blank
+    let mut indices = Vec::with_capacity(SettingField::COUNT);
+    for (idx, field) in SettingField::ALL.iter().enumerate() {
+        if field.section_header().is_some() {
+            if idx > 0 {
+                lines += 1;
+            }
+            lines += 1;
+        }
+        indices.push(lines);
+        lines += 1;
+    }
+    indices
+}
+
+/// Total number of lines in the settings content paragraph.
+#[must_use]
+pub(crate) fn total_content_lines(has_flash: bool) -> usize {
+    let mut lines = field_line_indices().last().map_or(3, |last| last + 1);
+    if has_flash {
+        lines += 2;
+    }
+    lines
 }
 
 #[cfg(test)]
@@ -568,5 +712,46 @@ mod tests {
             .apply_value(&mut config, "utc")
             .expect("utc tz");
         assert_eq!(config.timezone, crate::config::TimezoneMode::Utc);
+    }
+
+    #[test]
+    fn currency_and_fx_rate_settings_round_trip_and_validate() {
+        let mut config = Config {
+            display_currency: "USD".to_string(),
+            fx_rate: Some(1.25),
+            ..Config::default()
+        };
+        assert!(SettingField::DisplayCurrency.is_enum());
+        assert!(!SettingField::DisplayCurrency.is_text());
+        assert_eq!(SettingField::DisplayCurrency.display_value(&config), "USD");
+        assert_eq!(SettingField::FxRate.display_value(&config), "1.25");
+        assert_eq!(SettingField::FxRate.edit_value(&config), "1.25");
+
+        // Cycling currency advances to EUR and clears any stale manual FX override.
+        SettingField::DisplayCurrency.cycle_enum(&mut config);
+        assert_eq!(config.display_currency, "EUR");
+        assert_eq!(config.fx_rate, None);
+        assert_eq!(SettingField::FxRate.display_value(&config), "auto");
+        assert_eq!(SettingField::FxRate.edit_value(&config), "");
+
+        // Valid custom FX rate applies cleanly; invalid inputs are rejected.
+        SettingField::FxRate
+            .apply_value(&mut config, "0.915")
+            .expect("valid fx rate");
+        assert_eq!(config.fx_rate, Some(0.915));
+        assert_eq!(SettingField::FxRate.display_value(&config), "0.915");
+        for bad in ["0", "-2.5", "NaN", "inf", "abc"] {
+            assert!(
+                SettingField::FxRate.apply_value(&mut config, bad).is_err(),
+                "expected error for {bad}"
+            );
+        }
+
+        // Blank input reverts to automatic rate resolution.
+        SettingField::FxRate
+            .apply_value(&mut config, "   ")
+            .expect("clear fx rate");
+        assert_eq!(config.fx_rate, None);
+        assert_eq!(SettingField::FxRate.display_value(&config), "auto");
     }
 }

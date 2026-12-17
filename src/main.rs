@@ -22,17 +22,22 @@ mod cache;
 mod cli;
 mod config;
 mod cost;
+mod csv_util;
+mod currency;
 mod dedup;
 mod display;
 mod doctor;
 mod error;
+mod estimate;
 mod mcp;
 mod pacemaker;
 mod paths;
 mod pipeline;
+mod reconcile;
 mod render;
 mod rollup;
 mod source;
+mod tail;
 mod timestamp;
 mod tray;
 mod tui;
@@ -40,7 +45,10 @@ mod types;
 mod update;
 
 use cache::Cache;
-use cli::{Cli, Commands, ConfigCommands, Frequency, McpCommands, OutputFormat, SourceCommands};
+use cli::{
+    Cli, CliOutputFormat, Commands, ConfigCommands, EstimateArgs, Frequency, McpCommands,
+    OutputFormat, ReconcileArgs, SourceCommands,
+};
 use config::{Config, TimezoneMode};
 use pipeline::load_and_price;
 use source::{Source, SourceSet};
@@ -63,6 +71,7 @@ fn main() -> anyhow::Result<()> {
         _ => {}
     }
     let mut config = Config::load();
+    init_display_currency(&cli, &config)?;
 
     match &cli.command {
         Commands::Report {
@@ -138,6 +147,9 @@ fn main() -> anyhow::Result<()> {
             tui::run(&effective_config, view, tick, offline, *sample)
         }
         cmd @ Commands::Tray { .. } => cmd_tray(&cli, &config, cmd),
+        Commands::Tail(args) => tail::run(&cli, &config, args),
+        Commands::Estimate(args) => cmd_estimate(&cli, &config, args),
+        Commands::Reconcile(args) => cmd_reconcile(&cli, &config, args),
     }
 }
 
@@ -275,6 +287,46 @@ fn frequency_since(freq: Frequency, tz: TimezoneMode) -> NaiveDate {
     }
 }
 
+fn init_display_currency(cli: &Cli, config: &Config) -> anyhow::Result<()> {
+    if let Some(ref raw_currency) = cli.currency {
+        currency::parse_currency_code(raw_currency)?;
+    }
+    if let Some(rate) = cli.fx_rate {
+        if !rate.is_finite() || rate <= 0.0 {
+            anyhow::bail!("invalid --fx-rate '{rate}': expected a positive finite number");
+        }
+    }
+    if !matches!(cli.command, Commands::Mcp { .. }) {
+        let (active_code, active_rate) = resolve_effective_currency(cli, config);
+        currency::set_active_from_config(
+            Some(active_code),
+            active_rate,
+            cli.offline || config.offline,
+        );
+    }
+    Ok(())
+}
+
+/// Resolve effective display currency code and manual FX rate override from CLI + config.
+#[must_use]
+fn resolve_effective_currency<'a>(cli: &'a Cli, config: &'a Config) -> (&'a str, Option<f64>) {
+    let code = match cli.currency.as_deref() {
+        Some(c) if !c.trim().is_empty() => c.trim(),
+        _ => config.display_currency.as_str(),
+    };
+    let rate = match cli.currency.as_deref() {
+        Some(c)
+            if cli.fx_rate.is_none()
+                && !c.trim().is_empty()
+                && !c.trim().eq_ignore_ascii_case(&config.display_currency) =>
+        {
+            None
+        }
+        _ => cli.fx_rate.or(config.fx_rate),
+    };
+    (code, rate)
+}
+
 /// Resolve effective TUI config, tick interval, and offline mode from CLI + config.
 #[must_use]
 fn resolve_top_config(
@@ -284,6 +336,11 @@ fn resolve_top_config(
     sample: bool,
 ) -> (Config, u64, bool) {
     let mut effective_config = config.clone();
+    let (eff_currency, eff_rate) = resolve_effective_currency(cli, config);
+    if let Some(norm) = currency::normalized_code(eff_currency) {
+        effective_config.display_currency = norm;
+    }
+    effective_config.fx_rate = eff_rate;
     if !cli.providers.is_empty() {
         effective_config.providers.clone_from(&cli.providers);
     } else if sample {
@@ -1309,6 +1366,150 @@ fn cmd_completions(shell: clap_complete::Shell) {
     let _ = std::io::stdout().flush();
 }
 
+#[must_use]
+fn resolve_cli_output_format(
+    cli: &Cli,
+    config: &Config,
+    explicit: Option<CliOutputFormat>,
+) -> OutputFormat {
+    match explicit {
+        Some(CliOutputFormat::Table) => OutputFormat::Table,
+        Some(CliOutputFormat::Json) => OutputFormat::Json,
+        Some(CliOutputFormat::Markdown) => OutputFormat::Markdown,
+        None => {
+            if cli.json || config.default_format.eq_ignore_ascii_case("json") {
+                OutputFormat::Json
+            } else {
+                OutputFormat::Table
+            }
+        }
+    }
+}
+
+fn cmd_estimate(cli: &Cli, config: &Config, args: &EstimateArgs) -> anyhow::Result<()> {
+    use std::io::{IsTerminal as _, Read as _};
+
+    let wants_stdin_via_path = args
+        .paths
+        .iter()
+        .any(|p| p.as_os_str() == "-" && !p.exists());
+    let wants_stdin_via_prompt = args.prompt.as_deref() == Some("-");
+    let has_non_dash_paths = args
+        .paths
+        .iter()
+        .any(|p| p.as_os_str() != "-" || p.exists());
+    let wants_piped_stdin =
+        !has_non_dash_paths && args.prompt.is_none() && !std::io::stdin().is_terminal();
+
+    let stdin_text = if wants_stdin_via_path || wants_stdin_via_prompt || wants_piped_stdin {
+        let mut buf = String::new();
+        std::io::stdin().read_to_string(&mut buf)?;
+        if wants_stdin_via_path || wants_stdin_via_prompt || !buf.is_empty() {
+            Some(buf)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let opts = estimate::EstimateOptions {
+        paths: args.paths.clone(),
+        prompt: args.prompt.clone(),
+        stdin_text,
+        model: args.model.clone(),
+        turns: args.turns,
+        output_tokens: args.output_tokens,
+        cached_ratio: args.cached_ratio,
+        no_instructions: args.no_instructions,
+        no_cost: cli.no_cost || config.no_cost,
+        offline: cli.offline || config.offline,
+    };
+    let report = estimate::build_estimate(&opts)?;
+    let format = resolve_cli_output_format(cli, config, args.format);
+    estimate::print_estimate(&report, format);
+    Ok(())
+}
+
+fn resolve_reconcile_providers(
+    explicit_schema: Option<reconcile::CsvProvider>,
+    cli_providers: &[String],
+    explicit_clients: &[String],
+    config_providers: &[String],
+) -> anyhow::Result<(reconcile::CsvProvider, Vec<String>)> {
+    let mut local_providers = explicit_clients.to_vec();
+    if let Some(schema) = explicit_schema {
+        local_providers.extend(cli_providers.iter().cloned());
+        if local_providers.is_empty() {
+            local_providers.extend(config_providers.iter().cloned());
+        }
+        return Ok((schema, local_providers));
+    }
+
+    let mut detected_schema: Option<reconcile::CsvProvider> = None;
+    for raw in cli_providers {
+        if let Some(kind) = reconcile::CsvProvider::from_keyword(raw) {
+            if let Some(prev) = detected_schema {
+                if prev != kind {
+                    anyhow::bail!(
+                        "conflicting CSV provider formats specified: '{prev}' and '{kind}'"
+                    );
+                }
+            }
+            detected_schema = Some(kind);
+            if kind == reconcile::CsvProvider::Cursor
+                && !local_providers.iter().any(|p| p == "cursor")
+            {
+                local_providers.push("cursor".to_string());
+            }
+        } else {
+            local_providers.push(raw.clone());
+        }
+    }
+
+    if local_providers.is_empty() && detected_schema.is_none() {
+        local_providers.extend(config_providers.iter().cloned());
+    }
+
+    Ok((
+        detected_schema.unwrap_or(reconcile::CsvProvider::Auto),
+        local_providers,
+    ))
+}
+
+fn cmd_reconcile(cli: &Cli, config: &Config, args: &ReconcileArgs) -> anyhow::Result<()> {
+    let csv_path = args
+        .csv_path
+        .as_ref()
+        .or(args.file.as_ref())
+        .ok_or_else(|| {
+            anyhow::anyhow!("missing billing CSV path: pass <CSV_PATH> or --file <PATH>")
+        })?;
+    let (csv_provider, local_providers) = resolve_reconcile_providers(
+        args.schema,
+        &cli.providers,
+        &args.clients,
+        &config.providers,
+    )?;
+
+    let opts = reconcile::ReconcileOptions {
+        csv_path: csv_path.clone(),
+        provider: csv_provider,
+        local_providers,
+        since: cli.since,
+        until: cli.until,
+        no_cost: cli.no_cost || config.no_cost,
+        offline: cli.offline || config.offline,
+        refresh: cli.refresh || config.refresh,
+        reparse: cli.reparse || config.reparse,
+        timezone: config.timezone,
+    };
+    let report = reconcile::run_reconcile(&opts)?;
+    let format = resolve_cli_output_format(cli, config, args.format);
+    reconcile::print_reconcile(&report, format);
+    Ok(())
+}
+
 // --- Formatting helpers ---
 
 fn format_budget_short(spent: f64, limit: f64) -> String {
@@ -1318,7 +1519,7 @@ fn format_budget_short(spent: f64, limit: f64) -> String {
         0.0
     };
     if limit > 0.0 && spent >= limit {
-        format!("OVER ${limit:.0} limit")
+        format!("OVER {} limit", currency::format_whole_active(limit))
     } else {
         format!("{pct:.0}%")
     }
@@ -1669,6 +1870,15 @@ mod tests {
         // Budget >= 100% boundary consistency
         assert_eq!(format_budget_short(50.0, 50.0), "OVER $50 limit");
         assert_eq!(format_budget_short(49.5, 50.0), "99%");
+        {
+            let _eur = currency::TestCurrencyGuard::set(currency::CurrencySpec {
+                code: "EUR".into(),
+                symbol: "€".into(),
+                decimals: 2,
+                rate_per_usd: 0.9,
+            });
+            assert_eq!(format_budget_short(50.0, 50.0), "OVER €45 limit");
+        }
 
         // Status load bounds widen since to cover budget window and clear until
         let today = NaiveDate::from_ymd_opt(2026, 6, 17).unwrap();
@@ -1739,5 +1949,33 @@ mod tests {
             .expect("parse sample with -p");
         let (effective_p, _, _) = resolve_top_config(&cli_with_p, &config, 0, true);
         assert_eq!(effective_p.providers, ["claude-code"]);
+    }
+
+    #[test]
+    fn resolve_effective_currency_prevents_config_fx_rate_leak_on_cli_override() {
+        let config = Config {
+            display_currency: "EUR".to_string(),
+            fx_rate: Some(0.9),
+            ..Config::default()
+        };
+
+        // No CLI flags -> inherits config EUR + 0.9
+        let cli_none = Cli::try_parse_from(["tokemon", "report"]).unwrap();
+        assert_eq!(
+            resolve_effective_currency(&cli_none, &config),
+            ("EUR", Some(0.9))
+        );
+
+        // CLI overrides currency to JPY without --fx-rate -> drops EUR's 0.9 rate
+        let cli_jpy = Cli::try_parse_from(["tokemon", "--currency", "JPY", "report"]).unwrap();
+        assert_eq!(resolve_effective_currency(&cli_jpy, &config), ("JPY", None));
+
+        // CLI overrides both currency and rate -> uses CLI values
+        let cli_both =
+            Cli::try_parse_from(["tokemon", "--currency", "JPY", "--fx-rate", "155", "top"])
+                .unwrap();
+        let (effective_top, _, _) = resolve_top_config(&cli_both, &config, 0, false);
+        assert_eq!(effective_top.display_currency, "JPY");
+        assert_eq!(effective_top.fx_rate, Some(155.0));
     }
 }

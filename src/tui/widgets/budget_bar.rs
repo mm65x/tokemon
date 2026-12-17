@@ -120,11 +120,30 @@ pub fn format_budget_summary(budget: ActiveBudget) -> String {
 }
 
 /// Render the sleek 1-line budget progress gauge strip.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn render(frame: &mut Frame, area: Rect, budget: ActiveBudget) {
+    render_interactive(frame, area, budget, false);
+}
+
+/// Render the sleek 1-line budget progress gauge strip with hover highlight.
+pub fn render_interactive(frame: &mut Frame, area: Rect, budget: ActiveBudget, hovered: bool) {
     if area.height == 0 || area.width == 0 {
         return;
     }
 
+    let bg = if hovered {
+        theme::surface_hover()
+    } else {
+        theme::bg()
+    };
+    let label_style = if hovered {
+        Style::default()
+            .fg(theme::accent())
+            .bg(bg)
+            .add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
+    } else {
+        Style::default().fg(theme::dim()).bg(bg)
+    };
     let pct = budget.utilization_pct();
     let color = gauge_color(pct);
     let prefix = format!(" {}  ", budget.label);
@@ -134,8 +153,17 @@ pub fn render(frame: &mut Frame, area: Rect, budget: ActiveBudget) {
         format_cost(budget.spent),
         format_cost(budget.limit)
     );
-    let suffix_len = 2 + pct_str.len() + 2 + amount_str.len() + 1;
-    let bar_width = usize::from(area.width).saturating_sub(prefix.len() + suffix_len);
+    let edit_hint = if hovered && area.width >= 56 {
+        " [Edit] "
+    } else {
+        " "
+    };
+    let suffix_len = 2
+        + Span::raw(&pct_str).width()
+        + 2
+        + Span::raw(&amount_str).width()
+        + Span::raw(edit_hint).width();
+    let bar_width = usize::from(area.width).saturating_sub(Span::raw(&prefix).width() + suffix_len);
 
     let line = if bar_width >= 4 {
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
@@ -143,39 +171,66 @@ pub fn render(frame: &mut Frame, area: Rect, budget: ActiveBudget) {
         let filled = filled.min(bar_width);
         let empty = bar_width.saturating_sub(filled);
 
-        Line::from(vec![
-            Span::styled(prefix, theme::text_dim()),
-            Span::styled(
-                "█".repeat(filled),
-                Style::default().fg(color).bg(theme::bg()),
-            ),
+        let mut spans = vec![
+            Span::styled(prefix, label_style),
+            Span::styled("█".repeat(filled), Style::default().fg(color).bg(bg)),
             Span::styled(
                 "░".repeat(empty),
-                Style::default().fg(theme::border_color()).bg(theme::bg()),
+                Style::default().fg(theme::empty_cell_color()).bg(bg),
             ),
             Span::styled(
                 format!("  {pct_str}"),
                 Style::default()
                     .fg(color)
-                    .bg(theme::bg())
+                    .bg(bg)
                     .add_modifier(Modifier::BOLD),
             ),
-            Span::styled(format!("  {amount_str} "), theme::text()),
-        ])
+            Span::styled(
+                format!("  {amount_str}"),
+                Style::default().fg(theme::fg()).bg(bg),
+            ),
+        ];
+        if edit_hint.len() > 1 {
+            spans.push(Span::styled(
+                edit_hint,
+                Style::default()
+                    .fg(theme::accent())
+                    .bg(bg)
+                    .add_modifier(Modifier::BOLD),
+            ));
+        } else {
+            spans.push(Span::styled(
+                edit_hint,
+                Style::default().fg(theme::fg()).bg(bg),
+            ));
+        }
+        Line::from(spans)
     } else {
         Line::from(vec![
-            Span::styled(format!(" {}  ", budget.label), theme::text_dim()),
+            Span::styled(format!(" {}  ", budget.label), label_style),
             Span::styled(
                 format_budget_summary(budget),
                 Style::default()
                     .fg(color)
-                    .bg(theme::bg())
+                    .bg(bg)
                     .add_modifier(Modifier::BOLD),
             ),
         ])
     };
 
+    if hovered {
+        frame.render_widget(
+            ratatui::widgets::Block::default().style(Style::default().bg(bg)),
+            area,
+        );
+    }
     frame.render_widget(line, area);
+}
+
+/// Return `true` when `(col, row)` falls within the budget bar strip.
+#[must_use]
+pub(crate) const fn hit_test(area: Rect, col: u16, row: u16) -> bool {
+    crate::tui::hit::rect_contains(area, col, row)
 }
 
 #[cfg(test)]
@@ -309,5 +364,54 @@ mod tests {
                 assert_eq!(filled_cell.fg, theme::yellow());
             }
         }
+    }
+
+    #[test]
+    fn hover_highlights_surface_and_hit_test_matches() {
+        let _guard = theme::TEST_THEME_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let budget = ActiveBudget {
+            label: "Daily budget",
+            spent: 10.0,
+            limit: 20.0,
+        };
+        let area = Rect::new(0, 0, 72, 1);
+        let mut terminal = Terminal::new(TestBackend::new(72, 1)).unwrap();
+        terminal
+            .draw(|f| render_interactive(f, area, budget, true))
+            .unwrap();
+        let buf = terminal.backend().buffer();
+        let row: String = (0..72).map(|x| buf[(x, 0)].symbol()).collect();
+        assert!(row.contains("[Edit]"), "{row}");
+        assert_eq!(buf[(2, 0)].bg, theme::surface_hover());
+        assert!(hit_test(area, 5, 0));
+        assert!(!hit_test(area, 5, 1));
+    }
+
+    #[test]
+    fn multibyte_currency_preserves_display_width_on_budget_bar() {
+        let _guard = theme::TEST_THEME_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        crate::currency::set_active_from_config(Some("EUR"), Some(0.9), true);
+        let budget = ActiveBudget {
+            label: "Daily budget",
+            spent: 10.0,
+            limit: 20.0,
+        };
+        let area = Rect::new(0, 0, 60, 1);
+        let mut terminal = Terminal::new(TestBackend::new(60, 1)).unwrap();
+        terminal
+            .draw(|f| render_interactive(f, area, budget, false))
+            .unwrap();
+        let buf = terminal.backend().buffer();
+        let row: String = (0..60).map(|x| buf[(x, 0)].symbol()).collect();
+        assert!(row.contains("€9.00 / €18.00"), "{row}");
+        assert!(row.contains('█') && row.contains('░'), "{row}");
+        // Exact display width fill leaves no trailing unrendered gap after the amount.
+        assert_eq!(buf[(59, 0)].symbol(), " ");
+        assert_eq!(buf[(58, 0)].symbol(), "0");
+        crate::currency::reset_to_usd();
     }
 }

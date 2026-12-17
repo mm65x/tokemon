@@ -1,6 +1,7 @@
 mod app;
 pub(crate) mod diff;
 mod event;
+pub(crate) mod hit;
 mod sample;
 pub(crate) mod settings_state;
 pub(crate) mod source_editor;
@@ -91,6 +92,11 @@ async fn run_async(
     sample: bool,
 ) -> anyhow::Result<()> {
     theme::set_theme(config.theme);
+    crate::currency::set_active_from_config(
+        Some(config.display_currency.as_str()),
+        config.fx_rate,
+        offline || config.offline,
+    );
     let mut terminal = terminal::init()?;
     let mut terminal_area = Rect::from(terminal.size()?);
     let mut app = if sample {
@@ -100,6 +106,8 @@ async fn run_async(
     };
     app.config_only = config_only;
     app.show_settings = config_only;
+    app.terminal_area = terminal_area;
+    app.sync_table_viewport(terminal_area);
 
     let mut events = EventHandler::new(Duration::from_secs(tick_secs));
     events.start();
@@ -113,8 +121,12 @@ async fn run_async(
 
     // Render initial state immediately before waiting on events.
     terminal.draw(|frame| {
+        let area = frame.area();
+        terminal_area = area;
+        app.terminal_area = area;
         views::dashboard::render(frame, &app);
     })?;
+    app.sync_table_viewport(terminal_area);
     app.dirty = false;
 
     // Main loop
@@ -170,8 +182,12 @@ async fn run_async(
         // Only redraw when state changed or highlight animations are fading
         if app.dirty || is_animating {
             terminal.draw(|frame| {
+                let area = frame.area();
+                terminal_area = area;
+                app.terminal_area = area;
                 views::dashboard::render(frame, &app);
             })?;
+            app.sync_table_viewport(terminal_area);
             app.dirty = false;
         }
     }

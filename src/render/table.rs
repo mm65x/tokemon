@@ -9,8 +9,8 @@ use crate::types::{Report, SessionReport};
 use super::cost_color::CostScale;
 use super::helpers::{
     bold_row, dim, display_width, format_cache_hit, format_cache_hit_styled, format_cost,
-    format_cost_styled_for, format_tokens, format_tokens_short, format_tokens_styled, style_header,
-    terminal_width, use_color,
+    format_cost_styled_for, format_tokens, format_tokens_short, format_tokens_styled,
+    pad_left_width, pad_right_width, style_header, terminal_width, use_color,
 };
 
 #[derive(Tabled)]
@@ -901,47 +901,72 @@ pub(crate) fn render_budget(status: &crate::pacemaker::BudgetStatus) -> String {
         ("Monthly", status.monthly),
     ];
 
-    let mut out = Vec::new();
-    for (label, budget) in &lines {
-        if let Some(bp) = budget {
-            let (spent, limit) = (bp.spent, bp.limit);
-            let pct = if limit > 0.0 {
-                spent / limit * 100.0
-            } else {
-                0.0
-            };
-            let bar = progress_bar(pct, 10);
-            let status_flag = if limit > 0.0 && spent >= limit {
-                "OVER"
-            } else if pct > 90.0 {
-                "!!"
-            } else if pct > 60.0 {
-                "!"
-            } else {
-                "ok"
-            };
-            let proj = match bp.projected_spend {
-                Some(p) => format!("proj ${p:.2}"),
-                None => "proj —".to_string(),
-            };
-            let cadence = if status.workdays_only && *label != "Daily" {
-                "  (workdays)"
-            } else {
-                ""
-            };
-            out.push(format!(
-                "{:<8} ${:>8.2} / ${:<8.2} [{}] {:>5.1}%  {:<4}  [{}]  {}{}",
-                format!("{label}:"),
-                spent,
-                limit,
-                bar,
-                pct,
-                status_flag,
-                bp.pace_status.label(),
-                proj,
-                cadence
-            ));
-        }
+    let active_rows: Vec<(&str, crate::pacemaker::BudgetPeriod, String, String)> = lines
+        .iter()
+        .filter_map(|(label, budget)| {
+            budget.map(|bp| {
+                (
+                    *label,
+                    bp,
+                    crate::currency::format_fixed_active(bp.spent),
+                    crate::currency::format_fixed_active(bp.limit),
+                )
+            })
+        })
+        .collect();
+
+    if active_rows.is_empty() {
+        return String::new();
+    }
+
+    let spent_col_w = active_rows
+        .iter()
+        .map(|(_, _, spent_s, _)| display_width(spent_s))
+        .fold(9usize, usize::max);
+    let limit_col_w = active_rows
+        .iter()
+        .map(|(_, _, _, limit_s)| display_width(limit_s))
+        .fold(9usize, usize::max);
+
+    let mut out = Vec::with_capacity(active_rows.len());
+    for (label, bp, spent_s, limit_s) in active_rows {
+        let (spent, limit) = (bp.spent, bp.limit);
+        let pct = if limit > 0.0 {
+            spent / limit * 100.0
+        } else {
+            0.0
+        };
+        let bar = progress_bar(pct, 10);
+        let status_flag = if limit > 0.0 && spent >= limit {
+            "OVER"
+        } else if pct > 90.0 {
+            "!!"
+        } else if pct > 60.0 {
+            "!"
+        } else {
+            "ok"
+        };
+        let proj = match bp.projected_spend {
+            Some(p) => format!("proj {}", crate::currency::format_fixed_active(p)),
+            None => "proj —".to_string(),
+        };
+        let cadence = if status.workdays_only && label != "Daily" {
+            "  (workdays)"
+        } else {
+            ""
+        };
+        out.push(format!(
+            "{:<8} {} / {} [{}] {:>5.1}%  {:<4}  [{}]  {}{}",
+            format!("{label}:"),
+            pad_left_width(&spent_s, spent_col_w),
+            pad_right_width(&limit_s, limit_col_w),
+            bar,
+            pct,
+            status_flag,
+            bp.pace_status.label(),
+            proj,
+            cadence
+        ));
     }
 
     out.join("\n")
@@ -1389,6 +1414,29 @@ mod tests {
             workdays_only: false,
         };
         assert!(super::render_budget(&at_limit).contains("OVER"));
+
+        // Multi-byte display currency renders & aligns cleanly by visible display width
+        let _eur = crate::currency::TestCurrencyGuard::set(crate::currency::CurrencySpec {
+            code: "EUR".into(),
+            symbol: "€".into(),
+            decimals: 2,
+            rate_per_usd: 0.9,
+        });
+        let eur_rendered = super::render_budget(&status);
+        assert!(eur_rendered.contains("€4.50"));
+        assert!(eur_rendered.contains("€90.00"));
+        assert!(eur_rendered.contains("proj €108.00"));
+        let eur_lines: Vec<&str> = eur_rendered.lines().collect();
+        assert_eq!(eur_lines.len(), 2);
+        let bracket_pos_0 = eur_lines[0]
+            .split('[')
+            .next()
+            .map_or(0, super::display_width);
+        let bracket_pos_1 = eur_lines[1]
+            .split('[')
+            .next()
+            .map_or(0, super::display_width);
+        assert_eq!(bracket_pos_0, bracket_pos_1);
     }
 
     #[test]

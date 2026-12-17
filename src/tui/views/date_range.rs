@@ -1,11 +1,13 @@
 use chrono::{Datelike, Duration, NaiveDate};
-use ratatui::layout::{Constraint, Flex, Layout};
+use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+use ratatui::layout::{Alignment, Constraint, Flex, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 use ratatui::Frame;
 
-use crate::tui::app::App;
+use crate::tui::app::{App, Scope};
+use crate::tui::hit::{block_top_title_area, rect_contains, surface_pill_hover_style, LineBuilder};
 use crate::tui::theme;
 
 /// Earliest sentinel date used to represent an unbounded "All Time" range.
@@ -201,11 +203,47 @@ pub fn validate_custom_dates(since_str: &str, until_str: &str) -> Result<CustomD
     })
 }
 
+/// Interactive footer button targets inside the date range picker modal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DateRangeFooterButton {
+    ClearRange,
+    Scope(Scope),
+    Close,
+    EditNextOrApply,
+    EditDone,
+}
+
+/// Pointer actions inside the date range picker modal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MouseAction {
+    HoverItem(Option<usize>),
+    HoverFooter(Option<DateRangeFooterButton>),
+    HoverClose(bool),
+    SelectPreset(usize),
+    FocusInput(usize),
+    ApplyCustom,
+    ClearRange,
+    SelectScope(Scope),
+    EditNextOrApply,
+    EditDone,
+    ScrollUp,
+    ScrollDown,
+    Close,
+}
+
 /// Interactive state for the Date Range Picker modal.
 #[derive(Debug, Clone, Default)]
 pub struct DateRangeState {
     /// Selected row: `0..8` = presets, `8` = Since input, `9` = Until input, `10` = Apply button.
     pub selected: usize,
+    /// Independent vertical scroll offset (lines) when the terminal is short.
+    pub scroll_offset: usize,
+    /// Row item currently under the mouse pointer, if any.
+    pub hovered_item: Option<usize>,
+    /// Footer button currently under the mouse pointer, if any.
+    pub(crate) hovered_footer: Option<DateRangeFooterButton>,
+    /// Whether the top-right `[×]` close button is hovered.
+    pub hovered_close: bool,
     /// Whether the user is actively typing into Since (8) or Until (9).
     pub editing: bool,
     pub since_input: String,
@@ -223,10 +261,32 @@ impl DateRangeState {
     pub fn seeded(since: NaiveDate, until: NaiveDate) -> Self {
         Self {
             selected: 0,
+            scroll_offset: 0,
+            hovered_item: None,
+            hovered_footer: None,
+            hovered_close: false,
             editing: false,
             since_input: since.format("%Y-%m-%d").to_string(),
             until_input: until.format("%Y-%m-%d").to_string(),
         }
+    }
+
+    pub fn ensure_selected_visible(&mut self, visible_rows: usize) {
+        if visible_rows == 0 {
+            return;
+        }
+        let line = item_line_index(self.selected);
+        if line < self.scroll_offset {
+            self.scroll_offset = line;
+        } else if line >= self.scroll_offset.saturating_add(visible_rows) {
+            self.scroll_offset = line.saturating_add(1).saturating_sub(visible_rows);
+        }
+    }
+
+    pub fn clear_hover(&mut self) {
+        self.hovered_item = None;
+        self.hovered_footer = None;
+        self.hovered_close = false;
     }
 
     /// Return the currently focused editable field (`true` = Since, `false` = Until), if any.
@@ -245,13 +305,39 @@ impl DateRangeState {
     }
 }
 
-/// Render the centered Date Range Picker modal overlay.
-#[allow(clippy::too_many_lines)]
-pub fn render(frame: &mut Frame, app: &App) {
-    let area = frame.area();
-    let state = &app.date_range_state;
-    let today = crate::timestamp::today_in(app.config.timezone);
+#[derive(Debug, Clone, Copy)]
+struct DateRangeLayout {
+    popup: Rect,
+    inner: Rect,
+    body: Rect,
+    footer: Rect,
+    scroll: usize,
+}
 
+const TOTAL_BODY_LINES: usize = 15;
+
+#[must_use]
+const fn item_line_index(item: usize) -> usize {
+    match item {
+        0..=7 => 1 + item,
+        8 => 11,
+        9 => 12,
+        _ => 13,
+    }
+}
+
+#[must_use]
+const fn line_to_item(line: usize) -> Option<usize> {
+    match line {
+        1..=8 => Some(line - 1),
+        11 => Some(8),
+        12 => Some(9),
+        13 => Some(10),
+        _ => None,
+    }
+}
+
+fn modal_layout(area: Rect, state: &DateRangeState) -> DateRangeLayout {
     let popup_width = area.width.min(62).max(area.width.min(40));
     let popup_height = area.height.min(20);
 
@@ -262,6 +348,107 @@ pub fn render(frame: &mut Frame, app: &App) {
                 .flex(Flex::Center)
                 .areas::<1>(area)[0],
         );
+
+    let inner = Rect::new(
+        popup_area.x.saturating_add(1),
+        popup_area.y.saturating_add(1),
+        popup_area.width.saturating_sub(2),
+        popup_area.height.saturating_sub(2),
+    );
+    let chunks = Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).split(inner);
+    let visible = usize::from(chunks[0].height);
+    let max_scroll = TOTAL_BODY_LINES.saturating_sub(visible);
+    let scroll = state.scroll_offset.min(max_scroll);
+
+    DateRangeLayout {
+        popup: popup_area,
+        inner,
+        body: chunks[0],
+        footer: chunks[1],
+        scroll,
+    }
+}
+
+/// Visible body line capacity for `area`, used by keyboard navigation.
+#[must_use]
+pub(crate) fn visible_body_rows(area: Rect) -> usize {
+    usize::from(modal_layout(area, &DateRangeState::default()).body.height)
+}
+
+/// Maximum valid scroll offset for `area`.
+#[must_use]
+pub(crate) fn max_scroll_offset(area: Rect) -> usize {
+    TOTAL_BODY_LINES.saturating_sub(visible_body_rows(area))
+}
+
+fn build_close_control() -> LineBuilder<()> {
+    let base = Style::default().fg(theme::dim()).bg(theme::surface());
+    let hover = surface_pill_hover_style(base);
+    let mut b = LineBuilder::new();
+    b.push_raw(" ", base);
+    b.push_action("[×]", base, hover, ());
+    b.push_raw(" ", base);
+    b
+}
+
+fn build_footer_line(state: &DateRangeState) -> LineBuilder<DateRangeFooterButton> {
+    let key = theme::status_key();
+    let desc = theme::status_bar();
+    let hover = surface_pill_hover_style(key);
+    let mut b = LineBuilder::new();
+    if state.editing {
+        let enter_label = if state.selected == DateRangeState::SINCE_INDEX {
+            "Enter next"
+        } else {
+            "Enter apply"
+        };
+        b.push_raw(" ", desc);
+        b.push_raw("Type", key);
+        b.push_raw(" YYYY-MM-DD  ", desc);
+        b.push_raw("Tab/↑↓", key);
+        b.push_raw(" field  ", desc);
+        b.push_action(
+            enter_label,
+            key,
+            hover,
+            DateRangeFooterButton::EditNextOrApply,
+        );
+        b.push_raw("  ", desc);
+        b.push_action("Esc done", key, hover, DateRangeFooterButton::EditDone);
+    } else {
+        b.push_raw(" ", desc);
+        b.push_raw("j/k", key);
+        b.push_raw(" move  ", desc);
+        b.push_raw("Enter", key);
+        b.push_raw(" pick  ", desc);
+        b.push_action("r clear", key, hover, DateRangeFooterButton::ClearRange);
+        b.push_raw("  ", desc);
+        b.push_action("t", key, hover, DateRangeFooterButton::Scope(Scope::Today));
+        b.push_raw("/", desc);
+        b.push_action("w", key, hover, DateRangeFooterButton::Scope(Scope::Week));
+        b.push_raw("/", desc);
+        b.push_action("m", key, hover, DateRangeFooterButton::Scope(Scope::Month));
+        b.push_raw("/", desc);
+        b.push_action(
+            "a",
+            key,
+            hover,
+            DateRangeFooterButton::Scope(Scope::AllTime),
+        );
+        b.push_raw("  ", desc);
+        b.push_action("d/Esc close", key, hover, DateRangeFooterButton::Close);
+    }
+    b
+}
+
+/// Render the centered Date Range Picker modal overlay.
+#[allow(clippy::too_many_lines)]
+pub fn render(frame: &mut Frame, app: &App) {
+    let area = frame.area();
+    let state = &app.date_range_state;
+    let today = crate::timestamp::today_in(app.config.timezone);
+    let layout = modal_layout(area, state);
+    let popup_area = layout.popup;
 
     frame.render_widget(Clear, popup_area);
 
@@ -279,7 +466,8 @@ pub fn render(frame: &mut Frame, app: &App) {
         theme::accent()
     };
 
-    let block = Block::default()
+    let close_hovered = state.hovered_close.then_some(());
+    let mut block = Block::default()
         .title(Span::styled(
             title,
             Style::default()
@@ -290,17 +478,20 @@ pub fn render(frame: &mut Frame, app: &App) {
         .borders(Borders::ALL)
         .border_style(Style::default().fg(border_color).bg(theme::surface()))
         .style(theme::card());
+    if popup_area.width >= 20 {
+        block = block
+            .title_top(build_close_control().into_line(close_hovered.as_ref(), Alignment::Right));
+    }
 
-    let inner = block.inner(popup_area);
+    let inner = layout.inner;
     frame.render_widget(block, popup_area);
 
     if inner.height < 4 || inner.width < 24 {
         return;
     }
 
-    let chunks = Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).split(inner);
     let inner_w = usize::from(inner.width);
-    let mut lines: Vec<Line> = Vec::with_capacity(16);
+    let mut lines: Vec<Line> = Vec::with_capacity(TOTAL_BODY_LINES);
 
     lines.push(Line::from(Span::styled(
         "  Presets",
@@ -323,7 +514,6 @@ pub fn render(frame: &mut Frame, app: &App) {
                 resolved.until.format("%Y-%m-%d")
             )
         };
-        let is_selected = state.selected == idx;
         let is_active = app
             .custom_range
             .as_ref()
@@ -340,9 +530,12 @@ pub fn render(frame: &mut Frame, app: &App) {
             &left,
             &span_preview,
             pad,
-            is_selected,
-            is_active,
-            false,
+            RowSelection::for_index(idx, state, false),
+            if is_active {
+                RowTone::Accent
+            } else {
+                RowTone::Normal
+            },
         ));
     }
 
@@ -371,9 +564,8 @@ pub fn render(frame: &mut Frame, app: &App) {
         since_left,
         &since_val,
         since_pad,
-        since_selected,
-        false,
-        state.editing && since_selected,
+        RowSelection::for_index(DateRangeState::SINCE_INDEX, state, true),
+        RowTone::Normal,
     ));
 
     // Until input row
@@ -392,14 +584,12 @@ pub fn render(frame: &mut Frame, app: &App) {
         until_left,
         &until_val,
         until_pad,
-        until_selected,
-        false,
-        state.editing && until_selected,
+        RowSelection::for_index(DateRangeState::UNTIL_INDEX, state, true),
+        RowTone::Normal,
     ));
 
     // Apply row
     let validation = state.validation();
-    let apply_selected = state.selected == DateRangeState::APPLY_INDEX;
     let apply_left = "  [ Apply Custom Range ]";
     let apply_right = match &validation {
         Ok(range) => format!("{}d", range.span_days()),
@@ -413,9 +603,12 @@ pub fn render(frame: &mut Frame, app: &App) {
         apply_left,
         &apply_right,
         apply_pad,
-        apply_selected,
-        validation.is_ok(),
-        false,
+        RowSelection::for_index(DateRangeState::APPLY_INDEX, state, false),
+        if validation.is_ok() {
+            RowTone::Accent
+        } else {
+            RowTone::Normal
+        },
     ));
 
     // Live inline validation message
@@ -440,108 +633,206 @@ pub fn render(frame: &mut Frame, app: &App) {
     };
     lines.push(validation_line);
 
-    // Scroll if terminal is short
-    let visible = usize::from(chunks[0].height);
-    let selected_line = match state.selected {
-        0..=7 => 1 + state.selected,
-        8 => 11,
-        9 => 12,
-        _ => 13,
-    };
-    let scroll = if selected_line + 2 >= visible {
-        (selected_line + 2)
-            .saturating_sub(visible)
-            .min(lines.len().saturating_sub(visible))
-    } else {
-        0
-    };
-    let visible_lines: Vec<Line> = lines.into_iter().skip(scroll).take(visible).collect();
-    frame.render_widget(Paragraph::new(visible_lines), chunks[0]);
+    let visible = usize::from(layout.body.height);
+    let visible_lines: Vec<Line> = lines
+        .into_iter()
+        .skip(layout.scroll)
+        .take(visible)
+        .collect();
+    frame.render_widget(Paragraph::new(visible_lines), layout.body);
 
-    let footer = if state.editing {
-        let enter_hint = if state.selected == DateRangeState::SINCE_INDEX {
-            " next  "
-        } else {
-            " apply  "
+    let footer = build_footer_line(state).into_line(state.hovered_footer.as_ref(), Alignment::Left);
+    frame.render_widget(Paragraph::new(footer), layout.footer);
+}
+
+/// Translate a pointer event into a date range modal action.
+#[must_use]
+pub(crate) fn mouse_action(area: Rect, app: &App, event: MouseEvent) -> Option<MouseAction> {
+    let state = &app.date_range_state;
+    let layout = modal_layout(area, state);
+
+    if layout.popup.width >= 20
+        && event.row == layout.popup.y
+        && build_close_control()
+            .hit_at(
+                block_top_title_area(layout.popup),
+                Alignment::Right,
+                event.column,
+                event.row,
+            )
+            .is_some()
+    {
+        return match event.kind {
+            MouseEventKind::Moved => Some(MouseAction::HoverClose(true)),
+            MouseEventKind::Down(MouseButton::Left) => Some(MouseAction::Close),
+            _ => None,
         };
-        Line::from(vec![
-            Span::styled(" Type", theme::status_key()),
-            Span::styled(" YYYY-MM-DD  ", theme::status_bar()),
-            Span::styled("Tab/↑↓", theme::status_key()),
-            Span::styled(" field  ", theme::status_bar()),
-            Span::styled("Enter", theme::status_key()),
-            Span::styled(enter_hint, theme::status_bar()),
-            Span::styled("Esc", theme::status_key()),
-            Span::styled(" done", theme::status_bar()),
-        ])
-    } else {
-        Line::from(vec![
-            Span::styled(" j/k", theme::status_key()),
-            Span::styled(" move  ", theme::status_bar()),
-            Span::styled("Enter", theme::status_key()),
-            Span::styled(" pick/edit  ", theme::status_bar()),
-            Span::styled("r/t/w/m/a", theme::status_key()),
-            Span::styled(" clear  ", theme::status_bar()),
-            Span::styled("d/Esc", theme::status_key()),
-            Span::styled(" close", theme::status_bar()),
-        ])
-    };
-    frame.render_widget(Paragraph::new(footer), chunks[1]);
+    }
+
+    if layout.inner.height >= 4 && layout.inner.width >= 24 {
+        if let Some(btn) =
+            build_footer_line(state).hit_at(layout.footer, Alignment::Left, event.column, event.row)
+        {
+            return match event.kind {
+                MouseEventKind::Moved => Some(MouseAction::HoverFooter(Some(btn))),
+                MouseEventKind::Down(MouseButton::Left) => Some(match btn {
+                    DateRangeFooterButton::ClearRange => MouseAction::ClearRange,
+                    DateRangeFooterButton::Scope(s) => MouseAction::SelectScope(s),
+                    DateRangeFooterButton::Close => MouseAction::Close,
+                    DateRangeFooterButton::EditNextOrApply => MouseAction::EditNextOrApply,
+                    DateRangeFooterButton::EditDone => MouseAction::EditDone,
+                }),
+                _ => None,
+            };
+        }
+
+        if rect_contains(layout.body, event.column, event.row) {
+            let line = layout.scroll + usize::from(event.row.saturating_sub(layout.body.y));
+            let item = line_to_item(line);
+            return match event.kind {
+                MouseEventKind::Moved => Some(MouseAction::HoverItem(item)),
+                MouseEventKind::Down(MouseButton::Left) => item.map(|idx| {
+                    if idx < DatePreset::ALL.len() {
+                        MouseAction::SelectPreset(idx)
+                    } else if idx == DateRangeState::SINCE_INDEX
+                        || idx == DateRangeState::UNTIL_INDEX
+                    {
+                        MouseAction::FocusInput(idx)
+                    } else {
+                        MouseAction::ApplyCustom
+                    }
+                }),
+                MouseEventKind::ScrollUp => Some(MouseAction::ScrollUp),
+                MouseEventKind::ScrollDown => Some(MouseAction::ScrollDown),
+                _ => None,
+            };
+        }
+    }
+
+    match event.kind {
+        MouseEventKind::Moved => Some(MouseAction::HoverItem(None)),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Copy)]
+enum RowTone {
+    Normal,
+    Accent,
+}
+
+#[derive(Clone, Copy)]
+enum RowSelection {
+    None,
+    Hovered,
+    Selected,
+    Editing,
+}
+
+impl RowSelection {
+    #[must_use]
+    fn for_index(idx: usize, state: &DateRangeState, editable: bool) -> Self {
+        if state.selected == idx {
+            if editable && state.editing {
+                Self::Editing
+            } else {
+                Self::Selected
+            }
+        } else if state.hovered_item == Some(idx) {
+            Self::Hovered
+        } else {
+            Self::None
+        }
+    }
 }
 
 fn styled_row(
     left: &str,
     right: &str,
     padding: usize,
-    selected: bool,
-    accent: bool,
-    editing: bool,
+    selection: RowSelection,
+    tone: RowTone,
 ) -> Line<'static> {
-    if selected {
-        let bg = theme::accent_dim();
-        let right_fg = if editing {
-            theme::selection_edit_fg()
-        } else {
-            theme::selection_fg()
-        };
-        Line::from(vec![
-            Span::styled(
-                left.to_string(),
-                Style::default()
-                    .fg(theme::selection_fg())
-                    .bg(bg)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(" ".repeat(padding), Style::default().bg(bg)),
-            Span::styled(
-                right.to_string(),
-                Style::default()
-                    .fg(right_fg)
-                    .bg(bg)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled("  ", Style::default().bg(bg)),
-        ])
-    } else {
-        let left_fg = if accent { theme::cyan() } else { theme::fg() };
-        Line::from(vec![
-            Span::styled(
-                left.to_string(),
-                Style::default().fg(left_fg).bg(theme::surface()),
-            ),
-            Span::styled(" ".repeat(padding), theme::card()),
-            Span::styled(
-                right.to_string(),
-                Style::default().fg(theme::dim()).bg(theme::surface()),
-            ),
-            Span::styled("  ", theme::card()),
-        ])
+    let accent = matches!(tone, RowTone::Accent);
+    match selection {
+        RowSelection::Selected | RowSelection::Editing => {
+            let bg = theme::accent_dim();
+            let right_fg = if matches!(selection, RowSelection::Editing) {
+                theme::selection_edit_fg()
+            } else {
+                theme::selection_fg()
+            };
+            Line::from(vec![
+                Span::styled(
+                    left.to_string(),
+                    Style::default()
+                        .fg(theme::selection_fg())
+                        .bg(bg)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(" ".repeat(padding), Style::default().bg(bg)),
+                Span::styled(
+                    right.to_string(),
+                    Style::default()
+                        .fg(right_fg)
+                        .bg(bg)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled("  ", Style::default().bg(bg)),
+            ])
+        }
+        RowSelection::Hovered => {
+            let bg = theme::surface_hover();
+            let left_fg = if accent {
+                theme::cyan()
+            } else {
+                theme::fg_bright()
+            };
+            Line::from(vec![
+                Span::styled(
+                    left.to_string(),
+                    Style::default()
+                        .fg(left_fg)
+                        .bg(bg)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(" ".repeat(padding), Style::default().bg(bg)),
+                Span::styled(
+                    right.to_string(),
+                    Style::default()
+                        .fg(theme::fg_bright())
+                        .bg(bg)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled("  ", Style::default().bg(bg)),
+            ])
+        }
+        RowSelection::None => {
+            let left_fg = if accent { theme::cyan() } else { theme::fg() };
+            Line::from(vec![
+                Span::styled(
+                    left.to_string(),
+                    Style::default().fg(left_fg).bg(theme::surface()),
+                ),
+                Span::styled(" ".repeat(padding), theme::card()),
+                Span::styled(
+                    right.to_string(),
+                    Style::default().fg(theme::dim()).bg(theme::surface()),
+                ),
+                Span::styled("  ", theme::card()),
+            ])
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use crossterm::event::KeyModifiers;
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
+
     use super::*;
+    use crate::config::Config;
 
     #[test]
     fn presets_resolve_exact_calendar_boundaries() {
@@ -647,6 +938,7 @@ mod tests {
             editing: true,
             since_input: "2026-12-15".to_string(),
             until_input: "2026-12-01".to_string(),
+            ..DateRangeState::default()
         };
 
         let backend = TestBackend::new(100, 32);
@@ -683,5 +975,66 @@ mod tests {
             rendered_valid.push('\n');
         }
         assert!(rendered_valid.contains("15 days"), "{rendered_valid}");
+    }
+
+    #[test]
+    fn date_range_mouse_clicks_presets_footer_scopes_and_close() {
+        let _guard = theme::TEST_THEME_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut app = App::new_sample(&Config::default(), Scope::Month);
+        app.show_date_range = true;
+        let area = Rect::new(0, 0, 100, 30);
+        let layout = modal_layout(area, &app.date_range_state);
+
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        terminal.draw(|f| render(f, &app)).unwrap();
+        let buf = terminal.backend().buffer();
+        let top_row: String = (0..100)
+            .map(|x| buf[(x, layout.popup.y)].symbol())
+            .collect();
+        let footer_row: String = (0..100)
+            .map(|x| buf[(x, layout.footer.y)].symbol())
+            .collect();
+
+        let col_of = |s: &str, needle: &str| {
+            let idx = s.find(needle).unwrap();
+            u16::try_from(s[..idx].chars().count()).unwrap()
+        };
+        let close_x = col_of(&top_row, "[×]") + 1;
+        let clear_x = col_of(&footer_row, "r clear") + 1;
+        let today_x = col_of(&footer_row, "t/w/m/a");
+        let close_footer_x = col_of(&footer_row, "d/Esc close") + 1;
+
+        let clk = |x, y| MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: x,
+            row: y,
+            modifiers: KeyModifiers::NONE,
+        };
+        assert_eq!(
+            mouse_action(area, &app, clk(close_x, layout.popup.y)),
+            Some(MouseAction::Close)
+        );
+        assert_eq!(
+            mouse_action(area, &app, clk(clear_x, layout.footer.y)),
+            Some(MouseAction::ClearRange)
+        );
+        assert_eq!(
+            mouse_action(area, &app, clk(today_x, layout.footer.y)),
+            Some(MouseAction::SelectScope(Scope::Today))
+        );
+        assert_eq!(
+            mouse_action(area, &app, clk(close_footer_x, layout.footer.y)),
+            Some(MouseAction::Close)
+        );
+        assert_eq!(
+            mouse_action(area, &app, clk(layout.body.x + 3, layout.body.y)),
+            None
+        );
+        assert_eq!(
+            mouse_action(area, &app, clk(layout.body.x + 3, layout.body.y + 1)),
+            Some(MouseAction::SelectPreset(0))
+        );
     }
 }

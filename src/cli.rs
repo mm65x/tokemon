@@ -75,6 +75,14 @@ pub struct Cli {
     /// Force re-parse of all files (ignore cached data)
     #[arg(long, global = true)]
     pub reparse: bool,
+
+    /// Display currency code (e.g. USD, EUR, GBP, JPY)
+    #[arg(long, global = true, value_name = "CODE")]
+    pub currency: Option<String>,
+
+    /// Custom FX rate relative to 1 USD (overrides cached/fetched rates)
+    #[arg(long, global = true, value_name = "RATE")]
+    pub fx_rate: Option<f64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -331,6 +339,128 @@ pub enum Commands {
         #[arg(long)]
         detach: bool,
     },
+    /// Stream recent and live multi-agent usage turns in real time (read-only)
+    Tail(TailArgs),
+    /// Estimate preflight token usage and cost before running an agent session
+    Estimate(EstimateArgs),
+    /// Reconcile local tracked usage against a provider billing/usage CSV export
+    Reconcile(ReconcileArgs),
+}
+
+/// Output format for `tokemon tail`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum TailFormat {
+    /// Rich multi-field human-readable stream
+    Pretty,
+    /// Dense single-line human-readable stream
+    Compact,
+    /// JSON snapshot (with --once) or JSON objects while streaming
+    Json,
+    /// Newline-delimited JSON objects (one event per line)
+    Ndjson,
+}
+
+/// Arguments for `tokemon tail`.
+#[derive(clap::Args, Debug, Clone)]
+pub struct TailArgs {
+    /// Filter by model substring (case-insensitive)
+    #[arg(long, value_name = "FILTER")]
+    pub model: Option<String>,
+
+    /// Number of recent matching turns to emit on startup (0 = none)
+    #[arg(
+        long,
+        default_value_t = 10,
+        value_name = "N",
+        conflicts_with = "no_backlog"
+    )]
+    pub last: usize,
+
+    /// Skip historical backlog on startup; emit only new turns and deltas
+    #[arg(long)]
+    pub no_backlog: bool,
+
+    /// Fallback poll interval in milliseconds for detecting file or SQLite WAL updates
+    #[arg(long, default_value_t = 500, value_name = "MS")]
+    pub interval: u64,
+
+    /// Emit matching backlog/snapshot and exit immediately without watching
+    #[arg(long)]
+    pub once: bool,
+
+    /// Output format: pretty, compact, json, or ndjson
+    #[arg(long, value_enum)]
+    pub format: Option<TailFormat>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum CliOutputFormat {
+    Table,
+    Json,
+    Markdown,
+}
+
+#[derive(clap::Args, Debug, Clone)]
+pub struct EstimateArgs {
+    /// Files or directories to scan (pass `-` to read prompt text from stdin)
+    #[arg(value_name = "PATH")]
+    pub paths: Vec<PathBuf>,
+
+    /// Inline prompt text (or `-` to read from stdin)
+    #[arg(long, value_name = "TEXT")]
+    pub prompt: Option<String>,
+
+    /// Target model ID for pricing and 200k tariff cliff evaluation (e.g. claude-sonnet-4-6)
+    #[arg(short = 'm', long, value_name = "MODEL")]
+    pub model: Option<String>,
+
+    /// Simulated conversation turns (default: 1)
+    #[arg(long, default_value = "1", value_name = "N")]
+    pub turns: u32,
+
+    /// Estimated output tokens generated per turn (default: 0)
+    #[arg(long, default_value = "0", value_name = "N")]
+    pub output_tokens: u64,
+
+    /// Prompt cache hit ratio across follow-up turns in 0.0..=1.0 (defaults to 0.0 for 1 turn, 0.80 for multi-turn)
+    #[arg(long, value_name = "RATIO")]
+    pub cached_ratio: Option<f64>,
+
+    /// Disable auto-discovery of project instruction files (CLAUDE.md, AGENTS.md, etc.)
+    #[arg(long)]
+    pub no_instructions: bool,
+
+    /// Output format: table, json, or markdown
+    #[arg(long, value_enum, conflicts_with_all = ["json", "csv"])]
+    pub format: Option<CliOutputFormat>,
+}
+
+#[derive(clap::Args, Debug, Clone)]
+pub struct ReconcileArgs {
+    /// Path to exported provider billing/usage CSV file
+    #[arg(value_name = "CSV_PATH")]
+    pub csv_path: Option<PathBuf>,
+
+    /// Path to exported provider billing/usage CSV file (alternative to positional path)
+    #[arg(
+        long = "file",
+        alias = "input",
+        value_name = "PATH",
+        conflicts_with = "csv_path"
+    )]
+    pub file: Option<PathBuf>,
+
+    /// Billing CSV schema: auto, anthropic, openai, cursor, github, or generic (also accepted via --provider)
+    #[arg(long = "schema", alias = "csv-provider", value_enum)]
+    pub schema: Option<crate::reconcile::CsvProvider>,
+
+    /// Filter local tracked sources by client name (repeatable; complements -p/--provider)
+    #[arg(long = "client", value_name = "CLIENT")]
+    pub clients: Vec<String>,
+
+    /// Output format: table, json, or markdown
+    #[arg(long, value_enum, conflicts_with = "json")]
+    pub format: Option<CliOutputFormat>,
 }
 
 #[derive(Subcommand, Debug, Clone)]
@@ -679,5 +809,145 @@ mod tests {
         clap_complete::generate(clap_complete::Shell::Zsh, &mut cmd, "tokemon", &mut buf);
         let script = String::from_utf8(buf).expect("utf8 completion script");
         assert!(script.contains("#compdef tokemon"), "{script}");
+    }
+
+    #[test]
+    fn cli_parses_currency_and_tail_flags_and_enforces_conflicts() {
+        let parsed = Cli::try_parse_from([
+            "tokemon",
+            "--currency",
+            "EUR",
+            "--fx-rate",
+            "0.9",
+            "-p",
+            "claude-code",
+            "tail",
+            "--model",
+            "opus",
+            "--last",
+            "5",
+            "--interval",
+            "250",
+            "--once",
+            "--format",
+            "compact",
+        ])
+        .expect("parse tail flags");
+        assert_eq!(parsed.currency.as_deref(), Some("EUR"));
+        assert_eq!(parsed.fx_rate, Some(0.9));
+        assert_eq!(parsed.providers, ["claude-code"]);
+        match parsed.command {
+            Commands::Tail(args) => {
+                assert_eq!(args.model.as_deref(), Some("opus"));
+                assert_eq!(args.last, 5);
+                assert!(!args.no_backlog);
+                assert_eq!(args.interval, 250);
+                assert!(args.once);
+                assert_eq!(args.format, Some(TailFormat::Compact));
+            }
+            _ => panic!("expected tail command"),
+        }
+
+        let no_backlog =
+            Cli::try_parse_from(["tokemon", "tail", "--no-backlog", "--format", "ndjson"])
+                .expect("parse tail --no-backlog");
+        match no_backlog.command {
+            Commands::Tail(args) => {
+                assert!(args.no_backlog);
+                assert_eq!(args.format, Some(TailFormat::Ndjson));
+            }
+            _ => panic!("expected tail command"),
+        }
+
+        assert!(Cli::try_parse_from(["tokemon", "tail", "--last", "5", "--no-backlog"]).is_err());
+    }
+
+    #[test]
+    fn cli_parses_estimate_and_reconcile_flags() {
+        let est = Cli::try_parse_from([
+            "tokemon",
+            "estimate",
+            "src/",
+            "--prompt",
+            "review this",
+            "--model",
+            "claude-sonnet-4-6",
+            "--turns",
+            "3",
+            "--output-tokens",
+            "800",
+            "--cached-ratio",
+            "0.75",
+            "--no-instructions",
+            "--offline",
+            "--format",
+            "markdown",
+        ])
+        .expect("parse estimate");
+        assert!(est.offline);
+        match est.command {
+            Commands::Estimate(args) => {
+                assert_eq!(args.paths, vec![PathBuf::from("src/")]);
+                assert_eq!(args.prompt.as_deref(), Some("review this"));
+                assert_eq!(args.model.as_deref(), Some("claude-sonnet-4-6"));
+                assert_eq!(args.turns, 3);
+                assert_eq!(args.output_tokens, 800);
+                assert_eq!(args.cached_ratio, Some(0.75));
+                assert!(args.no_instructions);
+                assert_eq!(args.format, Some(CliOutputFormat::Markdown));
+            }
+            _ => panic!("expected estimate command"),
+        }
+        assert!(
+            Cli::try_parse_from(["tokemon", "estimate", "--json", "--format", "table"]).is_err()
+        );
+
+        let rec = Cli::try_parse_from([
+            "tokemon",
+            "reconcile",
+            "--csv",
+            "billing.csv",
+            "--provider",
+            "anthropic",
+            "--client",
+            "claude-code",
+            "--format",
+            "json",
+            "--offline",
+        ])
+        .expect("parse reconcile");
+        assert!(rec.csv);
+        assert!(rec.offline);
+        assert_eq!(rec.providers, vec!["anthropic"]);
+        match rec.command {
+            Commands::Reconcile(args) => {
+                assert_eq!(args.csv_path, Some(PathBuf::from("billing.csv")));
+                assert_eq!(args.file, None);
+                assert_eq!(args.clients, vec!["claude-code"]);
+                assert_eq!(args.format, Some(CliOutputFormat::Json));
+            }
+            _ => panic!("expected reconcile command"),
+        }
+
+        let rec_schema = Cli::try_parse_from([
+            "tokemon",
+            "reconcile",
+            "--file",
+            "usage.csv",
+            "--schema",
+            "openai",
+            "-p",
+            "codex",
+        ])
+        .expect("parse reconcile with schema");
+        assert_eq!(rec_schema.providers, vec!["codex"]);
+        match rec_schema.command {
+            Commands::Reconcile(args) => {
+                assert_eq!(args.file, Some(PathBuf::from("usage.csv")));
+                assert_eq!(args.schema, Some(crate::reconcile::CsvProvider::Openai));
+            }
+            _ => panic!("expected reconcile command"),
+        }
+        assert!(Cli::try_parse_from(["tokemon", "reconcile", "a.csv", "--file", "b.csv"]).is_err());
     }
 }

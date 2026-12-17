@@ -1,21 +1,36 @@
 use std::collections::{BTreeMap, HashMap};
 
 use chrono::{Datelike, NaiveDate};
-use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph};
 use ratatui::Frame;
 
-use super::{intensity_level, provider_name};
+use super::{build_fullscreen_controls, intensity_level, provider_name, FullscreenControl};
 use crate::config::TimezoneMode;
 use crate::render::{format_cost, format_tokens_short};
 use crate::timestamp;
+use crate::tui::app::FullscreenView;
+use crate::tui::hit::{block_top_title_area, rect_contains};
 use crate::tui::theme;
 use crate::types::Record;
 
-const WEEKDAY_LABELS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+pub(crate) const WEEKDAY_LABELS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
 const MATRIX_LABEL_WIDTH: u16 = 4;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ActivityProfileClick {
+    Control(FullscreenControl),
+    ToggleProvider(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ProfileHover {
+    Control(FullscreenControl),
+    MatrixCell(usize, usize),
+    ProviderRow(usize),
+}
 
 /// Usage breakdown for a single API provider.
 #[derive(Debug, Clone, PartialEq)]
@@ -307,22 +322,17 @@ pub fn percentile_f64(sorted: &[f64], p: f64) -> f64 {
     sorted[lo] + frac * (sorted[hi] - sorted[lo])
 }
 
-/// Render the 24×7 Activity Profile & Usage Distribution view.
-pub fn render(frame: &mut Frame, area: Rect, data: Option<&ActivityProfileData>, no_cost: bool) {
+#[derive(Debug, Clone, Copy)]
+struct ProfileLayout {
+    top_area: Rect,
+    provider_area: Rect,
+    session_area: Rect,
+}
+
+fn compute_profile_layout(area: Rect) -> Option<ProfileLayout> {
     if area.width < 30 || area.height < 16 {
-        render_placeholder(frame, area, "Terminal too small for activity profile");
-        return;
+        return None;
     }
-
-    let Some(profile) = data else {
-        render_placeholder(frame, area, "No usage data available for activity profile");
-        return;
-    };
-    if profile.total_requests == 0 {
-        render_placeholder(frame, area, "No usage data available for activity profile");
-        return;
-    }
-
     let horizontal_bottom = area.width >= 76;
     let top_height = if horizontal_bottom {
         if area.height >= 17 {
@@ -339,33 +349,194 @@ pub fn render(frame: &mut Frame, area: Rect, data: Option<&ActivityProfileData>,
     let [top_area, bottom_area] =
         Layout::vertical([Constraint::Length(top_height), Constraint::Min(6)]).areas(area);
 
-    render_matrix_section(frame, top_area, profile);
-
-    if horizontal_bottom {
+    let (provider_area, session_area) = if horizontal_bottom {
         let [left, right] = if area.width < 88 {
             Layout::horizontal([Constraint::Min(40), Constraint::Length(36)]).areas(bottom_area)
         } else {
             Layout::horizontal([Constraint::Percentage(58), Constraint::Percentage(42)])
                 .areas(bottom_area)
         };
-        render_provider_share(frame, left, profile, no_cost);
-        render_session_shape(frame, right, &profile.session_shape, no_cost);
+        (left, right)
     } else if bottom_area.height >= 9 {
         let [upper, lower] =
             Layout::vertical([Constraint::Min(3), Constraint::Length(6)]).areas(bottom_area);
-        render_provider_share(frame, upper, profile, no_cost);
-        render_session_shape(frame, lower, &profile.session_shape, no_cost);
+        (upper, lower)
     } else {
         let [upper, lower] =
             Layout::vertical([Constraint::Percentage(50), Constraint::Percentage(50)])
                 .areas(bottom_area);
-        render_provider_share(frame, upper, profile, no_cost);
-        render_session_shape(frame, lower, &profile.session_shape, no_cost);
-    }
+        (upper, lower)
+    };
+
+    Some(ProfileLayout {
+        top_area,
+        provider_area,
+        session_area,
+    })
 }
 
-fn render_placeholder(frame: &mut Frame, area: Rect, message: &str) {
-    let outer = Block::default()
+/// Render the 24×7 Activity Profile & Usage Distribution view.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn render(frame: &mut Frame, area: Rect, data: Option<&ActivityProfileData>, no_cost: bool) {
+    render_interactive(frame, area, data, no_cost, None, None);
+}
+
+/// Render the 24×7 Activity Profile view with interactive API filter & hover highlights.
+pub(crate) fn render_interactive(
+    frame: &mut Frame,
+    area: Rect,
+    data: Option<&ActivityProfileData>,
+    no_cost: bool,
+    active_api_filter: Option<&str>,
+    hovered: Option<ProfileHover>,
+) {
+    let hovered_ctrl = match hovered {
+        Some(ProfileHover::Control(c)) => Some(c),
+        _ => None,
+    };
+    let Some(layout) = compute_profile_layout(area) else {
+        render_placeholder(
+            frame,
+            area,
+            "Terminal too small for activity profile",
+            hovered_ctrl,
+        );
+        return;
+    };
+
+    let Some(profile) = data else {
+        render_placeholder(
+            frame,
+            area,
+            "No usage data available for activity profile",
+            hovered_ctrl,
+        );
+        return;
+    };
+    if profile.total_requests == 0 {
+        render_placeholder(
+            frame,
+            area,
+            "No usage data available for activity profile",
+            hovered_ctrl,
+        );
+        return;
+    }
+
+    let hovered_cell = match hovered {
+        Some(ProfileHover::MatrixCell(d, h)) => Some((d, h)),
+        _ => None,
+    };
+    let hovered_provider = match hovered {
+        Some(ProfileHover::ProviderRow(idx)) => Some(idx),
+        _ => None,
+    };
+
+    render_matrix_section(frame, layout.top_area, profile, hovered_ctrl, hovered_cell);
+    render_provider_share_interactive(
+        frame,
+        layout.provider_area,
+        profile,
+        no_cost,
+        active_api_filter,
+        hovered_provider,
+    );
+    render_session_shape(frame, layout.session_area, &profile.session_shape, no_cost);
+}
+
+/// Resolve a pointer click inside the fullscreen 24×7 Activity Profile view.
+#[must_use]
+pub(crate) fn hit_test(
+    area: Rect,
+    data: Option<&ActivityProfileData>,
+    col: u16,
+    row: u16,
+) -> Option<ActivityProfileClick> {
+    if !rect_contains(area, col, row) {
+        return None;
+    }
+    let controls = build_fullscreen_controls(FullscreenView::ActivityProfile, area.width, 76);
+    if area.width >= 24 && row == area.y {
+        if let Some(ctrl) = controls.hit_at(block_top_title_area(area), Alignment::Right, col, row)
+        {
+            return Some(ActivityProfileClick::Control(ctrl));
+        }
+    }
+    let layout = compute_profile_layout(area)?;
+    let profile = data.filter(|p| p.total_requests > 0)?;
+    let prov_inner = Block::default()
+        .borders(Borders::ALL)
+        .inner(layout.provider_area);
+    if prov_inner.height > 0 && prov_inner.width >= 16 && rect_contains(prov_inner, col, row) {
+        let idx = usize::from(row - prov_inner.y);
+        if let Some(p) = profile.providers.get(idx) {
+            return Some(ActivityProfileClick::ToggleProvider(p.name.clone()));
+        }
+    }
+    None
+}
+
+/// Resolve pointer hover inside the fullscreen 24×7 Activity Profile view.
+#[must_use]
+pub(crate) fn hover_at(
+    area: Rect,
+    data: Option<&ActivityProfileData>,
+    col: u16,
+    row: u16,
+) -> Option<ProfileHover> {
+    if !rect_contains(area, col, row) {
+        return None;
+    }
+    let controls = build_fullscreen_controls(FullscreenView::ActivityProfile, area.width, 76);
+    if area.width >= 24 && row == area.y {
+        if let Some(ctrl) = controls.hit_at(block_top_title_area(area), Alignment::Right, col, row)
+        {
+            return Some(ProfileHover::Control(ctrl));
+        }
+    }
+    let layout = compute_profile_layout(area)?;
+    let profile = data.filter(|p| p.total_requests > 0)?;
+
+    let matrix_inner = Block::default()
+        .borders(Borders::ALL)
+        .inner(layout.top_area);
+    if matrix_inner.width >= 28 && matrix_inner.height >= 8 && rect_contains(matrix_inner, col, row)
+    {
+        let cell_width: u16 = if matrix_inner.width >= MATRIX_LABEL_WIDTH + 48 {
+            2
+        } else {
+            1
+        };
+        let grid_top = matrix_inner.y.saturating_add(1);
+        let grid_left = matrix_inner.x.saturating_add(MATRIX_LABEL_WIDTH);
+        if row >= grid_top && row < grid_top.saturating_add(7) && col >= grid_left {
+            let hour = usize::from((col - grid_left) / cell_width);
+            if hour < 24 {
+                return Some(ProfileHover::MatrixCell(usize::from(row - grid_top), hour));
+            }
+        }
+    }
+
+    let prov_inner = Block::default()
+        .borders(Borders::ALL)
+        .inner(layout.provider_area);
+    if prov_inner.height > 0 && prov_inner.width >= 16 && rect_contains(prov_inner, col, row) {
+        let idx = usize::from(row - prov_inner.y);
+        if idx < profile.providers.len() {
+            return Some(ProfileHover::ProviderRow(idx));
+        }
+    }
+    None
+}
+
+fn render_placeholder(
+    frame: &mut Frame,
+    area: Rect,
+    message: &str,
+    hovered_ctrl: Option<FullscreenControl>,
+) {
+    let controls = build_fullscreen_controls(FullscreenView::ActivityProfile, area.width, 76);
+    let mut outer = Block::default()
         .borders(Borders::ALL)
         .border_style(theme::border())
         .title(Span::styled(
@@ -373,13 +544,23 @@ fn render_placeholder(frame: &mut Frame, area: Rect, message: &str) {
             theme::header(),
         ))
         .style(theme::text());
+    if area.width >= 24 {
+        outer = outer.title_top(controls.into_line(hovered_ctrl.as_ref(), Alignment::Right));
+    }
     let inner = outer.inner(area);
     frame.render_widget(outer, area);
     frame.render_widget(Paragraph::new(message).style(theme::text_dim()), inner);
 }
 
-fn render_matrix_section(frame: &mut Frame, area: Rect, profile: &ActivityProfileData) {
-    let block = Block::default()
+fn render_matrix_section(
+    frame: &mut Frame,
+    area: Rect,
+    profile: &ActivityProfileData,
+    hovered_ctrl: Option<FullscreenControl>,
+    hovered_cell: Option<(usize, usize)>,
+) {
+    let controls = build_fullscreen_controls(FullscreenView::ActivityProfile, area.width, 76);
+    let mut block = Block::default()
         .borders(Borders::ALL)
         .border_style(theme::border())
         .title(Span::styled(
@@ -387,6 +568,9 @@ fn render_matrix_section(frame: &mut Frame, area: Rect, profile: &ActivityProfil
             theme::header(),
         ))
         .style(theme::text());
+    if area.width >= 24 {
+        block = block.title_top(controls.into_line(hovered_ctrl.as_ref(), Alignment::Right));
+    }
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
@@ -427,13 +611,19 @@ fn render_matrix_section(frame: &mut Frame, area: Rect, profile: &ActivityProfil
                 theme::text_dim()
             },
         ));
-        for &cell in &profile.matrix[day_idx] {
+        for (hour_idx, &cell) in profile.matrix[day_idx].iter().enumerate() {
             let level = intensity_level(cell, max_cell);
             let (glyph, color) = level_glyph_and_color(level, cell_width);
-            spans.push(Span::styled(
-                glyph,
-                Style::default().fg(color).bg(theme::bg()),
-            ));
+            let is_hovered = hovered_cell == Some((day_idx, hour_idx));
+            let style = if is_hovered {
+                Style::default()
+                    .fg(theme::fg_bright())
+                    .bg(theme::surface_hover())
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(color).bg(theme::bg())
+            };
+            spans.push(Span::styled(glyph, style));
         }
         frame.render_widget(
             Line::from(spans),
@@ -447,34 +637,74 @@ fn render_matrix_section(frame: &mut Frame, area: Rect, profile: &ActivityProfil
     }
 
     if inner.height >= 9 {
-        let peak_str = profile.peak_hour.map_or_else(
-            || "—".to_string(),
-            |hour| format!("{hour:02}:00–{hour:02}:59"),
+        render_matrix_footer(
+            frame,
+            Rect::new(inner.x, inner.y + 8, inner.width, 1),
+            profile,
+            hovered_cell,
         );
-        let summary = Line::from(vec![
-            Span::styled("Peak ", theme::text_dim()),
-            Span::styled(peak_str, theme::text_bold()),
-            Span::styled("  ·  Weekday ", theme::text_dim()),
-            Span::styled(format!("{:.1}%", profile.weekday_share_pct), theme::text()),
-            Span::styled("  ·  Weekend ", theme::text_dim()),
-            Span::styled(format!("{:.1}%", profile.weekend_share_pct), theme::text()),
-            Span::styled("  ·  ", theme::text_dim()),
-            Span::styled("·", Style::default().fg(level_color(0)).bg(theme::bg())),
-            Span::styled("░", Style::default().fg(level_color(1)).bg(theme::bg())),
-            Span::styled("▒", Style::default().fg(level_color(2)).bg(theme::bg())),
-            Span::styled("▓", Style::default().fg(level_color(3)).bg(theme::bg())),
-            Span::styled("█", Style::default().fg(level_color(4)).bg(theme::bg())),
-        ]);
-        frame.render_widget(summary, Rect::new(inner.x, inner.y + 8, inner.width, 1));
     }
 }
 
-#[allow(clippy::too_many_lines)]
+fn render_matrix_footer(
+    frame: &mut Frame,
+    area: Rect,
+    profile: &ActivityProfileData,
+    hovered_cell: Option<(usize, usize)>,
+) {
+    let peak_str = profile.peak_hour.map_or_else(
+        || "—".to_string(),
+        |hour| format!("{hour:02}:00–{hour:02}:59"),
+    );
+    let mut summary_spans = vec![
+        Span::styled("Peak ", theme::text_dim()),
+        Span::styled(peak_str, theme::text_bold()),
+        Span::styled("  ·  Weekday ", theme::text_dim()),
+        Span::styled(format!("{:.1}%", profile.weekday_share_pct), theme::text()),
+        Span::styled("  ·  Weekend ", theme::text_dim()),
+        Span::styled(format!("{:.1}%", profile.weekend_share_pct), theme::text()),
+        Span::styled("  ·  ", theme::text_dim()),
+        Span::styled("·", Style::default().fg(level_color(0)).bg(theme::bg())),
+        Span::styled("░", Style::default().fg(level_color(1)).bg(theme::bg())),
+        Span::styled("▒", Style::default().fg(level_color(2)).bg(theme::bg())),
+        Span::styled("▓", Style::default().fg(level_color(3)).bg(theme::bg())),
+        Span::styled("█", Style::default().fg(level_color(4)).bg(theme::bg())),
+    ];
+    if let Some((day_idx, hour_idx)) = hovered_cell {
+        if day_idx < 7 && hour_idx < 24 {
+            let tok = profile.matrix[day_idx][hour_idx];
+            summary_spans.push(Span::styled("  ·  ", theme::text_dim()));
+            summary_spans.push(Span::styled(
+                format!(
+                    "{} {hour_idx:02}:00 {}",
+                    WEEKDAY_LABELS[day_idx],
+                    format_tokens_short(tok)
+                ),
+                theme::text_bold(),
+            ));
+        }
+    }
+    frame.render_widget(Line::from(summary_spans), area);
+}
+
+#[cfg(test)]
 fn render_provider_share(
     frame: &mut Frame,
     area: Rect,
     profile: &ActivityProfileData,
     no_cost: bool,
+) {
+    render_provider_share_interactive(frame, area, profile, no_cost, None, None);
+}
+
+#[allow(clippy::too_many_lines)]
+fn render_provider_share_interactive(
+    frame: &mut Frame,
+    area: Rect,
+    profile: &ActivityProfileData,
+    no_cost: bool,
+    active_api_filter: Option<&str>,
+    hovered_provider: Option<usize>,
 ) {
     let title = if !no_cost && profile.total_cost > 0.0 {
         " Provider Share (by cost) "
@@ -526,7 +756,7 @@ fn render_provider_share(
         .unwrap_or(6);
     let max_cost_w = formatted
         .iter()
-        .map(|(_, _, _, cost, _, _)| cost.len())
+        .map(|(_, _, _, cost, _, _)| crate::render::helpers::display_width(cost))
         .max()
         .unwrap_or(0);
     let max_tok_w = formatted
@@ -561,12 +791,25 @@ fn render_provider_share(
     for (row_idx, (provider, name, pct_str, cost_str, tok_str, req_str)) in
         formatted.into_iter().enumerate()
     {
-        let color = theme::provider_color(&provider.name);
+        let is_filtered = active_api_filter.is_some_and(|f| f.eq_ignore_ascii_case(&provider.name));
+        let is_dimmed = active_api_filter.is_some() && !is_filtered;
+        let is_hovered = hovered_provider == Some(row_idx);
+        let row_bg = if is_hovered {
+            theme::surface_hover()
+        } else {
+            theme::surface()
+        };
+        let color = if is_dimmed {
+            theme::dim()
+        } else {
+            theme::provider_color(&provider.name)
+        };
+        let name_fg = if is_filtered { theme::yellow() } else { color };
         let mut spans = vec![Span::styled(
             format!("{name:<name_width$}"),
             Style::default()
-                .fg(color)
-                .bg(theme::surface())
+                .fg(name_fg)
+                .bg(row_bg)
                 .add_modifier(Modifier::BOLD),
         )];
 
@@ -576,40 +819,39 @@ fn render_provider_share(
                 as usize;
             let filled = filled.min(bar_width);
             let empty = bar_width.saturating_sub(filled);
-            spans.push(Span::styled(" ", theme::card()));
+            spans.push(Span::styled(" ", Style::default().bg(row_bg)));
             spans.push(Span::styled(
                 "█".repeat(filled),
-                Style::default().fg(color).bg(theme::surface()),
+                Style::default().fg(color).bg(row_bg),
             ));
             spans.push(Span::styled(
                 "░".repeat(empty),
-                Style::default()
-                    .fg(theme::border_color())
-                    .bg(theme::surface()),
+                Style::default().fg(theme::empty_cell_color()).bg(row_bg),
             ));
         }
 
         spans.push(Span::styled(
             format!("  {pct_str:>max_pct_w$}"),
-            theme::card_value(),
+            theme::card_value().bg(row_bg),
         ));
 
         if show_cost {
+            let cost_padded = crate::render::helpers::pad_left_width(&cost_str, max_cost_w);
             spans.push(Span::styled(
-                format!("  {cost_str:>max_cost_w$}"),
-                theme::card(),
+                format!("  {cost_padded}"),
+                theme::card().bg(row_bg),
             ));
         }
         if show_tokens {
             spans.push(Span::styled(
                 format!("  {tok_str:>max_tok_w$}"),
-                theme::card_secondary(),
+                theme::card_secondary().bg(row_bg),
             ));
         }
         if show_reqs {
             spans.push(Span::styled(
                 format!("  {req_str:>max_req_w$}"),
-                theme::card_secondary(),
+                theme::card_secondary().bg(row_bg),
             ));
         }
 
@@ -700,7 +942,7 @@ fn render_session_shape(frame: &mut Frame, area: Rect, shape: &SessionShape, no_
     }
 }
 
-fn build_hour_axis(cell_width: u16) -> String {
+pub(crate) fn build_hour_axis(cell_width: u16) -> String {
     let width = 24 * usize::from(cell_width);
     let mut buf = vec![b' '; width];
     let step = if cell_width >= 2 { 2 } else { 3 };
@@ -716,13 +958,10 @@ fn build_hour_axis(cell_width: u16) -> String {
     String::from_utf8(buf).unwrap_or_default()
 }
 
-fn level_color(level: u8) -> Color {
+#[must_use]
+pub(crate) fn level_color(level: u8) -> Color {
     if level == 0 {
-        return if theme::current_theme() == crate::config::TuiTheme::Light {
-            theme::dim()
-        } else {
-            theme::border_color()
-        };
+        return theme::empty_cell_color();
     }
     let scale = match level {
         1 => 0.30,
@@ -750,7 +989,8 @@ fn level_color(level: u8) -> Color {
     }
 }
 
-fn level_glyph_and_color(level: u8, cell_width: u16) -> (&'static str, Color) {
+#[must_use]
+pub(crate) fn level_glyph_and_color(level: u8, cell_width: u16) -> (&'static str, Color) {
     let glyph = match (level, cell_width) {
         (0, 1) => "·",
         (0, _) => "· ",
@@ -1119,5 +1359,58 @@ mod tests {
                 assert!(text.contains("14:00"));
             }
         }
+    }
+
+    #[test]
+    fn interactive_controls_matrix_hover_and_provider_click_align() {
+        let _guard = theme::TEST_THEME_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let records = vec![
+            rec(6, 14, "claude-opus-5", 10_000, 1.25, Some("s1")),
+            rec(8, 10, "local-custom", 5_000, 0.50, Some("s2")),
+        ];
+        let profile = ActivityProfileData::from_records_in(&records, TimezoneMode::Utc);
+        let area = Rect::new(0, 0, 100, 26);
+        let mut terminal = Terminal::new(TestBackend::new(100, 26)).unwrap();
+        terminal
+            .draw(|f| {
+                render_interactive(
+                    f,
+                    area,
+                    Some(&profile),
+                    false,
+                    Some("Other"),
+                    Some(ProfileHover::MatrixCell(0, 14)),
+                );
+            })
+            .unwrap();
+
+        let buf = terminal.backend().buffer();
+        let top_row: String = (0..100).map(|x| buf[(x, 0)].symbol()).collect();
+        let col_of = |s: &str, needle: &str| {
+            let idx = s.find(needle).unwrap();
+            u16::try_from(s[..idx].chars().count()).unwrap()
+        };
+        let esc_x = col_of(&top_row, "[← Esc]") + 2;
+        assert_eq!(
+            hit_test(area, Some(&profile), esc_x, 0),
+            Some(ActivityProfileClick::Control(
+                super::FullscreenControl::Close
+            ))
+        );
+
+        let layout = compute_profile_layout(area).unwrap();
+        let prov_inner = Block::default()
+            .borders(Borders::ALL)
+            .inner(layout.provider_area);
+        let row1_str: String = (prov_inner.x..prov_inner.x + prov_inner.width)
+            .map(|x| buf[(x, prov_inner.y + 1)].symbol())
+            .collect();
+        assert!(row1_str.contains("Other"), "{row1_str}");
+        assert_eq!(
+            hit_test(area, Some(&profile), prov_inner.x + 2, prov_inner.y + 1),
+            Some(ActivityProfileClick::ToggleProvider("Other".to_string()))
+        );
     }
 }

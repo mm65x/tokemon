@@ -239,8 +239,8 @@ pub fn format_burn_rate(rate: &BurnRate) -> String {
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     let rounded_tpm = rate.tokens_per_min.max(0.0).round() as u64;
     format!(
-        "${:.2}/hr · {}/m",
-        rate.cost_per_hour,
+        "{}/hr · {}/m",
+        crate::currency::format_fixed_active(rate.cost_per_hour),
         format_tokens_short(rounded_tpm)
     )
 }
@@ -1080,5 +1080,45 @@ mod tests {
         let tied = compute_cache_warmth_refs_at([&tie_b, &tie_a], None, false, now)
             .expect("deterministic winner");
         assert_eq!(tied.session_id, "sess-a");
+    }
+
+    #[test]
+    fn burn_rate_and_cache_warmth_respect_active_display_currency() {
+        let rate = BurnRate {
+            tokens_per_min: 600.0,
+            cost_per_hour: 30.0,
+            window_tokens: 3000,
+            window_cost: 2.5,
+            active_secs: 300,
+        };
+        let warmth = CacheWarmth {
+            session_id: "s1".to_string(),
+            provider: "claude-code".to_string(),
+            model: Some("claude-sonnet-4-6".to_string()),
+            ttl_tier: CacheTtlTier::FiveMin,
+            ttl_secs: 300,
+            remaining_secs: 90,
+            warm_tokens: 10_000,
+            rebuild_cost_usd: Some(0.50),
+            warm_session_count: 1,
+        };
+
+        let _eur = crate::currency::TestCurrencyGuard::set(crate::currency::CurrencySpec {
+            code: "EUR".into(),
+            symbol: "€".into(),
+            decimals: 2,
+            rate_per_usd: 0.9,
+        });
+        assert_eq!(format_burn_rate(&rate), "€27.00/hr · 600/m");
+        assert_eq!(format_cache_warmth(&warmth), "Cache 01:30 · ~€0.45");
+
+        let _jpy = crate::currency::TestCurrencyGuard::set(crate::currency::CurrencySpec {
+            code: "JPY".into(),
+            symbol: "¥".into(),
+            decimals: 0,
+            rate_per_usd: 150.0,
+        });
+        assert_eq!(format_burn_rate(&rate), "¥4500/hr · 600/m");
+        assert_eq!(format_cache_warmth(&warmth), "Cache 01:30 · ~¥75");
     }
 }

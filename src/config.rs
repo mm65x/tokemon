@@ -410,6 +410,12 @@ pub struct Config {
     /// Persisted multi-tile Bento dashboard & inline profile preferences
     #[serde(default)]
     pub bento: BentoConfig,
+
+    /// Display currency ISO 4217 code (e.g. "USD", "EUR", "GBP", "JPY")
+    pub display_currency: String,
+
+    /// Optional custom FX multiplier relative to 1 USD (overrides cached/fetched rates)
+    pub fx_rate: Option<f64>,
 }
 
 /// Budget limits for the pacemaker system (all in USD)
@@ -468,6 +474,8 @@ impl Default for Config {
             month_bucket_days: 1,
             theme: TuiTheme::Dark,
             bento: BentoConfig::default(),
+            display_currency: "USD".to_string(),
+            fx_rate: None,
         }
     }
 }
@@ -563,6 +571,23 @@ impl Config {
             self.tick_interval = 300;
         }
 
+        if let Some(code) = crate::currency::normalized_code(&self.display_currency) {
+            self.display_currency = code;
+        } else {
+            eprintln!(
+                "[tokemon] Warning: invalid display_currency '{}'; using '{}'",
+                self.display_currency, defaults.display_currency
+            );
+            self.display_currency = defaults.display_currency;
+        }
+
+        if let Some(rate) = self.fx_rate {
+            if !rate.is_finite() || rate <= 0.0 {
+                eprintln!("[tokemon] Warning: invalid fx_rate ({rate}); ignoring override");
+                self.fx_rate = None;
+            }
+        }
+
         self
     }
 
@@ -597,6 +622,11 @@ impl Config {
         };
         let updated = toml::Value::try_from(self)?;
         merge_toml_tables(&mut document, updated);
+        if self.fx_rate.is_none() {
+            if let Some(root_table) = document.as_table_mut() {
+                root_table.remove("fx_rate");
+            }
+        }
         if let Some(budget_table) = document
             .as_table_mut()
             .and_then(|t| t.get_mut("budget"))
@@ -653,6 +683,8 @@ impl Config {
             ("week_bucket_hours", self.week_bucket_hours.to_string()),
             ("month_bucket_days", self.month_bucket_days.to_string()),
             ("theme", self.theme.to_string()),
+            ("display_currency", self.display_currency.clone()),
+            ("fx_rate", opt_fx_display(self.fx_rate)),
             ("budget.daily", opt_f64_display(self.budget.daily)),
             ("budget.weekly", opt_f64_display(self.budget.weekly)),
             ("budget.monthly", opt_f64_display(self.budget.monthly)),
@@ -735,6 +767,9 @@ impl Config {
 
     fn apply_top_level_key(&mut self, key: &str, value: &str) -> anyhow::Result<TomlPatch> {
         let trimmed = value.trim();
+        if matches!(key, "display_currency" | "fx_rate") {
+            return self.apply_currency_key(key, trimmed);
+        }
         let toml_val = match key {
             "default_command" => {
                 self.default_command = parse_default_command(trimmed)?;
@@ -826,6 +861,36 @@ impl Config {
             key: key.to_string(),
             value: toml_val,
         })
+    }
+
+    fn apply_currency_key(&mut self, key: &str, trimmed: &str) -> anyhow::Result<TomlPatch> {
+        match key {
+            "display_currency" => {
+                let code = crate::currency::parse_currency_code(trimmed)?;
+                self.display_currency.clone_from(&code);
+                Ok(TomlPatch::Set {
+                    section: None,
+                    key: key.to_string(),
+                    value: toml::Value::String(code),
+                })
+            }
+            "fx_rate" => {
+                let parsed = parse_optional_positive_f64(trimmed, "fx_rate")?;
+                self.fx_rate = parsed;
+                Ok(match parsed {
+                    Some(v) => TomlPatch::Set {
+                        section: None,
+                        key: key.to_string(),
+                        value: toml::Value::Float(v),
+                    },
+                    None => TomlPatch::Remove {
+                        section: None,
+                        key: key.to_string(),
+                    },
+                })
+            }
+            _ => anyhow::bail!("Unknown config key '{key}'."),
+        }
     }
 
     fn apply_budget_key(&mut self, subkey: &str, value: &str) -> anyhow::Result<TomlPatch> {
@@ -979,6 +1044,10 @@ fn opt_f64_display(val: Option<f64>) -> String {
     val.map_or_else(|| "unset".to_string(), |v| format!("{v:.2}"))
 }
 
+fn opt_fx_display(val: Option<f64>) -> String {
+    val.map_or_else(|| "unset".to_string(), |v| v.to_string())
+}
+
 fn set_bool_field(target: &mut bool, raw: &str) -> anyhow::Result<toml::Value> {
     let parsed = match raw.to_ascii_lowercase().as_str() {
         "true" | "yes" | "on" | "1" => true,
@@ -1008,7 +1077,7 @@ fn parse_bounded_u64(raw: &str, min: u64, max: u64, name: &str) -> anyhow::Resul
     Ok(v)
 }
 
-fn parse_optional_budget(raw: &str) -> anyhow::Result<Option<f64>> {
+fn parse_optional_positive_f64(raw: &str, label: &str) -> anyhow::Result<Option<f64>> {
     if raw.is_empty()
         || raw.eq_ignore_ascii_case("none")
         || raw.eq_ignore_ascii_case("unset")
@@ -1018,12 +1087,16 @@ fn parse_optional_budget(raw: &str) -> anyhow::Result<Option<f64>> {
     }
     let v: f64 = raw
         .parse()
-        .map_err(|_| anyhow::anyhow!("budget limit must be a positive number or 'unset'"))?;
+        .map_err(|_| anyhow::anyhow!("{label} must be a positive number or 'unset'"))?;
     if v > 0.0 && v.is_finite() {
         Ok(Some(v))
     } else {
-        anyhow::bail!("budget limit must be a positive finite number");
+        anyhow::bail!("{label} must be a positive finite number");
     }
+}
+
+fn parse_optional_budget(raw: &str) -> anyhow::Result<Option<f64>> {
+    parse_optional_positive_f64(raw, "budget limit")
 }
 
 fn load_or_default_toml_doc(path: &Path) -> anyhow::Result<toml::Value> {
@@ -1430,5 +1503,51 @@ mod tests {
                 .unwrap(),
             "table"
         );
+    }
+
+    #[test]
+    fn currency_config_roundtrips_validates_and_unsets_fx_rate() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("config.toml");
+
+        let mut cfg = Config::default();
+        assert_eq!(cfg.display_currency, "USD");
+        assert_eq!(cfg.fx_rate, None);
+
+        assert_eq!(
+            cfg.set_key_at_path(&path, "display_currency", "eur")
+                .unwrap(),
+            "EUR"
+        );
+        assert_eq!(
+            cfg.set_key_at_path(&path, "fx_rate", "0.925").unwrap(),
+            "0.925"
+        );
+        assert_eq!(cfg.get_key("display_currency").unwrap(), "EUR");
+        assert_eq!(cfg.get_key("fx_rate").unwrap(), "0.925");
+
+        let raw = fs::read_to_string(&path).unwrap();
+        let reparsed: Config = toml::from_str(&raw).unwrap();
+        assert_eq!(reparsed.display_currency, "EUR");
+        assert_eq!(reparsed.fx_rate, Some(0.925));
+
+        assert!(cfg
+            .set_key_at_path(&path, "display_currency", "INVALID")
+            .is_err());
+        assert!(cfg.set_key_at_path(&path, "fx_rate", "-1").is_err());
+        assert_eq!(
+            cfg.set_key_at_path(&path, "fx_rate", "unset").unwrap(),
+            "unset"
+        );
+        assert_eq!(cfg.fx_rate, None);
+
+        let sanitized = Config {
+            display_currency: "not_iso".to_string(),
+            fx_rate: Some(0.0),
+            ..Config::default()
+        }
+        .validated();
+        assert_eq!(sanitized.display_currency, "USD");
+        assert_eq!(sanitized.fx_rate, None);
     }
 }

@@ -188,7 +188,7 @@ fn collect_optional_bindings<'a>(
         items.push(spec("Esc", "back", StatusBarAction::BackOrClear));
     }
     items.push(spec("t/w/m/a", "scope", StatusBarAction::CycleScope));
-    if !app.show_sessions {
+    if app.can_drill_selected() {
         items.push(spec("↵", "drill", StatusBarAction::DrillSelected));
     }
     items.extend([
@@ -274,7 +274,11 @@ fn budget_bindings<'a>(
 }
 
 fn build_line_builder(app: &App, max_width: usize) -> LineBuilder<StatusBarAction> {
-    let sort_label = format!("sort:{}", app.sort_order.label());
+    let sort_arrow = if app.sort_descending { "▼" } else { "▲" };
+    let sort_label = format!(
+        "sort:{}{sort_arrow}",
+        app.sort_column.short_label(app.no_cost)
+    );
     let group_label = format!("group:{}", app.group_by.label());
     let theme_label = format!("theme:{}", app.config.theme.label());
     let compare_label = if app.show_compare {

@@ -314,9 +314,12 @@ pub(crate) enum HoverTarget {
     BudgetBar,
     Card(Scope),
     TableBack,
+    TableBreadcrumb(usize),
     TableTab(TableTab),
     TableColumn(SortColumn),
     TableRow(usize),
+    TableGroupBy,
+    TableHistoryFoldAll,
     Tile(BentoTileId),
     BreakdownTab(BreakdownMode),
     BreakdownClear,
@@ -346,11 +349,12 @@ pub(crate) struct DrillPeriod {
     pub is_weekly: bool,
 }
 
-/// Exact normalized model/client target when drilled into Sessions.
+/// Exact normalized model/client/session target when drilled down.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct DrillTarget {
     pub model: Option<String>,
     pub client: Option<String>,
+    pub session_id: Option<String>,
 }
 
 /// Prior view state saved before drilling down via `Enter`.
@@ -486,17 +490,6 @@ impl SortOrder {
             Self::RequestsDesc => Self::CostDesc,
         }
     }
-
-    /// Short label for display.
-    #[must_use]
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::CostDesc => "cost",
-            Self::TokensDesc => "tokens",
-            Self::NameAsc => "name",
-            Self::RequestsDesc => "requests",
-        }
-    }
 }
 
 use super::sparkline_data::{
@@ -545,6 +538,8 @@ pub struct App {
     pub history_summaries: Vec<PeriodSummary>,
     /// Session summaries (populated when `show_sessions` is true).
     pub detail_sessions: Vec<SessionSummary>,
+    /// Collapsed period dates in History accordion mode.
+    pub(crate) collapsed_history_periods: BTreeSet<NaiveDate>,
     /// Scroll offset for the detail table.
     pub scroll_offset: u16,
     /// Currently selected data row index in the detail table, if any.
@@ -575,6 +570,8 @@ pub struct App {
     pub filter_active: bool,
     /// Current filter input text.
     pub filter_text: String,
+    /// Prior `applied_filter` saved when opening `/` so `Esc` cancels live edits cleanly.
+    filter_backup: String,
     /// Applied filter (empty = no filter).
     pub applied_filter: String,
     /// Whether the in-app `:` command bar is active.
@@ -744,6 +741,11 @@ impl App {
     #[allow(clippy::too_many_lines)]
     #[must_use]
     fn empty_state(config: &Config, initial_scope: Scope, sample_mode: bool) -> Self {
+        let (default_sort_order, default_sort_col) = if config.no_cost {
+            (SortOrder::TokensDesc, SortColumn::Total)
+        } else {
+            (SortOrder::CostDesc, SortColumn::Cost)
+        };
         Self {
             scope: initial_scope,
             group_by: GroupBy::ModelClient,
@@ -772,6 +774,7 @@ impl App {
             detail_total_thinking: 0,
             history_summaries: Vec::new(),
             detail_sessions: Vec::new(),
+            collapsed_history_periods: BTreeSet::new(),
             scroll_offset: 0,
             selected_row: None,
             table_body_rows: 15,
@@ -787,6 +790,7 @@ impl App {
             show_help: false,
             filter_active: false,
             filter_text: String::new(),
+            filter_backup: String::new(),
             applied_filter: String::new(),
             command_active: false,
             command_text: String::new(),
@@ -797,8 +801,8 @@ impl App {
             pending_update_check: false,
             pending_external_action: None,
             api_filter: None,
-            sort_order: SortOrder::CostDesc,
-            sort_column: SortColumn::Cost,
+            sort_order: default_sort_order,
+            sort_column: default_sort_col,
             sort_descending: true,
             terminal_area: Rect::new(0, 0, 120, 30),
             highlight_map: HashMap::new(),
@@ -975,8 +979,9 @@ impl App {
         if terminal_area.height == 0 {
             return false;
         }
+        self.terminal_area = terminal_area;
         let layout = dashboard::dashboard_layout_for_app(terminal_area, self);
-        let next = layout.usage_table.height.saturating_sub(3);
+        let next = super::widgets::usage_table::body_rows_capacity(layout.usage_table);
         let changed = next != self.table_body_rows;
         self.table_body_rows = next;
         changed
@@ -1047,8 +1052,12 @@ impl App {
                 self.handle_update_check_finished(result, *explicit)
             }
             Event::Resize(_, _) => {
-                self.scroll_offset = self.scroll_offset.min(self.max_scroll_offset());
-                self.ensure_selected_visible();
+                if matches!(self.sort_column, SortColumn::Input | SortColumn::Output) {
+                    self.recompute_detail();
+                } else {
+                    self.scroll_offset = self.scroll_offset.min(self.max_scroll_offset());
+                    self.ensure_selected_visible();
+                }
                 self.dirty = true;
                 true
             }
@@ -1160,11 +1169,17 @@ impl App {
             }
             Some(MouseAction::SelectScope(scope)) => self.select_scope(scope),
             Some(MouseAction::TableBack) => self.pop_drill(),
+            Some(MouseAction::TableBreadcrumb(depth)) => self.pop_drill_to(depth),
             Some(MouseAction::SwitchTableTab(TableTab::Profile)) => {
                 self.toggle_inline_or_fullscreen_profile(terminal_area)
             }
             Some(MouseAction::SwitchTableTab(tab)) => self.switch_table_tab(tab),
             Some(MouseAction::SortColumn(col)) => self.sort_by_column(col),
+            Some(MouseAction::ToggleHistoryPeriod(date)) => {
+                self.toggle_history_period_collapse(date)
+            }
+            Some(MouseAction::ToggleHistoryFoldAll) => self.toggle_all_history_periods_collapsed(),
+            Some(MouseAction::CycleGroupBy) => self.cycle_group_by_mode(),
             Some(MouseAction::SelectRow(row)) => self.click_row(row),
             Some(MouseAction::ScrollUp) => self.scroll_up(MOUSE_SCROLL_ROWS),
             Some(MouseAction::ScrollDown) => self.scroll_down(MOUSE_SCROLL_ROWS),
@@ -1653,10 +1668,7 @@ impl App {
                 self.set_notice("API filter cleared".to_string());
                 true
             }
-            StatusBarAction::ToggleCompare => {
-                self.show_compare = !self.show_compare;
-                true
-            }
+            StatusBarAction::ToggleCompare => self.toggle_compare_mode(),
             StatusBarAction::OpenDateRange => self.open_date_range_modal(),
             StatusBarAction::BackOrClear => self.clear_top_filter_or_drill(),
             StatusBarAction::CycleScope => self.cycle_scope_forward(),
@@ -1674,6 +1686,7 @@ impl App {
             StatusBarAction::CycleSortOrder => self.cycle_sort_order(),
             StatusBarAction::StartFilter => {
                 self.filter_active = true;
+                self.filter_backup = self.applied_filter.clone();
                 self.filter_text = self.applied_filter.clone();
                 true
             }
@@ -1963,13 +1976,14 @@ impl App {
                 self.provider_filter_state.clear_hover();
                 true
             }
-            KeyCode::Char('D') => {
-                self.show_compare = !self.show_compare;
-                true
+            KeyCode::Char('D') => self.toggle_compare_mode(),
+            KeyCode::Char('d') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.page_selection_down((self.table_body_rows / 2).max(1))
             }
             KeyCode::Char('d') => self.open_date_range_modal(),
             KeyCode::Char('/') => {
                 self.filter_active = true;
+                self.filter_backup = self.applied_filter.clone();
                 self.filter_text = self.applied_filter.clone();
                 true
             }
@@ -1979,38 +1993,19 @@ impl App {
             KeyCode::Char('m') => self.select_scope(Scope::Month),
             KeyCode::Char('a') => self.select_scope(Scope::AllTime),
             KeyCode::Char('s') => self.cycle_sort_order(),
-            KeyCode::Char('g') => {
-                self.group_by = self.group_by.next();
-                if self.cache_enabled && !self.sample_mode {
-                    self.try_refresh_all_time_base("History refresh failed");
-                }
-                self.prev_models.clear();
-                self.highlight_map.clear();
-                self.recompute_detail();
-                true
-            }
-            KeyCode::Char('h') => {
-                self.clear_drill_state();
-                self.show_history = !self.show_history;
-                if self.show_history {
-                    self.show_sessions = false;
-                }
-                self.selected_row = None;
-                self.scroll_offset = 0;
-                self.recompute_detail();
-                true
-            }
-            KeyCode::Char('e') => {
-                self.clear_drill_state();
-                self.show_sessions = !self.show_sessions;
-                if self.show_sessions {
-                    self.show_history = false;
-                }
-                self.selected_row = None;
-                self.scroll_offset = 0;
-                self.recompute_detail();
-                true
-            }
+            KeyCode::Char('g') => self.cycle_group_by_mode(),
+            KeyCode::Char(' ') if self.show_history => self.toggle_selected_history_collapse(),
+            KeyCode::Char('H') if self.show_history => self.toggle_all_history_periods_collapsed(),
+            KeyCode::Char('h') => self.switch_table_tab(if self.show_history {
+                TableTab::Models
+            } else {
+                TableTab::History
+            }),
+            KeyCode::Char('e') => self.switch_table_tab(if self.show_sessions {
+                TableTab::Models
+            } else {
+                TableTab::Sessions
+            }),
             KeyCode::Char('c') => {
                 self.recompute_heatmap();
                 self.fullscreen = FullscreenView::Heatmap;
@@ -2043,6 +2038,13 @@ impl App {
             }
             KeyCode::Char('j') | KeyCode::Down => self.move_selection_down(),
             KeyCode::Char('k') | KeyCode::Up => self.move_selection_up(),
+            KeyCode::PageDown => self.page_selection_down(self.table_body_rows.max(1)),
+            KeyCode::PageUp => self.page_selection_up(self.table_body_rows.max(1)),
+            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.page_selection_up((self.table_body_rows / 2).max(1))
+            }
+            KeyCode::Home => self.move_selection_first(),
+            KeyCode::End | KeyCode::Char('G') => self.move_selection_last(),
             KeyCode::Left => {
                 let new_scope = match self.scope {
                     Scope::Today | Scope::Week => Scope::Today,
@@ -2081,8 +2083,31 @@ impl App {
         true
     }
 
+    fn toggle_compare_mode(&mut self) -> bool {
+        self.show_compare = !self.show_compare;
+        if !self.show_compare && self.sort_column == SortColumn::Delta {
+            self.fallback_sort_from_hidden();
+        }
+        self.recompute_detail();
+        true
+    }
+
+    fn fallback_sort_from_hidden(&mut self) {
+        if self.no_cost {
+            self.sort_column = SortColumn::Total;
+            self.sort_order = SortOrder::TokensDesc;
+        } else {
+            self.sort_column = SortColumn::Cost;
+            self.sort_order = SortOrder::CostDesc;
+        }
+        self.sort_descending = true;
+    }
+
     fn cycle_sort_order(&mut self) -> bool {
         self.sort_order = self.sort_order.next();
+        if self.no_cost && self.sort_order == SortOrder::CostDesc {
+            self.sort_order = self.sort_order.next();
+        }
         let (col, desc) = match self.sort_order {
             SortOrder::CostDesc => (SortColumn::Cost, true),
             SortOrder::TokensDesc => (SortColumn::Total, true),
@@ -2096,9 +2121,6 @@ impl App {
     }
 
     fn sort_by_column(&mut self, col: SortColumn) -> bool {
-        if self.show_history {
-            return false;
-        }
         if self.sort_column == col {
             self.sort_descending = !self.sort_descending;
         } else {
@@ -2300,6 +2322,9 @@ impl App {
         self.clear_drill_state();
         self.show_history = tab == TableTab::History;
         self.show_sessions = tab == TableTab::Sessions;
+        if !self.show_sessions && self.sort_column == SortColumn::Date {
+            self.fallback_sort_from_hidden();
+        }
         self.selected_row = None;
         self.scroll_offset = 0;
         self.recompute_detail();
@@ -2554,11 +2579,18 @@ impl App {
         }
     }
 
+    #[must_use]
+    pub(crate) fn can_drill_selected(&self) -> bool {
+        self.drill_target
+            .as_ref()
+            .is_none_or(|t| t.session_id.is_none())
+    }
+
     fn click_row(&mut self, row: usize) -> bool {
         if row >= self.selectable_row_count() {
             return false;
         }
-        if self.selected_row == Some(row) && !self.show_sessions {
+        if self.selected_row == Some(row) && self.can_drill_selected() {
             return self.drill_selected();
         }
         self.selected_row = Some(row);
@@ -2577,6 +2609,7 @@ impl App {
                     DrillTarget {
                         model: None,
                         client: Some(mu.provider.clone()),
+                        session_id: None,
                     },
                     label,
                 ))
@@ -2590,6 +2623,7 @@ impl App {
                     DrillTarget {
                         model: Some(mu.model.clone()),
                         client: None,
+                        session_id: None,
                     },
                     label,
                 ))
@@ -2607,7 +2641,14 @@ impl App {
                     (None, Some(c)) => display::display_client(c).into_owned(),
                     (None, None) => return None,
                 };
-                Some((DrillTarget { model, client }, label))
+                Some((
+                    DrillTarget {
+                        model,
+                        client,
+                        session_id: None,
+                    },
+                    label,
+                ))
             }
         }
     }
@@ -2617,59 +2658,41 @@ impl App {
             return false;
         };
 
-        if self.show_sessions {
+        if !self.can_drill_selected() {
             return false;
         }
 
-        if self.show_history {
-            let row = match self.history_row_at(idx) {
-                Some(HistoryRow::Period(summary)) => (summary.clone(), None),
-                Some(HistoryRow::Model(summary, mu)) => (summary.clone(), Some(mu.clone())),
-                None => return false,
+        if self.show_sessions {
+            let Some(sess) = self.detail_sessions.get(idx).cloned() else {
+                return false;
             };
-            let (summary, maybe_model) = row;
-            let is_weekly = matches!(self.scope, Scope::Month | Scope::AllTime);
-            if let Some(mu) = maybe_model {
-                let Some((target, target_label)) = self.drill_target_for_model(&mu) else {
-                    return false;
-                };
-                self.push_drill_snapshot();
-                self.show_history = false;
-                self.show_sessions = true;
-                self.drill_period = Some(DrillPeriod {
-                    date: summary.date,
-                    label: summary.label.clone(),
-                    is_weekly,
-                });
-                self.drill_target = Some(target);
-                self.drill_breadcrumb = Some(format!(
-                    "{} · History › {} › {target_label} · Sessions",
-                    self.scope.label(),
-                    summary.label
-                ));
-                self.selected_row = None;
-                self.scroll_offset = 0;
-                self.recompute_detail();
-                return true;
-            }
+            let sess_label = super::widgets::usage_table::format_session_label(
+                &sess.session_id,
+                &display::display_model(sess.effective_raw_dominant_model()),
+            );
             self.push_drill_snapshot();
-            self.show_history = false;
             self.show_sessions = false;
-            self.drill_period = Some(DrillPeriod {
-                date: summary.date,
-                label: summary.label.clone(),
-                is_weekly,
+            self.show_history = false;
+            if self.sort_column == SortColumn::Date {
+                self.fallback_sort_from_hidden();
+            }
+            self.drill_target = Some(DrillTarget {
+                model: None,
+                client: None,
+                session_id: Some(sess.session_id),
             });
-            self.drill_target = None;
-            self.drill_breadcrumb = Some(format!(
-                "{} · History › {}",
-                self.scope.label(),
-                summary.label
-            ));
+            self.drill_breadcrumb = Some(match &self.drill_breadcrumb {
+                Some(parent) => format!("{parent} › {sess_label}"),
+                None => format!("{} · Sessions › {sess_label}", self.detail_scope_label()),
+            });
             self.selected_row = None;
             self.scroll_offset = 0;
             self.recompute_detail();
             return true;
+        }
+
+        if self.show_history {
+            return self.drill_history_row(idx);
         }
 
         let Some(mu) = self.detail_models.get(idx).cloned() else {
@@ -2685,8 +2708,56 @@ impl App {
         self.drill_target = Some(target);
         self.drill_breadcrumb = Some(match &self.drill_breadcrumb {
             Some(parent) => format!("{parent} › {target_label} · Sessions"),
-            None => format!("{} › {target_label} · Sessions", self.scope.label()),
+            None => format!("{} › {target_label} · Sessions", self.detail_scope_label()),
         });
+        self.selected_row = None;
+        self.scroll_offset = 0;
+        self.recompute_detail();
+        true
+    }
+
+    fn drill_history_row(&mut self, idx: usize) -> bool {
+        let row = match self.history_row_at(idx) {
+            Some(HistoryRow::Period(summary)) => (summary.clone(), None),
+            Some(HistoryRow::Model(summary, mu)) => (summary.clone(), Some(mu.clone())),
+            None => return false,
+        };
+        let (summary, maybe_model) = row;
+        let is_weekly = self.history_uses_weekly();
+        if let Some(mu) = maybe_model {
+            let Some((target, target_label)) = self.drill_target_for_model(&mu) else {
+                return false;
+            };
+            self.push_drill_snapshot();
+            self.show_history = false;
+            self.show_sessions = true;
+            self.drill_period = Some(DrillPeriod {
+                date: summary.date,
+                label: summary.label.clone(),
+                is_weekly,
+            });
+            self.drill_target = Some(target);
+            self.drill_breadcrumb = Some(format!(
+                "{} · History › {} › {target_label} · Sessions",
+                self.detail_scope_label(),
+                summary.label
+            ));
+        } else {
+            self.push_drill_snapshot();
+            self.show_history = false;
+            self.show_sessions = false;
+            self.drill_period = Some(DrillPeriod {
+                date: summary.date,
+                label: summary.label.clone(),
+                is_weekly,
+            });
+            self.drill_target = None;
+            self.drill_breadcrumb = Some(format!(
+                "{} · History › {}",
+                self.detail_scope_label(),
+                summary.label
+            ));
+        }
         self.selected_row = None;
         self.scroll_offset = 0;
         self.recompute_detail();
@@ -2699,6 +2770,9 @@ impl App {
         };
         self.show_history = snapshot.show_history;
         self.show_sessions = snapshot.show_sessions;
+        if !self.show_sessions && self.sort_column == SortColumn::Date {
+            self.fallback_sort_from_hidden();
+        }
         self.selected_row = snapshot.selected_row;
         self.scroll_offset = snapshot.scroll_offset;
         self.drill_period = snapshot.drill_period;
@@ -2706,6 +2780,16 @@ impl App {
         self.drill_breadcrumb = snapshot.drill_breadcrumb;
         self.recompute_detail();
         true
+    }
+
+    fn pop_drill_to(&mut self, depth: usize) -> bool {
+        if depth >= self.drill_stack.len() {
+            return false;
+        }
+        while self.drill_stack.len() > depth + 1 {
+            self.drill_stack.pop();
+        }
+        self.pop_drill()
     }
 
     fn push_drill_snapshot(&mut self) {
@@ -2728,6 +2812,15 @@ impl App {
     }
 
     #[must_use]
+    pub(crate) fn visible_models_len(&self, summary: &PeriodSummary) -> usize {
+        if self.collapsed_history_periods.contains(&summary.date) {
+            0
+        } else {
+            summary.models.len()
+        }
+    }
+
+    #[must_use]
     fn history_row_at(&self, row_idx: usize) -> Option<HistoryRow<'_>> {
         let mut cursor = 0usize;
         for summary in &self.history_summaries {
@@ -2735,15 +2828,75 @@ impl App {
                 return Some(HistoryRow::Period(summary));
             }
             cursor = cursor.saturating_add(1);
-            if row_idx < cursor.saturating_add(summary.models.len()) {
+            let sub_len = self.visible_models_len(summary);
+            if row_idx < cursor.saturating_add(sub_len) {
                 return Some(HistoryRow::Model(
                     summary,
                     &summary.models[row_idx - cursor],
                 ));
             }
-            cursor = cursor.saturating_add(summary.models.len());
+            cursor = cursor.saturating_add(sub_len);
         }
         None
+    }
+
+    #[must_use]
+    fn history_period_row_index(&self, date: NaiveDate) -> Option<usize> {
+        let mut cursor = 0usize;
+        for summary in &self.history_summaries {
+            if summary.date == date {
+                return Some(cursor);
+            }
+            cursor = cursor
+                .saturating_add(1)
+                .saturating_add(self.visible_models_len(summary));
+        }
+        None
+    }
+
+    fn toggle_history_period_collapse(&mut self, date: NaiveDate) -> bool {
+        if !self.show_history || self.history_summaries.is_empty() {
+            return false;
+        }
+        if !self.collapsed_history_periods.remove(&date) {
+            self.collapsed_history_periods.insert(date);
+        }
+        self.selected_row = self.history_period_row_index(date);
+        self.cached_column_widths = ColumnWidths::from_app(self);
+        self.validate_selection();
+        true
+    }
+
+    fn toggle_selected_history_collapse(&mut self) -> bool {
+        let Some(idx) = self.selected_row else {
+            return false;
+        };
+        let Some(date) = self.history_row_at(idx).map(|row| match row {
+            HistoryRow::Period(s) | HistoryRow::Model(s, _) => s.date,
+        }) else {
+            return false;
+        };
+        self.toggle_history_period_collapse(date)
+    }
+
+    fn toggle_all_history_periods_collapsed(&mut self) -> bool {
+        if !self.show_history || self.history_summaries.is_empty() {
+            return false;
+        }
+        let all_collapsed = self
+            .history_summaries
+            .iter()
+            .all(|s| self.collapsed_history_periods.contains(&s.date));
+        if all_collapsed {
+            self.collapsed_history_periods.clear();
+        } else {
+            for s in &self.history_summaries {
+                self.collapsed_history_periods.insert(s.date);
+            }
+        }
+        self.cached_column_widths = ColumnWidths::from_app(self);
+        self.validate_selection();
+        true
     }
 
     #[must_use]
@@ -2753,7 +2906,7 @@ impl App {
         } else if self.show_history {
             self.history_summaries
                 .iter()
-                .map(|summary| 1usize.saturating_add(summary.models.len()))
+                .map(|summary| 1usize.saturating_add(self.visible_models_len(summary)))
                 .sum()
         } else {
             self.detail_models.len()
@@ -2762,20 +2915,9 @@ impl App {
 
     #[must_use]
     fn max_scroll_offset(&self) -> u16 {
-        let row_count = self.rendered_row_count();
         let selectable = self.selectable_row_count();
-        let body_rows = usize::from(self.table_body_rows);
-        let raw_max = if body_rows > 0 {
-            row_count.saturating_sub(body_rows)
-        } else {
-            row_count.saturating_sub(1)
-        };
-        let capped = if selectable > 0 {
-            raw_max.min(selectable.saturating_sub(1))
-        } else {
-            0
-        };
-        u16::try_from(capped).unwrap_or(u16::MAX)
+        let body_rows = usize::from(self.table_body_rows.max(1));
+        u16::try_from(selectable.saturating_sub(body_rows)).unwrap_or(u16::MAX)
     }
 
     fn clamp_selected_to_viewport(&mut self) {
@@ -2864,6 +3006,69 @@ impl App {
             Some(idx) => idx - 1,
         };
         self.selected_row = Some(next);
+        self.ensure_selected_visible();
+        true
+    }
+
+    fn page_selection_down(&mut self, step: u16) -> bool {
+        let count = self.selectable_row_count();
+        if count == 0 {
+            return false;
+        }
+        let step_usize = usize::from(step.max(1));
+        let next = match self.selected_row {
+            None => step_usize.saturating_sub(1).min(count - 1),
+            Some(idx) if idx + 1 < count => idx.saturating_add(step_usize).min(count - 1),
+            Some(_) => return false,
+        };
+        self.selected_row = Some(next);
+        self.ensure_selected_visible();
+        true
+    }
+
+    fn page_selection_up(&mut self, step: u16) -> bool {
+        let count = self.selectable_row_count();
+        if count == 0 {
+            return false;
+        }
+        let step_usize = usize::from(step.max(1));
+        let next = match self.selected_row {
+            None => {
+                if self.scroll_offset > 0 {
+                    return self.scroll_up(step);
+                }
+                return false;
+            }
+            Some(0) => return false,
+            Some(idx) => idx.saturating_sub(step_usize),
+        };
+        self.selected_row = Some(next);
+        self.ensure_selected_visible();
+        true
+    }
+
+    fn move_selection_first(&mut self) -> bool {
+        if self.selectable_row_count() == 0 {
+            return false;
+        }
+        if self.selected_row == Some(0) && self.scroll_offset == 0 {
+            return false;
+        }
+        self.selected_row = Some(0);
+        self.scroll_offset = 0;
+        true
+    }
+
+    fn move_selection_last(&mut self) -> bool {
+        let count = self.selectable_row_count();
+        if count == 0 {
+            return false;
+        }
+        let last = count - 1;
+        if self.selected_row == Some(last) {
+            return false;
+        }
+        self.selected_row = Some(last);
         self.ensure_selected_visible();
         true
     }
@@ -3499,21 +3704,31 @@ impl App {
         match key.code {
             KeyCode::Enter => {
                 self.filter_active = false;
-                self.applied_filter = self.filter_text.clone();
-                self.reset_view_state();
+                if self.applied_filter != self.filter_text {
+                    self.applied_filter = self.filter_text.clone();
+                    self.reset_view_state();
+                }
                 true
             }
             KeyCode::Esc => {
                 self.filter_active = false;
                 self.filter_text.clear();
+                if self.applied_filter != self.filter_backup {
+                    self.applied_filter = self.filter_backup.clone();
+                    self.reset_view_state();
+                }
                 true
             }
             KeyCode::Char(c) => {
                 self.filter_text.push(c);
+                self.applied_filter = self.filter_text.clone();
+                self.reset_view_state();
                 true
             }
             KeyCode::Backspace => {
                 self.filter_text.pop();
+                self.applied_filter = self.filter_text.clone();
+                self.reset_view_state();
                 true
             }
             _ => false,
@@ -4484,17 +4699,6 @@ impl App {
         })
     }
 
-    #[must_use]
-    fn rendered_row_count(&self) -> usize {
-        table_row_count(
-            &self.detail_models,
-            &self.history_summaries,
-            &self.detail_sessions,
-            self.show_history,
-            self.show_sessions,
-        )
-    }
-
     #[allow(clippy::too_many_lines)]
     fn recompute_cards(&mut self) {
         let tz = self.config.timezone;
@@ -4730,14 +4934,62 @@ impl App {
             filtered
         };
 
-        // For All Time, merge historical base models with current window unless dirty.
-        let use_base = include_all_time_base && !self.all_time_base_dirty;
+        // For All Time, merge historical base models with current window unless dirty or single-session drilled.
+        let session_drill_target = self
+            .drill_target
+            .as_ref()
+            .filter(|t| t.session_id.is_some());
+        let use_base =
+            include_all_time_base && !self.all_time_base_dirty && session_drill_target.is_none();
 
-        // Aggregate into model-level breakdown for the selected scope (or drilled period).
-        // Avoid calling `aggregate_daily_refs_in` when `AllTime` weekly drill-down uses
-        // weekly summaries directly.
+        // Aggregate into model-level breakdown for the selected scope (or drilled period/session).
         let mut daily_summaries: Option<Vec<PeriodSummary>> = None;
-        let mut models = if let Some(ref period) = self.drill_period {
+        let mut models = if let Some(target) = session_drill_target {
+            let mut in_mem: Vec<&Record> = period_filtered
+                .iter()
+                .copied()
+                .filter(|r| matches_drill_target(r, target))
+                .collect();
+            let owned_hist: Vec<Record>;
+            if in_mem.is_empty()
+                && !self.sample_mode
+                && self.cache_enabled
+                && (self.drill_period.is_some()
+                    || (self.custom_range.is_none() && self.scope == Scope::AllTime))
+            {
+                if let Some(records) = load_historical_session_records(
+                    &mut self.read_cache,
+                    &self.config.providers,
+                    self.no_cost,
+                    self.pricing.as_ref(),
+                    self.drill_period.as_ref(),
+                    self.cached_records.is_empty(),
+                ) {
+                    owned_hist = records;
+                    in_mem = owned_hist
+                        .iter()
+                        .filter(|r| {
+                            self.provider_enabled(r.provider.as_ref())
+                                && match self.api_filter.as_deref() {
+                                    Some(api) => record_matches_api(r, api),
+                                    None => true,
+                                }
+                                && {
+                                    let d = timestamp::date_for(r.timestamp, tz);
+                                    d >= since && until.is_none_or(|u| d <= u)
+                                }
+                                && self
+                                    .drill_period
+                                    .as_ref()
+                                    .is_none_or(|p| record_in_period(r, p, tz))
+                                && matches_drill_target(r, target)
+                        })
+                        .collect();
+                }
+            }
+            let summaries = rollup::aggregate_daily_refs_in(&in_mem, tz);
+            aggregate_summaries_to_models(&summaries, self.group_by)
+        } else if let Some(ref period) = self.drill_period {
             if use_base && period.is_weekly {
                 let window_weekly = rollup::aggregate_weekly_refs_in(&filtered_for_base, tz);
                 let base_weekly = match self.api_filter.as_deref() {
@@ -4808,11 +5060,16 @@ impl App {
         }
 
         // Compute previous-period per-model comparison map BEFORE delta sorting so sorting by Δ% sees current deltas.
+        // Skip comparison when drilled into a specific period, model/client, or session.
         self.prev_model_costs.clear();
         self.prev_model_tokens.clear();
-        let prev_range = match &self.custom_range {
-            Some(range) => previous_custom_range(range),
-            None => previous_period_range(self.scope, today),
+        let prev_range = if self.drill_period.is_some() || self.drill_target.is_some() {
+            None
+        } else {
+            match &self.custom_range {
+                Some(range) => previous_custom_range(range),
+                None => previous_period_range(self.scope, today),
+            }
         };
         if let Some((prev_since, prev_until)) = prev_range {
             let prev_filtered: Vec<&Record> = source_slice
@@ -4852,17 +5109,8 @@ impl App {
             self.detail_prev_total_tokens = None;
         }
 
-        // Apply active column sort order deterministically.
-        sort_models_by(
-            &mut models,
-            self.sort_column,
-            self.sort_descending,
-            self.group_by,
-            self.no_cost,
-            &self.prev_model_costs,
-            &self.prev_model_tokens,
-        );
-
+        // Assign aggregate totals BEFORE sorting/column folding check so `ColumnWidths::from_app`
+        // sees accurate `detail_total_*` when computing active folding and Share%.
         self.detail_total_cost = models.iter().map(|m| m.cost_usd).sum();
         self.detail_total_unpriced = if self.no_cost {
             0
@@ -4899,6 +5147,7 @@ impl App {
                     .unwrap_or_else(|| rollup::aggregate_daily_refs_in(&period_filtered, tz))
             };
 
+            let folding = super::widgets::usage_table::active_folding(self.terminal_area, self);
             // Regroup, filter, and sort models within each period based on current settings
             for summary in &mut self.history_summaries {
                 summary.models = rollup::aggregate_summaries_to_models(
@@ -4915,6 +5164,7 @@ impl App {
                     self.sort_descending,
                     self.group_by,
                     self.no_cost,
+                    folding,
                     &self.prev_model_costs,
                     &self.prev_model_tokens,
                 );
@@ -4966,7 +5216,10 @@ impl App {
             let needs_historical_cache = !self.sample_mode
                 && match self.drill_period {
                     Some(ref period) => period.date < window_cutoff,
-                    None => self.scope == Scope::AllTime,
+                    None => self
+                        .custom_range
+                        .as_ref()
+                        .map_or(self.scope == Scope::AllTime, CustomDateRange::is_all_time),
                 };
             let loaded_historical = if needs_historical_cache {
                 load_historical_session_records(
@@ -4988,6 +5241,10 @@ impl App {
                         && match self.api_filter.as_deref() {
                             Some(api) => record_matches_api(r, api),
                             None => true,
+                        }
+                        && {
+                            let d = timestamp::date_for(r.timestamp, tz);
+                            d >= since && until.is_none_or(|u| d <= u)
                         }
                 });
                 if let Some(ref period) = self.drill_period {
@@ -5014,23 +5271,46 @@ impl App {
             if let Some(ref fl) = filter_lower {
                 sessions.retain(|s| matches_session_filter(s, fl));
             }
-            sort_sessions_by(&mut sessions, self.sort_column, self.sort_descending);
-
             self.detail_total_cost = sessions.iter().map(|s| s.cost).sum();
-            self.detail_total_unpriced = 0;
+            self.detail_total_unpriced = if self.no_cost {
+                0
+            } else {
+                sessions.iter().map(|s| s.unpriced_requests).sum()
+            };
             self.detail_total_tokens = sessions.iter().map(|s| s.total_tokens).sum();
-            self.detail_total_requests = 0;
+            self.detail_total_requests = sessions.iter().map(|s| s.request_count).sum();
             self.detail_total_input = sessions.iter().map(|s| s.input_tokens).sum();
             self.detail_total_output = sessions.iter().map(|s| s.output_tokens).sum();
             self.detail_total_cache_read = sessions.iter().map(|s| s.cache_read_tokens).sum();
             self.detail_total_cache_write = sessions.iter().map(|s| s.cache_creation_tokens).sum();
             self.detail_total_thinking = sessions.iter().map(|s| s.thinking_tokens).sum();
             self.detail_sessions = sessions;
+            self.cached_column_widths = ColumnWidths::from_app(self);
+            let folding = super::widgets::usage_table::active_folding(self.terminal_area, self);
+            sort_sessions_by(
+                &mut self.detail_sessions,
+                self.sort_column,
+                self.sort_descending,
+                self.no_cost,
+                folding,
+            );
         } else {
             self.detail_sessions.clear();
+            self.cached_column_widths = ColumnWidths::from_app(self);
+            if !self.show_history {
+                let folding = super::widgets::usage_table::active_folding(self.terminal_area, self);
+                sort_models_by(
+                    &mut self.detail_models,
+                    self.sort_column,
+                    self.sort_descending,
+                    self.group_by,
+                    self.no_cost,
+                    folding,
+                    &self.prev_model_costs,
+                    &self.prev_model_tokens,
+                );
+            }
         }
-
-        self.cached_column_widths = ColumnWidths::from_app(self);
         if self.applied_filter.is_empty()
             && self.api_filter.is_none()
             && self.disabled_providers.is_empty()
@@ -5270,6 +5550,11 @@ fn record_in_period(record: &Record, period: &DrillPeriod, tz: TimezoneMode) -> 
 }
 
 fn matches_drill_target(record: &Record, target: &DrillTarget) -> bool {
+    if let Some(ref sid) = target.session_id {
+        if record.session_id.as_deref() != Some(sid.as_str()) {
+            return false;
+        }
+    }
     if let Some(ref client) = target.client {
         if record.provider.as_ref() != client.as_str() {
             return false;
@@ -5400,41 +5685,116 @@ fn sort_sessions(sessions: &mut [SessionSummary], order: SortOrder) {
         SortOrder::NameAsc => (SortColumn::Name, false),
         SortOrder::RequestsDesc => (SortColumn::Requests, true),
     };
-    sort_sessions_by(sessions, col, desc);
+    sort_sessions_by(sessions, col, desc, false, (false, false, false));
 }
 
-fn sort_sessions_by(sessions: &mut [SessionSummary], col: SortColumn, desc: bool) {
+fn cmp_opt_f64_none_last(a: Option<f64>, b: Option<f64>, desc: bool) -> std::cmp::Ordering {
+    match (a, b) {
+        (Some(x), Some(y)) => {
+            let ord = x.total_cmp(&y);
+            if desc {
+                ord.reverse()
+            } else {
+                ord
+            }
+        }
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => std::cmp::Ordering::Equal,
+    }
+}
+
+fn sort_sessions_by(
+    sessions: &mut [SessionSummary],
+    col: SortColumn,
+    desc: bool,
+    no_cost: bool,
+    (fold_cache_read, fold_cache_write, fold_thinking): (bool, bool, bool),
+) {
+    let folded_in = |s: &SessionSummary| {
+        s.input_tokens
+            .saturating_add(if fold_cache_read {
+                s.cache_read_tokens
+            } else {
+                0
+            })
+            .saturating_add(if fold_cache_write {
+                s.cache_creation_tokens
+            } else {
+                0
+            })
+    };
+    let folded_out = |s: &SessionSummary| {
+        s.output_tokens
+            .saturating_add(if fold_thinking { s.thinking_tokens } else { 0 })
+    };
+    let avg_req = |s: &SessionSummary| -> Option<f64> {
+        if s.request_count == 0 {
+            None
+        } else if no_cost {
+            Some(s.total_tokens as f64 / s.request_count as f64)
+        } else {
+            Some(s.cost / s.request_count as f64)
+        }
+    };
     sessions.sort_by(|a, b| {
         let primary = match col {
-            SortColumn::Name => a.session_id.cmp(&b.session_id),
-            SortColumn::Api => api_provider_label(a.effective_raw_dominant_model())
-                .cmp(api_provider_label(b.effective_raw_dominant_model())),
-            SortColumn::Client => a.client.cmp(&b.client),
-            SortColumn::Requests => a.date.cmp(&b.date),
-            SortColumn::Input => a.input_tokens.cmp(&b.input_tokens),
-            SortColumn::Output => a.output_tokens.cmp(&b.output_tokens),
-            SortColumn::CacheRead => a.cache_read_tokens.cmp(&b.cache_read_tokens),
-            SortColumn::CacheWrite => a.cache_creation_tokens.cmp(&b.cache_creation_tokens),
-            SortColumn::CacheHit => {
-                let ratio = |s: &SessionSummary| {
-                    let denom = s
-                        .input_tokens
-                        .saturating_add(s.cache_read_tokens)
-                        .saturating_add(s.cache_creation_tokens);
-                    if denom == 0 {
-                        0.0
-                    } else {
-                        s.cache_read_tokens as f64 / denom as f64
+            SortColumn::CacheHit => cmp_opt_f64_none_last(
+                crate::render::helpers::cache_hit_pct(
+                    a.input_tokens,
+                    a.cache_read_tokens,
+                    a.cache_creation_tokens,
+                ),
+                crate::render::helpers::cache_hit_pct(
+                    b.input_tokens,
+                    b.cache_read_tokens,
+                    b.cache_creation_tokens,
+                ),
+                desc,
+            ),
+            SortColumn::AvgPerReq => cmp_opt_f64_none_last(avg_req(a), avg_req(b), desc),
+            other => {
+                let ord = match other {
+                    SortColumn::Name => {
+                        let la = super::widgets::usage_table::format_session_label(
+                            &a.session_id,
+                            &display::display_model(a.effective_raw_dominant_model()),
+                        );
+                        let lb = super::widgets::usage_table::format_session_label(
+                            &b.session_id,
+                            &display::display_model(b.effective_raw_dominant_model()),
+                        );
+                        la.cmp(&lb)
                     }
+                    SortColumn::Date => a.date.cmp(&b.date),
+                    SortColumn::Api => api_provider_label(a.effective_raw_dominant_model())
+                        .cmp(api_provider_label(b.effective_raw_dominant_model())),
+                    SortColumn::Client => a.client.cmp(&b.client),
+                    SortColumn::Requests => a.request_count.cmp(&b.request_count),
+                    SortColumn::Input => folded_in(a).cmp(&folded_in(b)),
+                    SortColumn::Output => folded_out(a).cmp(&folded_out(b)),
+                    SortColumn::CacheRead => a.cache_read_tokens.cmp(&b.cache_read_tokens),
+                    SortColumn::CacheWrite => a.cache_creation_tokens.cmp(&b.cache_creation_tokens),
+                    SortColumn::Thinking => a.thinking_tokens.cmp(&b.thinking_tokens),
+                    SortColumn::Total => a.total_tokens.cmp(&b.total_tokens),
+                    SortColumn::Share => {
+                        if no_cost {
+                            a.total_tokens.cmp(&b.total_tokens)
+                        } else {
+                            a.cost.total_cmp(&b.cost)
+                        }
+                    }
+                    SortColumn::Cost | SortColumn::Delta => a.cost.total_cmp(&b.cost),
+                    SortColumn::CacheHit | SortColumn::AvgPerReq => unreachable!(),
                 };
-                ratio(a).total_cmp(&ratio(b))
+                if desc {
+                    ord.reverse()
+                } else {
+                    ord
+                }
             }
-            SortColumn::Thinking => a.thinking_tokens.cmp(&b.thinking_tokens),
-            SortColumn::Total => a.total_tokens.cmp(&b.total_tokens),
-            SortColumn::Cost | SortColumn::Delta => a.cost.total_cmp(&b.cost),
         };
-        let ordered = if desc { primary.reverse() } else { primary };
-        ordered
+        primary
             .then_with(|| b.cost.total_cmp(&a.cost))
             .then_with(|| a.session_id.cmp(&b.session_id))
     });
@@ -5488,59 +5848,102 @@ fn model_sort_delta(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn sort_models_by(
     models: &mut [ModelUsage],
     col: SortColumn,
     desc: bool,
     group_by: GroupBy,
     no_cost: bool,
+    (fold_cache_read, fold_cache_write, fold_thinking): (bool, bool, bool),
     prev_costs: &HashMap<String, f64>,
     prev_tokens: &HashMap<String, u64>,
 ) {
+    let folded_in = |m: &ModelUsage| {
+        m.input_tokens
+            .saturating_add(if fold_cache_read {
+                m.cache_read_tokens
+            } else {
+                0
+            })
+            .saturating_add(if fold_cache_write {
+                m.cache_creation_tokens
+            } else {
+                0
+            })
+    };
+    let folded_out = |m: &ModelUsage| {
+        m.output_tokens
+            .saturating_add(if fold_thinking { m.thinking_tokens } else { 0 })
+    };
+    let avg_req = |m: &ModelUsage| -> Option<f64> {
+        if m.request_count == 0 {
+            None
+        } else if no_cost {
+            Some(m.total_tokens() as f64 / m.request_count as f64)
+        } else {
+            Some(m.cost_usd / m.request_count as f64)
+        }
+    };
     models.sort_by(|a, b| {
         let primary = match col {
-            SortColumn::Name => {
-                if group_by == GroupBy::Client {
-                    display::display_client(&a.provider).cmp(&display::display_client(&b.provider))
+            SortColumn::CacheHit => cmp_opt_f64_none_last(
+                crate::render::helpers::cache_hit_pct(
+                    a.input_tokens,
+                    a.cache_read_tokens,
+                    a.cache_creation_tokens,
+                ),
+                crate::render::helpers::cache_hit_pct(
+                    b.input_tokens,
+                    b.cache_read_tokens,
+                    b.cache_creation_tokens,
+                ),
+                desc,
+            ),
+            SortColumn::AvgPerReq => cmp_opt_f64_none_last(avg_req(a), avg_req(b), desc),
+            other => {
+                let ord = match other {
+                    SortColumn::Name => {
+                        if group_by == GroupBy::Client {
+                            display::display_client(&a.provider)
+                                .cmp(&display::display_client(&b.provider))
+                        } else {
+                            display::display_model(&a.model).cmp(&display::display_model(&b.model))
+                        }
+                    }
+                    SortColumn::Api => api_provider_label(a.effective_raw_model())
+                        .cmp(api_provider_label(b.effective_raw_model())),
+                    SortColumn::Client => display::display_client(&a.provider)
+                        .cmp(&display::display_client(&b.provider)),
+                    SortColumn::Requests => a.request_count.cmp(&b.request_count),
+                    SortColumn::Input => folded_in(a).cmp(&folded_in(b)),
+                    SortColumn::Output => folded_out(a).cmp(&folded_out(b)),
+                    SortColumn::CacheRead => a.cache_read_tokens.cmp(&b.cache_read_tokens),
+                    SortColumn::CacheWrite => a.cache_creation_tokens.cmp(&b.cache_creation_tokens),
+                    SortColumn::Thinking => a.thinking_tokens.cmp(&b.thinking_tokens),
+                    SortColumn::Total => a.total_tokens().cmp(&b.total_tokens()),
+                    SortColumn::Share | SortColumn::Cost | SortColumn::Date => {
+                        if no_cost {
+                            a.total_tokens().cmp(&b.total_tokens())
+                        } else {
+                            a.cost_usd.total_cmp(&b.cost_usd)
+                        }
+                    }
+                    SortColumn::Delta => {
+                        let da = model_sort_delta(a, group_by, no_cost, prev_costs, prev_tokens);
+                        let db = model_sort_delta(b, group_by, no_cost, prev_costs, prev_tokens);
+                        da.total_cmp(&db)
+                    }
+                    SortColumn::CacheHit | SortColumn::AvgPerReq => unreachable!(),
+                };
+                if desc {
+                    ord.reverse()
                 } else {
-                    a.model.cmp(&b.model)
+                    ord
                 }
             }
-            SortColumn::Api => api_provider_label(a.effective_raw_model())
-                .cmp(api_provider_label(b.effective_raw_model())),
-            SortColumn::Client => {
-                display::display_client(&a.provider).cmp(&display::display_client(&b.provider))
-            }
-            SortColumn::Requests => a.request_count.cmp(&b.request_count),
-            SortColumn::Input => a.input_tokens.cmp(&b.input_tokens),
-            SortColumn::Output => a.output_tokens.cmp(&b.output_tokens),
-            SortColumn::CacheRead => a.cache_read_tokens.cmp(&b.cache_read_tokens),
-            SortColumn::CacheWrite => a.cache_creation_tokens.cmp(&b.cache_creation_tokens),
-            SortColumn::CacheHit => {
-                let ratio = |m: &ModelUsage| {
-                    let denom = m
-                        .input_tokens
-                        .saturating_add(m.cache_read_tokens)
-                        .saturating_add(m.cache_creation_tokens);
-                    if denom == 0 {
-                        0.0
-                    } else {
-                        m.cache_read_tokens as f64 / denom as f64
-                    }
-                };
-                ratio(a).total_cmp(&ratio(b))
-            }
-            SortColumn::Thinking => a.thinking_tokens.cmp(&b.thinking_tokens),
-            SortColumn::Total => a.total_tokens().cmp(&b.total_tokens()),
-            SortColumn::Cost => a.cost_usd.total_cmp(&b.cost_usd),
-            SortColumn::Delta => {
-                let da = model_sort_delta(a, group_by, no_cost, prev_costs, prev_tokens);
-                let db = model_sort_delta(b, group_by, no_cost, prev_costs, prev_tokens);
-                da.total_cmp(&db)
-            }
         };
-        let ordered = if desc { primary.reverse() } else { primary };
-        ordered
+        primary
             .then_with(|| a.model.cmp(&b.model))
             .then_with(|| a.provider.cmp(&b.provider))
     });
@@ -5639,6 +6042,7 @@ fn load_records_from_cache(
     Ok(entries)
 }
 
+#[cfg(test)]
 fn table_row_count(
     detail_models: &[ModelUsage],
     history_summaries: &[PeriodSummary],
@@ -6392,6 +6796,7 @@ mod tests {
             Some(DrillTarget {
                 model: Some(target_mu.model.clone()),
                 client: Some(target_mu.provider.clone()),
+                session_id: None,
             })
         );
         assert!(!app.detail_sessions.is_empty());
@@ -6848,6 +7253,7 @@ mod tests {
             Some(DrillTarget {
                 model: Some(subrow_model.model),
                 client: Some(subrow_model.provider),
+                session_id: None,
             })
         );
         assert!(!app.detail_sessions.is_empty());
@@ -8199,5 +8605,223 @@ mod tests {
         assert!(app
             .active_warning()
             .is_some_and(|w| w.contains("Update check failed")));
+    }
+
+    #[test]
+    fn wave1_history_accordion_session_drill_and_breadcrumbs() {
+        let _guard = crate::tui::theme::TEST_THEME_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let cfg = Config::default();
+        let mut app = App::new_sample(&cfg, Scope::Month);
+
+        // 1) History accordion collapse/expand via Space, H, and chevron click.
+        app.switch_table_tab(TableTab::History);
+        let expanded_rows = app.selectable_row_count();
+        assert!(expanded_rows > app.history_summaries.len());
+
+        // Collapse first period with Space on row 0.
+        app.selected_row = Some(0);
+        let p0_models = app.history_summaries[0].models.len();
+        assert!(app.handle_key_for_test(KeyEvent::from(KeyCode::Char(' '))));
+        assert_eq!(app.selectable_row_count(), expanded_rows - p0_models);
+        // Pressing Space again expands it back.
+        assert!(app.handle_key_for_test(KeyEvent::from(KeyCode::Char(' '))));
+        assert_eq!(app.selectable_row_count(), expanded_rows);
+
+        // 'H' folds all periods down to 1 row per period; second 'H' expands all.
+        assert!(app.handle_key_for_test(KeyEvent::from(KeyCode::Char('H'))));
+        assert_eq!(app.selectable_row_count(), app.history_summaries.len());
+        assert!(app.handle_key_for_test(KeyEvent::from(KeyCode::Char('H'))));
+        assert_eq!(app.selectable_row_count(), expanded_rows);
+
+        // Chevron click on row 0 toggles collapse.
+        let area = Rect::new(0, 0, 120, 40);
+        let layout = dashboard::dashboard_layout_for_app(area, &app);
+        let chev_date = crate::tui::widgets::usage_table::history_chevron_at(
+            layout.usage_table,
+            &app,
+            layout.usage_table.x + 1,
+            layout.usage_table.y + 2,
+        )
+        .expect("chevron hit");
+        assert_eq!(chev_date, app.history_summaries[0].date);
+        assert!(app.toggle_history_period_collapse(chev_date));
+        assert!(app.collapsed_history_periods.contains(&chev_date));
+
+        // 2) Multi-level drill from Sessions -> per-model breakdown, then clickable breadcrumb pop.
+        app.switch_table_tab(TableTab::Models);
+        app.selected_row = Some(0);
+        assert!(app.handle_key_for_test(KeyEvent::from(KeyCode::Enter)));
+        assert!(app.show_sessions);
+        assert!(app.can_drill_selected());
+
+        app.selected_row = Some(0);
+        let sess_id = app.detail_sessions[0].session_id.clone();
+        assert!(app.handle_key_for_test(KeyEvent::from(KeyCode::Enter)));
+        assert!(!app.show_sessions);
+        assert!(!app.can_drill_selected());
+        assert_eq!(
+            app.drill_target
+                .as_ref()
+                .and_then(|t| t.session_id.as_deref()),
+            Some(sess_id.as_str())
+        );
+        assert!(!app.detail_models.is_empty());
+
+        // Clicking breadcrumb depth 0 pops all the way back to root Models view.
+        assert!(app.pop_drill_to(0));
+        assert!(app.drill_breadcrumb.is_none());
+        assert!(!app.show_sessions);
+        assert!(app.can_drill_selected());
+    }
+
+    #[test]
+    fn wave1_live_filter_fast_nav_and_sorting_fixes() {
+        let _guard = crate::tui::theme::TEST_THEME_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let today = timestamp::today_in(TimezoneMode::Utc);
+        let now_ts = today.and_hms_opt(12, 0, 0).unwrap().and_utc();
+
+        // --no-cost starts sorted by Total descending instead of Cost.
+        let no_cost_cfg = Config {
+            no_cost: true,
+            timezone: TimezoneMode::Utc,
+            ..Default::default()
+        };
+        let app_nc = App::from_records_for_test(
+            no_cost_cfg,
+            Scope::Today,
+            vec![record_at(
+                now_ts,
+                "claude-code",
+                "claude-sonnet-4-6",
+                100,
+                0.0,
+                "s",
+            )],
+        );
+        assert_eq!(app_nc.sort_column, SortColumn::Total);
+
+        // Build custom records testing display name sort, folded Input sort, CacheHit `--` vs `0%`,
+        // Sessions real Reqs & Date sort, and custom_range fixes.
+        let mut r_gpt = record_at(now_ts, "codex", "gpt-5", 500, 0.50, "s-gpt");
+        r_gpt.cache_read_tokens = 100;
+        let mut r_opus_old = record_at(
+            now_ts - Duration::days(3),
+            "claude-code",
+            "claude-opus-4-6",
+            10,
+            0.10,
+            "s-opus",
+        );
+        r_opus_old.cache_read_tokens = 50_000;
+
+        let mut r_unprompted =
+            record_at(now_ts, "opencode", "gemini-2.5-flash", 0, 0.01, "s-empty");
+        r_unprompted.output_tokens = 100;
+        r_unprompted.input_tokens = 0;
+
+        let mut r_zero_cache =
+            record_at(now_ts, "opencode", "gemini-2.5-pro", 1_000, 0.20, "s-zero");
+        r_zero_cache.cache_read_tokens = 0;
+
+        let cfg = Config {
+            timezone: TimezoneMode::Utc,
+            ..Default::default()
+        };
+        let mut app = App::from_records_for_test(
+            cfg,
+            Scope::AllTime,
+            vec![r_gpt, r_opus_old, r_unprompted, r_zero_cache],
+        );
+
+        // Sort Name asc compares displayed model names: gemini-2.5-flash < gemini-2.5-pro < gpt-5 < opus-4-6.
+        assert!(app.sort_by_column(SortColumn::Name));
+        let names: Vec<String> = app
+            .detail_models
+            .iter()
+            .map(|m| display::display_model(&m.model))
+            .collect();
+        assert_eq!(
+            names,
+            vec!["gemini-2.5-flash", "gemini-2.5-pro", "gpt-5", "opus-4-6"]
+        );
+
+        // CacheHit asc puts 0.0% BEFORE `--` (zero prompt tokens always sink to bottom!).
+        assert!(app.sort_by_column(SortColumn::CacheHit));
+        assert!(app.sort_by_column(SortColumn::CacheHit)); // flip to asc
+        assert_eq!(
+            display::display_model(&app.detail_models[0].model),
+            "gemini-2.5-pro"
+        );
+        assert_eq!(
+            display::display_model(&app.detail_models.last().unwrap().model),
+            "gemini-2.5-flash"
+        );
+
+        // Folded Input sort (width 80 Bento: C.Read/C.Write folded into Input) ranks opus-4-6 (50k+10) #1!
+        app.terminal_area = Rect::new(0, 0, 120, 30);
+        assert!(app.sort_by_column(SortColumn::Input));
+        assert_eq!(
+            display::display_model(&app.detail_models[0].model),
+            "opus-4-6"
+        );
+
+        // Live `/` filter updates applied_filter on keystrokes and Esc restores prior filter!
+        app.applied_filter = "gemini".to_string();
+        app.recompute_detail();
+        assert_eq!(app.detail_models.len(), 2);
+        assert!(app.handle_key_for_test(KeyEvent::from(KeyCode::Char('/'))));
+        for _ in 0..6 {
+            assert!(app.handle_key_for_test(KeyEvent::from(KeyCode::Backspace)));
+        }
+        assert!(app.handle_key_for_test(KeyEvent::from(KeyCode::Char('g'))));
+        assert_eq!(app.applied_filter, "g");
+        assert!(app.handle_key_for_test(KeyEvent::from(KeyCode::Esc)));
+        assert_eq!(app.applied_filter, "gemini");
+        assert_eq!(app.detail_models.len(), 2);
+        app.applied_filter.clear();
+        app.recompute_detail();
+
+        // Fast keyboard navigation: Home / End / PageDown / PageUp.
+        assert!(app.handle_key_for_test(KeyEvent::from(KeyCode::Home)));
+        assert_eq!(app.selected_row, Some(0));
+        assert!(app.handle_key_for_test(KeyEvent::from(KeyCode::End)));
+        assert_eq!(app.selected_row, Some(app.selectable_row_count() - 1));
+        assert!(app.handle_key_for_test(KeyEvent::from(KeyCode::PageUp)));
+        assert_eq!(app.selected_row, Some(0));
+
+        // History is_weekly under Today scope + 30d custom_range uses history_uses_weekly() == true!
+        app.switch_table_tab(TableTab::History);
+        app.select_scope(Scope::Today);
+        app.switch_table_tab(TableTab::History);
+        app.apply_custom_range(CustomDateRange {
+            since: today - Duration::days(29),
+            until: today,
+            all_time: false,
+            label: "Last 30 Days".to_string(),
+            preset: Some(DatePreset::Last30Days),
+        });
+        assert!(app.history_uses_weekly());
+        app.selected_row = Some(0);
+        assert!(app.drill_selected());
+        assert!(app.drill_period.as_ref().is_some_and(|p| p.is_weekly));
+        // Compare mode Δ% is hidden when drilled into a period.
+        app.show_compare = true;
+        app.recompute_detail();
+        assert!(app.detail_prev_total_cost.is_none());
+
+        // Switching to Sessions shows real Reqs and respects Date sort + custom_range even on AllTime.
+        app.select_scope(Scope::AllTime);
+        app.switch_table_tab(TableTab::Sessions);
+        assert!(app.detail_total_requests >= 4);
+        assert!(app.sort_by_column(SortColumn::Date));
+        assert!(app.detail_sessions[0].date >= app.detail_sessions.last().unwrap().date);
+
+        let today_str = today.format("%Y-%m-%d").to_string();
+        app.apply_custom_range(date_range::validate_custom_dates(&today_str, &today_str).unwrap());
+        assert!(!app.detail_sessions.iter().any(|s| s.session_id == "s-opus"));
     }
 }

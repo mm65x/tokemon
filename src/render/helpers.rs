@@ -43,9 +43,9 @@ pub fn format_cost(cost: f64) -> String {
 
 #[must_use]
 pub fn format_tokens_short(n: u64) -> String {
-    if n >= 1_000_000_000 {
+    if n >= 999_950_000 {
         format!("{:.1}B", n as f64 / 1e9)
-    } else if n >= 1_000_000 {
+    } else if n >= 999_950 {
         format!("{:.1}M", n as f64 / 1e6)
     } else if n >= 1_000 {
         format!("{:.1}K", n as f64 / 1e3)
@@ -253,6 +253,15 @@ mod tests {
         assert_eq!(format_tokens(123), "123");
         assert_eq!(format_tokens(1234), "1,234");
         assert_eq!(format_tokens(1234567), "1,234,567");
+    }
+
+    #[test]
+    fn test_format_tokens_short_rounding_boundaries() {
+        assert_eq!(format_tokens_short(999), "999");
+        assert_eq!(format_tokens_short(1_000), "1.0K");
+        assert_eq!(format_tokens_short(999_949), "999.9K");
+        assert_eq!(format_tokens_short(999_950), "1.0M");
+        assert_eq!(format_tokens_short(999_950_000), "1.0B");
     }
 
     #[test]

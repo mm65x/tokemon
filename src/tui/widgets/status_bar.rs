@@ -32,6 +32,7 @@ pub(crate) enum StatusBarAction {
     CycleGroupBy,
     CycleTheme,
     OpenFullscreen(FullscreenView),
+    FilterHeatmapDay,
     ToggleCards,
     MoveSelectionDown,
     OpenHelp,
@@ -42,7 +43,7 @@ pub(crate) enum StatusBarAction {
 struct BindingSpec<'a> {
     key: &'a str,
     desc: &'a str,
-    action: StatusBarAction,
+    action: Option<StatusBarAction>,
 }
 
 fn binding_width(key: &str, desc: &str) -> usize {
@@ -116,14 +117,26 @@ fn push_badges_builder(
 }
 
 fn spec<'a>(key: &'a str, desc: &'a str, action: StatusBarAction) -> BindingSpec<'a> {
-    BindingSpec { key, desc, action }
+    BindingSpec {
+        key,
+        desc,
+        action: Some(action),
+    }
+}
+
+const fn hint<'a>(key: &'a str, desc: &'a str) -> BindingSpec<'a> {
+    BindingSpec {
+        key,
+        desc,
+        action: None,
+    }
 }
 
 fn fullscreen_bindings(view: FullscreenView, theme_label: &str) -> Option<Vec<BindingSpec<'_>>> {
     match view {
         FullscreenView::Heatmap => Some(vec![
-            spec("h/j/k/l", "move", StatusBarAction::BackOrClear),
-            spec("click", "select", StatusBarAction::OpenDateRange),
+            hint("h/j/k/l", "move"),
+            spec("Enter", "filter day", StatusBarAction::FilterHeatmapDay),
             spec(
                 "v",
                 "spikes",
@@ -292,12 +305,12 @@ fn build_line_builder(app: &App, max_width: usize) -> LineBuilder<StatusBarActio
         BindingSpec {
             key: "?",
             desc: "help",
-            action: StatusBarAction::OpenHelp,
+            action: Some(StatusBarAction::OpenHelp),
         },
         BindingSpec {
             key: "q",
             desc: "quit",
-            action: StatusBarAction::Quit,
+            action: Some(StatusBarAction::Quit),
         },
     ];
 
@@ -318,7 +331,7 @@ fn build_line_builder(app: &App, max_width: usize) -> LineBuilder<StatusBarActio
     let probe_fitted = budget_bindings(&optional_bindings, &pinned, probe_binding_avail);
     let compare_hint_visible = probe_fitted
         .iter()
-        .any(|spec| spec.action == StatusBarAction::ToggleCompare);
+        .any(|spec| spec.action == Some(StatusBarAction::ToggleCompare));
 
     let (mut b, fitted) = if app.show_compare && !compare_hint_visible {
         let mut with_cmp = LineBuilder::new();
@@ -340,29 +353,34 @@ fn build_line_builder(app: &App, max_width: usize) -> LineBuilder<StatusBarActio
         if i > 0 {
             b.push_raw("  ", theme::status_bar());
         }
-        let label = format!("{} {}", spec.key, spec.desc);
         let key_style = theme::status_key();
         let desc_style = theme::status_bar();
-        // When hovered, highlight the whole binding span as one pill via LineBuilder; otherwise
-        // split key and description styling across two adjacent actions targeting the same action.
-        let hovered_key =
-            matches!(app.hovered, Some(HoverTarget::StatusItem(a)) if a == spec.action);
-        if hovered_key {
-            let pill = surface_pill_hover_style(desc_style);
-            b.push_action(label, pill, pill, spec.action);
+        if let Some(action) = spec.action {
+            let label = format!("{} {}", spec.key, spec.desc);
+            // When hovered, highlight the whole binding span as one pill via LineBuilder; otherwise
+            // split key and description styling across two adjacent actions targeting the same action.
+            let hovered_key =
+                matches!(app.hovered, Some(HoverTarget::StatusItem(a)) if a == action);
+            if hovered_key {
+                let pill = surface_pill_hover_style(desc_style);
+                b.push_action(label, pill, pill, action);
+            } else {
+                b.push_action(
+                    spec.key,
+                    key_style,
+                    surface_pill_hover_style(key_style),
+                    action,
+                );
+                b.push_action(
+                    format!(" {}", spec.desc),
+                    desc_style,
+                    surface_pill_hover_style(desc_style),
+                    action,
+                );
+            }
         } else {
-            b.push_action(
-                spec.key,
-                key_style,
-                surface_pill_hover_style(key_style),
-                spec.action,
-            );
-            b.push_action(
-                format!(" {}", spec.desc),
-                desc_style,
-                surface_pill_hover_style(desc_style),
-                spec.action,
-            );
+            b.push_raw(spec.key, key_style);
+            b.push_raw(format!(" {}", spec.desc), desc_style);
         }
     }
 
@@ -741,5 +759,33 @@ mod tests {
         let (ctx_line, _) = render_bar(&app, 120);
         assert!(ctx_line.contains("v0.10.0 → v0.11.0"), "{ctx_line}");
         assert!(ctx_line.contains("cargo"), "{ctx_line}");
+    }
+
+    #[test]
+    fn fullscreen_heatmap_move_is_non_clickable_and_enter_filters_day() {
+        let _guard = crate::tui::theme::TEST_THEME_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut app = App::new_sample(&crate::config::Config::default(), Scope::Month);
+        app.fullscreen = FullscreenView::Heatmap;
+        let area = Rect::new(0, 0, 100, 1);
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 1)).unwrap();
+        terminal.draw(|f| render(f, area, &app)).unwrap();
+        let buf = terminal.backend().buffer();
+        let row: String = (0..100).map(|x| buf[(x, 0)].symbol()).collect();
+
+        let move_idx = row.find("h/j/k/l move").expect("h/j/k/l move hint");
+        let move_x = u16::try_from(row[..move_idx].chars().count()).unwrap() + 2;
+        assert_eq!(hit_test(area, &app, move_x, 0), None);
+
+        let enter_idx = row
+            .find("Enter filter day")
+            .expect("Enter filter day binding");
+        let enter_x = u16::try_from(row[..enter_idx].chars().count()).unwrap() + 2;
+        assert_eq!(
+            hit_test(area, &app, enter_x, 0),
+            Some(StatusBarAction::FilterHeatmapDay)
+        );
     }
 }

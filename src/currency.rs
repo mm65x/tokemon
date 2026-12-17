@@ -398,6 +398,25 @@ pub fn next_builtin_code(current: &str) -> &'static str {
     }
 }
 
+/// Cycle to the previous built-in currency code (for interactive settings UIs).
+#[must_use]
+#[allow(dead_code)]
+pub fn prev_builtin_code(current: &str) -> &'static str {
+    let Some(norm) = normalized_code(current) else {
+        return BUILTIN_CURRENCIES[0].code;
+    };
+    if let Some(pos) = BUILTIN_CURRENCIES.iter().position(|m| m.code == norm) {
+        let prev_idx = if pos == 0 {
+            BUILTIN_CURRENCIES.len() - 1
+        } else {
+            pos - 1
+        };
+        BUILTIN_CURRENCIES[prev_idx].code
+    } else {
+        BUILTIN_CURRENCIES[0].code
+    }
+}
+
 #[must_use]
 fn decimals_for_code(code: &str) -> u8 {
     if let Some(meta) = lookup_builtin(code) {

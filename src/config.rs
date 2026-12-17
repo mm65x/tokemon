@@ -31,6 +31,16 @@ impl DefaultCommand {
             Self::Monthly => Self::Daily,
         }
     }
+
+    /// Cycle to the previous value (used by the TUI settings editor).
+    #[must_use]
+    pub fn prev(self) -> Self {
+        match self {
+            Self::Daily => Self::Monthly,
+            Self::Weekly => Self::Daily,
+            Self::Monthly => Self::Weekly,
+        }
+    }
 }
 
 impl std::fmt::Display for DefaultCommand {
@@ -171,6 +181,16 @@ impl TuiTheme {
             Self::Dark => Self::Light,
             Self::Light => Self::Colorblind,
             Self::Colorblind => Self::Dark,
+        }
+    }
+
+    /// Cycle to the previous theme preset.
+    #[must_use]
+    pub fn prev(self) -> Self {
+        match self {
+            Self::Dark => Self::Colorblind,
+            Self::Light => Self::Dark,
+            Self::Colorblind => Self::Light,
         }
     }
 

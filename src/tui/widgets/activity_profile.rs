@@ -23,6 +23,7 @@ const MATRIX_LABEL_WIDTH: u16 = 4;
 pub(crate) enum ActivityProfileClick {
     Control(FullscreenControl),
     ToggleProvider(String),
+    OpenSessions,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -30,6 +31,7 @@ pub(crate) enum ProfileHover {
     Control(FullscreenControl),
     MatrixCell(usize, usize),
     ProviderRow(usize),
+    SessionShape,
 }
 
 /// Usage breakdown for a single API provider.
@@ -378,16 +380,28 @@ fn compute_profile_layout(area: Rect) -> Option<ProfileLayout> {
 /// Render the 24×7 Activity Profile & Usage Distribution view.
 #[cfg_attr(not(test), allow(dead_code))]
 pub fn render(frame: &mut Frame, area: Rect, data: Option<&ActivityProfileData>, no_cost: bool) {
-    render_interactive(frame, area, data, no_cost, None, None);
+    render_interactive(frame, area, data, no_cost, None, 0, None);
 }
 
-/// Render the 24×7 Activity Profile view with interactive API filter & hover highlights.
+/// Inner rectangle for the scrollable Provider Share list when visible.
+#[must_use]
+pub(crate) fn provider_list_inner(area: Rect) -> Option<Rect> {
+    let layout = compute_profile_layout(area)?;
+    let inner = Block::default()
+        .borders(Borders::ALL)
+        .inner(layout.provider_area);
+    (inner.height > 0 && inner.width >= 16).then_some(inner)
+}
+
+/// Render the 24×7 Activity Profile view with interactive API filter, scroll & hover highlights.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn render_interactive(
     frame: &mut Frame,
     area: Rect,
     data: Option<&ActivityProfileData>,
     no_cost: bool,
     active_api_filter: Option<&str>,
+    provider_scroll: usize,
     hovered: Option<ProfileHover>,
 ) {
     let hovered_ctrl = match hovered {
@@ -431,6 +445,7 @@ pub(crate) fn render_interactive(
         Some(ProfileHover::ProviderRow(idx)) => Some(idx),
         _ => None,
     };
+    let session_hovered = matches!(hovered, Some(ProfileHover::SessionShape));
 
     render_matrix_section(frame, layout.top_area, profile, hovered_ctrl, hovered_cell);
     render_provider_share_interactive(
@@ -439,9 +454,16 @@ pub(crate) fn render_interactive(
         profile,
         no_cost,
         active_api_filter,
+        provider_scroll,
         hovered_provider,
     );
-    render_session_shape(frame, layout.session_area, &profile.session_shape, no_cost);
+    render_session_shape(
+        frame,
+        layout.session_area,
+        &profile.session_shape,
+        no_cost,
+        session_hovered,
+    );
 }
 
 /// Resolve a pointer click inside the fullscreen 24×7 Activity Profile view.
@@ -449,6 +471,7 @@ pub(crate) fn render_interactive(
 pub(crate) fn hit_test(
     area: Rect,
     data: Option<&ActivityProfileData>,
+    provider_scroll: usize,
     col: u16,
     row: u16,
 ) -> Option<ActivityProfileClick> {
@@ -468,10 +491,18 @@ pub(crate) fn hit_test(
         .borders(Borders::ALL)
         .inner(layout.provider_area);
     if prov_inner.height > 0 && prov_inner.width >= 16 && rect_contains(prov_inner, col, row) {
-        let idx = usize::from(row - prov_inner.y);
+        let max_scroll = profile
+            .providers
+            .len()
+            .saturating_sub(usize::from(prov_inner.height));
+        let scroll = provider_scroll.min(max_scroll);
+        let idx = scroll.saturating_add(usize::from(row - prov_inner.y));
         if let Some(p) = profile.providers.get(idx) {
             return Some(ActivityProfileClick::ToggleProvider(p.name.clone()));
         }
+    }
+    if rect_contains(layout.session_area, col, row) {
+        return Some(ActivityProfileClick::OpenSessions);
     }
     None
 }
@@ -481,6 +512,7 @@ pub(crate) fn hit_test(
 pub(crate) fn hover_at(
     area: Rect,
     data: Option<&ActivityProfileData>,
+    provider_scroll: usize,
     col: u16,
     row: u16,
 ) -> Option<ProfileHover> {
@@ -521,10 +553,18 @@ pub(crate) fn hover_at(
         .borders(Borders::ALL)
         .inner(layout.provider_area);
     if prov_inner.height > 0 && prov_inner.width >= 16 && rect_contains(prov_inner, col, row) {
-        let idx = usize::from(row - prov_inner.y);
+        let max_scroll = profile
+            .providers
+            .len()
+            .saturating_sub(usize::from(prov_inner.height));
+        let scroll = provider_scroll.min(max_scroll);
+        let idx = scroll.saturating_add(usize::from(row - prov_inner.y));
         if idx < profile.providers.len() {
             return Some(ProfileHover::ProviderRow(idx));
         }
+    }
+    if rect_contains(layout.session_area, col, row) {
+        return Some(ProfileHover::SessionShape);
     }
     None
 }
@@ -694,7 +734,7 @@ fn render_provider_share(
     profile: &ActivityProfileData,
     no_cost: bool,
 ) {
-    render_provider_share_interactive(frame, area, profile, no_cost, None, None);
+    render_provider_share_interactive(frame, area, profile, no_cost, None, 0, None);
 }
 
 #[allow(clippy::too_many_lines)]
@@ -704,6 +744,7 @@ fn render_provider_share_interactive(
     profile: &ActivityProfileData,
     no_cost: bool,
     active_api_filter: Option<&str>,
+    provider_scroll: usize,
     hovered_provider: Option<usize>,
 ) {
     let title = if !no_cost && profile.total_cost > 0.0 {
@@ -732,41 +773,44 @@ fn render_provider_share_interactive(
     }
 
     let max_rows = inner.height as usize;
+    let scroll = provider_scroll.min(profile.providers.len().saturating_sub(max_rows));
     let inner_w = usize::from(inner.width);
     let name_width = if inner.width < 28 { 8_usize } else { 11_usize };
 
     let formatted: Vec<_> = profile
         .providers
         .iter()
+        .enumerate()
+        .skip(scroll)
         .take(max_rows)
-        .map(|p| {
+        .map(|(idx, p)| {
             let name = truncate_label(&p.name, name_width);
             let pct_str = format!("{:5.1}%", p.share_pct);
             let cost_str = format_cost(p.cost);
             let tok_str = format_tokens_short(p.tokens);
             let req_str = format!("{} req", p.requests);
-            (p, name, pct_str, cost_str, tok_str, req_str)
+            (idx, p, name, pct_str, cost_str, tok_str, req_str)
         })
         .collect();
 
     let max_pct_w = formatted
         .iter()
-        .map(|(_, _, pct, _, _, _)| pct.len())
+        .map(|(_, _, _, pct, _, _, _)| pct.len())
         .max()
         .unwrap_or(6);
     let max_cost_w = formatted
         .iter()
-        .map(|(_, _, _, cost, _, _)| crate::render::helpers::display_width(cost))
+        .map(|(_, _, _, _, cost, _, _)| crate::render::helpers::display_width(cost))
         .max()
         .unwrap_or(0);
     let max_tok_w = formatted
         .iter()
-        .map(|(_, _, _, _, tok, _)| tok.len())
+        .map(|(_, _, _, _, _, tok, _)| tok.len())
         .max()
         .unwrap_or(0);
     let max_req_w = formatted
         .iter()
-        .map(|(_, _, _, _, _, req)| req.len())
+        .map(|(_, _, _, _, _, _, req)| req.len())
         .max()
         .unwrap_or(0);
 
@@ -788,12 +832,12 @@ fn render_provider_share_interactive(
         0
     };
 
-    for (row_idx, (provider, name, pct_str, cost_str, tok_str, req_str)) in
+    for (vis_row, (prov_idx, provider, name, pct_str, cost_str, tok_str, req_str)) in
         formatted.into_iter().enumerate()
     {
         let is_filtered = active_api_filter.is_some_and(|f| f.eq_ignore_ascii_case(&provider.name));
         let is_dimmed = active_api_filter.is_some() && !is_filtered;
-        let is_hovered = hovered_provider == Some(row_idx);
+        let is_hovered = hovered_provider == Some(prov_idx);
         let row_bg = if is_hovered {
             theme::surface_hover()
         } else {
@@ -855,11 +899,19 @@ fn render_provider_share_interactive(
             ));
         }
 
+        let used_w: usize = spans.iter().map(Span::width).sum();
+        if inner_w > used_w {
+            spans.push(Span::styled(
+                " ".repeat(inner_w - used_w),
+                Style::default().bg(row_bg),
+            ));
+        }
+
         frame.render_widget(
             Line::from(spans),
             Rect::new(
                 inner.x,
-                inner.y + u16::try_from(row_idx).unwrap_or(0),
+                inner.y + u16::try_from(vis_row).unwrap_or(0),
                 inner.width,
                 1,
             ),
@@ -867,11 +919,27 @@ fn render_provider_share_interactive(
     }
 }
 
-fn render_session_shape(frame: &mut Frame, area: Rect, shape: &SessionShape, no_cost: bool) {
+fn render_session_shape(
+    frame: &mut Frame,
+    area: Rect,
+    shape: &SessionShape,
+    no_cost: bool,
+    hovered: bool,
+) {
+    let border_style = if hovered {
+        Style::default().fg(theme::accent()).bg(theme::surface())
+    } else {
+        theme::border()
+    };
+    let title = if hovered && area.width >= 26 {
+        " Session Shape · click ↗ "
+    } else {
+        " Session Shape "
+    };
     let block = Block::default()
         .borders(Borders::ALL)
-        .border_style(theme::border())
-        .title(Span::styled(" Session Shape ", theme::header()))
+        .border_style(border_style)
+        .title(Span::styled(title, theme::header()))
         .style(theme::card());
     let inner = block.inner(area);
     frame.render_widget(block, area);
@@ -1381,6 +1449,7 @@ mod tests {
                     Some(&profile),
                     false,
                     Some("Other"),
+                    0,
                     Some(ProfileHover::MatrixCell(0, 14)),
                 );
             })
@@ -1394,7 +1463,7 @@ mod tests {
         };
         let esc_x = col_of(&top_row, "[← Esc]") + 2;
         assert_eq!(
-            hit_test(area, Some(&profile), esc_x, 0),
+            hit_test(area, Some(&profile), 0, esc_x, 0),
             Some(ActivityProfileClick::Control(
                 super::FullscreenControl::Close
             ))
@@ -1409,8 +1478,28 @@ mod tests {
             .collect();
         assert!(row1_str.contains("Other"), "{row1_str}");
         assert_eq!(
-            hit_test(area, Some(&profile), prov_inner.x + 2, prov_inner.y + 1),
+            hit_test(area, Some(&profile), 0, prov_inner.x + 2, prov_inner.y + 1),
             Some(ActivityProfileClick::ToggleProvider("Other".to_string()))
+        );
+        assert_eq!(
+            hit_test(
+                area,
+                Some(&profile),
+                0,
+                layout.session_area.x + 3,
+                layout.session_area.y + 2
+            ),
+            Some(ActivityProfileClick::OpenSessions)
+        );
+        assert_eq!(
+            hover_at(
+                area,
+                Some(&profile),
+                0,
+                layout.session_area.x + 3,
+                layout.session_area.y + 2
+            ),
+            Some(ProfileHover::SessionShape)
         );
     }
 }

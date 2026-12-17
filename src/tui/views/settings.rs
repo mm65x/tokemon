@@ -20,6 +20,7 @@ pub(crate) enum MouseAction {
     HoverFooter(Option<SettingsFooterButton>),
     HoverClose(bool),
     ActivateField(usize),
+    ActivateFieldPrev(usize),
     ScrollUp,
     ScrollDown,
     ReviewSave,
@@ -340,12 +341,25 @@ fn footer_line_builders(state: &SettingsState) -> Vec<LineBuilder<SettingsFooter
     rows
 }
 
+const fn dismiss_action(state: &SettingsState) -> MouseAction {
+    if state.confirming_save {
+        MouseAction::CancelSave
+    } else if state.editing {
+        MouseAction::EditCancel
+    } else {
+        MouseAction::Close
+    }
+}
+
 /// Translate a pointer event into a settings action using the exact same geometry
 /// and `LineBuilder` spans as the renderer. Pointer movement updates hover state
 /// without mutating selection or jumping scroll.
 #[must_use]
 pub(crate) fn mouse_action(area: Rect, app: &App, event: MouseEvent) -> Option<MouseAction> {
     let state = &app.settings_state;
+    if matches!(event.kind, MouseEventKind::Down(MouseButton::Right)) {
+        return Some(dismiss_action(state));
+    }
     let layout = settings_layout(area, state);
 
     // Top-right [×] close control on the border
@@ -382,10 +396,35 @@ pub(crate) fn mouse_action(area: Rect, app: &App, event: MouseEvent) -> Option<M
         };
     }
 
-    if let Some(field) = field_at(layout, event.column, event.row) {
+    if let Some(field_idx) = field_at(layout, event.column, event.row) {
         return match event.kind {
-            MouseEventKind::Moved => Some(MouseAction::HoverField(Some(field))),
-            MouseEventKind::Down(MouseButton::Left) => Some(MouseAction::ActivateField(field)),
+            MouseEventKind::Moved => {
+                if state.confirming_save || state.editing {
+                    Some(MouseAction::HoverField(None))
+                } else {
+                    Some(MouseAction::HoverField(Some(field_idx)))
+                }
+            }
+            MouseEventKind::Down(MouseButton::Left) => {
+                let field = SettingField::ALL[field_idx];
+                if field_idx == state.selected && field.is_enum() && !state.editing {
+                    let value_display = format!("<  {}  >", field.display_value(&state.draft));
+                    let label_w = Span::raw(format!("  {}", field.label())).width();
+                    let val_w = Span::raw(&value_display).width();
+                    let padding = usize::from(layout.inner.width)
+                        .saturating_sub(label_w)
+                        .saturating_sub(val_w)
+                        .saturating_sub(2);
+                    let left_arrow_x = layout
+                        .inner
+                        .x
+                        .saturating_add(u16::try_from(label_w + padding).unwrap_or(u16::MAX));
+                    if event.column <= left_arrow_x.saturating_add(1) {
+                        return Some(MouseAction::ActivateFieldPrev(field_idx));
+                    }
+                }
+                Some(MouseAction::ActivateField(field_idx))
+            }
             MouseEventKind::ScrollUp => Some(MouseAction::ScrollUp),
             MouseEventKind::ScrollDown => Some(MouseAction::ScrollDown),
             _ => None,
@@ -399,6 +438,12 @@ pub(crate) fn mouse_action(area: Rect, app: &App, event: MouseEvent) -> Option<M
             MouseEventKind::ScrollDown => Some(MouseAction::ScrollDown),
             _ => None,
         };
+    }
+
+    if matches!(event.kind, MouseEventKind::Down(MouseButton::Left))
+        && !rect_contains(layout.popup, event.column, event.row)
+    {
+        return Some(dismiss_action(state));
     }
 
     match event.kind {
@@ -655,5 +700,75 @@ mod tests {
         assert!(app.handle_event(&crate::tui::event::Event::Mouse(hover_event), area));
         assert_eq!(app.settings_state.selected, before_sel);
         assert_eq!(app.settings_state.scroll_offset, before_scroll);
+    }
+
+    #[test]
+    fn blocked_hover_suppressed_prev_enum_arrow_and_outside_right_click_close() {
+        let _guard = theme::TEST_THEME_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let area = Rect::new(0, 0, 100, 34);
+        let mut app = App::from_records_for_test(Config::default(), Scope::Today, Vec::new());
+        app.show_settings = true;
+        app.settings_state.selected = SettingField::ALL
+            .iter()
+            .position(|&f| f == SettingField::Theme)
+            .expect("Theme field");
+        let layout = settings_layout(area, &app.settings_state);
+
+        let mut terminal = Terminal::new(TestBackend::new(100, 34)).unwrap();
+        terminal.draw(|f| render(f, &app)).unwrap();
+        let buf = terminal.backend().buffer();
+
+        let (arrow_x, arrow_y, field_idx) = (layout.content.y
+            ..layout.content.y + layout.content.height)
+            .find_map(|y| {
+                let row_idx = field_at(layout, layout.content.x + 4, y)?;
+                (layout.content.x..layout.content.x + layout.content.width)
+                    .find_map(|x| (buf[(x, y)].symbol() == "<").then_some((x, y, row_idx)))
+            })
+            .expect("rendered backward enum arrow");
+
+        assert_eq!(
+            mouse_action(
+                area,
+                &app,
+                mouse(MouseEventKind::Down(MouseButton::Left), arrow_x, arrow_y),
+            ),
+            Some(MouseAction::ActivateFieldPrev(field_idx))
+        );
+        assert_eq!(
+            mouse_action(
+                area,
+                &app,
+                mouse(MouseEventKind::Down(MouseButton::Left), 0, 0)
+            ),
+            Some(MouseAction::Close)
+        );
+        assert_eq!(
+            mouse_action(
+                area,
+                &app,
+                mouse(
+                    MouseEventKind::Down(MouseButton::Right),
+                    layout.popup.x + 2,
+                    layout.popup.y + 2,
+                ),
+            ),
+            Some(MouseAction::Close)
+        );
+
+        app.settings_state.confirming_save = true;
+        assert_eq!(
+            mouse_action(area, &app, mouse(MouseEventKind::Moved, arrow_x, arrow_y)),
+            Some(MouseAction::HoverField(None))
+        );
+
+        app.settings_state.confirming_save = false;
+        app.settings_state.editing = true;
+        assert_eq!(
+            mouse_action(area, &app, mouse(MouseEventKind::Moved, arrow_x, arrow_y)),
+            Some(MouseAction::HoverField(None))
+        );
     }
 }

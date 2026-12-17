@@ -8,7 +8,7 @@ use crate::tui::theme;
 use crate::tui::views::{date_range, help, provider_filter, settings};
 use crate::tui::widgets::{
     activity_profile,
-    bento::{self, BentoClick, BentoTileId, BreakdownMode, InlineProfileMode},
+    bento::{self, BentoClick, BentoTileId, BottomRightMode, BreakdownMode, InlineProfileMode},
     budget_bar, header, heatmap, spike_chart, status_bar, summary_cards,
     usage_table::{self, SortColumn, TableTab},
 };
@@ -60,11 +60,23 @@ impl BentoLayoutHints {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RightClickTarget {
+    Fullscreen,
+    Breakdown,
+    UsageTable,
+    InlineProfile,
+    Other,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum FullscreenMouseAction {
     Heatmap(heatmap::HeatmapClick),
+    HeatmapScroll { up: bool },
     Spike(spike_chart::SpikeClick),
+    SpikeCycleMode { next: bool },
     Profile(activity_profile::ActivityProfileClick),
+    ProfileScroll { up: bool },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -83,6 +95,8 @@ pub(crate) enum MouseAction {
     ScrollUp,
     ScrollDown,
     Bento(BentoClick),
+    BentoScroll { tile: BentoTileId, up: bool },
+    RightClick(RightClickTarget),
     StatusBar(status_bar::StatusBarAction),
     Fullscreen(FullscreenMouseAction),
 }
@@ -113,6 +127,20 @@ pub(crate) fn fullscreen_content_area(area: Rect) -> Rect {
     .split(area)[1]
 }
 
+fn heatmap_active_cursor_is_filtered(content: Rect, app: &App, today: chrono::NaiveDate) -> bool {
+    if app.heatmap_data.is_empty() {
+        return false;
+    }
+    let (min_date, max_date) = heatmap::grid_bounds(content, today);
+    let active_cursor = app
+        .heatmap_selected_date
+        .unwrap_or_else(|| heatmap::default_selected_date(&app.heatmap_data, today))
+        .clamp(min_date, max_date);
+    app.custom_range
+        .as_ref()
+        .is_some_and(|r| !r.all_time && r.since == active_cursor && r.until == active_cursor)
+}
+
 /// Render the complete dashboard view.
 pub fn render(frame: &mut Frame, app: &App) {
     let area = frame.area();
@@ -131,6 +159,7 @@ pub fn render(frame: &mut Frame, app: &App) {
         header::render(frame, layout[0], app);
         match app.fullscreen {
             FullscreenView::Heatmap => {
+                let today = crate::timestamp::today_in(app.config.timezone);
                 let hovered = match app.hovered {
                     Some(HoverTarget::FullscreenHeatmap(h)) => Some(h),
                     _ => None,
@@ -139,9 +168,10 @@ pub fn render(frame: &mut Frame, app: &App) {
                     frame,
                     layout[1],
                     &app.heatmap_data,
-                    crate::timestamp::today_in(app.config.timezone),
+                    today,
                     app.heatmap_selected_date,
                     app.config.no_cost,
+                    heatmap_active_cursor_is_filtered(layout[1], app, today),
                     hovered,
                 );
             }
@@ -164,6 +194,7 @@ pub fn render(frame: &mut Frame, app: &App) {
                     app.config.timezone,
                     app.config.no_cost,
                     selected_date,
+                    app.spike_pinned_bucket,
                     hovered,
                 );
             }
@@ -178,6 +209,7 @@ pub fn render(frame: &mut Frame, app: &App) {
                     app.activity_profile.as_ref(),
                     app.config.no_cost,
                     app.api_filter.as_deref(),
+                    app.profile_provider_scroll,
                     hovered,
                 );
             }
@@ -255,7 +287,7 @@ const fn summary_card_height(terminal_height: u16, has_visible_cards: bool) -> u
 fn render_bento_tiles(frame: &mut Frame, layout: &DashboardLayout, app: &App) {
     let inline_profile_visible = layout.bento_profile.is_some();
     if let Some(tile_area) = layout.bento_cache_mix {
-        let hovered = matches!(app.hovered, Some(HoverTarget::Tile(BentoTileId::CacheMix)));
+        let hovered = matches!(app.hovered, Some(HoverTarget::CacheMixSegment(_)));
         bento::render_cache_mix(frame, tile_area, app, hovered);
     }
     if let Some(tile_area) = layout.bento_breakdown {
@@ -263,11 +295,7 @@ fn render_bento_tiles(frame: &mut Frame, layout: &DashboardLayout, app: &App) {
         bento::render_breakdown(frame, tile_area, app, hovered);
     }
     if let Some(tile_area) = layout.bento_pace {
-        let hovered = matches!(
-            app.hovered,
-            Some(HoverTarget::Tile(BentoTileId::PaceForecast))
-        );
-        bento::render_pace_forecast(frame, tile_area, app, hovered);
+        bento::render_pace_forecast(frame, tile_area, app, false);
     }
     if let Some(tile_area) = layout.bento_velocity {
         let hovered = matches!(app.hovered, Some(HoverTarget::Tile(BentoTileId::Velocity)));
@@ -741,8 +769,8 @@ fn materialize_narrow_bands(body: Rect, bands: &[(NarrowBandKind, u16)]) -> Body
 }
 
 fn fullscreen_mouse_action(area: Rect, app: &App, event: MouseEvent) -> Option<MouseAction> {
-    if !matches!(event.kind, MouseEventKind::Down(MouseButton::Left)) {
-        return None;
+    if matches!(event.kind, MouseEventKind::Down(MouseButton::Right)) {
+        return Some(MouseAction::RightClick(RightClickTarget::Fullscreen));
     }
     let [hdr, content, status] = Layout::vertical([
         Constraint::Length(1),
@@ -750,6 +778,32 @@ fn fullscreen_mouse_action(area: Rect, app: &App, event: MouseEvent) -> Option<M
         Constraint::Length(1),
     ])
     .areas(area);
+
+    if matches!(
+        event.kind,
+        MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
+    ) {
+        let up = matches!(event.kind, MouseEventKind::ScrollUp);
+        if !contains(content, event.column, event.row) {
+            return None;
+        }
+        return match app.fullscreen {
+            FullscreenView::Heatmap => Some(MouseAction::Fullscreen(
+                FullscreenMouseAction::HeatmapScroll { up },
+            )),
+            FullscreenView::SpikeChart => Some(MouseAction::Fullscreen(
+                FullscreenMouseAction::SpikeCycleMode { next: !up },
+            )),
+            FullscreenView::ActivityProfile => activity_profile::provider_list_inner(content)
+                .filter(|r| contains(*r, event.column, event.row))
+                .map(|_| MouseAction::Fullscreen(FullscreenMouseAction::ProfileScroll { up })),
+            FullscreenView::None => None,
+        };
+    }
+
+    if !matches!(event.kind, MouseEventKind::Down(MouseButton::Left)) {
+        return None;
+    }
 
     if let Some(act) = header::hit_test(hdr, app, event.column, event.row) {
         return Some(MouseAction::Header(act));
@@ -765,6 +819,7 @@ fn fullscreen_mouse_action(area: Rect, app: &App, event: MouseEvent) -> Option<M
             today,
             app.heatmap_selected_date,
             app.config.no_cost,
+            heatmap_active_cursor_is_filtered(content, app, today),
             event.column,
             event.row,
         )
@@ -772,6 +827,7 @@ fn fullscreen_mouse_action(area: Rect, app: &App, event: MouseEvent) -> Option<M
         .map(MouseAction::Fullscreen),
         FullscreenView::SpikeChart => spike_chart::hit_test(
             content,
+            app.spike_data.as_ref(),
             &app.bento,
             app.spike_view_mode,
             event.column,
@@ -782,6 +838,7 @@ fn fullscreen_mouse_action(area: Rect, app: &App, event: MouseEvent) -> Option<M
         FullscreenView::ActivityProfile => activity_profile::hit_test(
             content,
             app.activity_profile.as_ref(),
+            app.profile_provider_scroll,
             event.column,
             event.row,
         )
@@ -813,6 +870,7 @@ fn fullscreen_hover_target(area: Rect, app: &App, event: MouseEvent) -> Option<H
             today,
             app.heatmap_selected_date,
             app.config.no_cost,
+            heatmap_active_cursor_is_filtered(content, app, today),
             event.column,
             event.row,
         )
@@ -829,6 +887,7 @@ fn fullscreen_hover_target(area: Rect, app: &App, event: MouseEvent) -> Option<H
         FullscreenView::ActivityProfile => activity_profile::hover_at(
             content,
             app.activity_profile.as_ref(),
+            app.profile_provider_scroll,
             event.column,
             event.row,
         )
@@ -850,11 +909,51 @@ pub(crate) fn mouse_action(area: Rect, app: &App, event: MouseEvent) -> Option<M
         MouseEventKind::Down(MouseButton::Left) => {
             dashboard_left_click(&layout, app, profile_tab, event.column, event.row)
         }
-        MouseEventKind::ScrollUp if contains(layout.usage_table, event.column, event.row) => {
-            Some(MouseAction::ScrollUp)
-        }
-        MouseEventKind::ScrollDown if contains(layout.usage_table, event.column, event.row) => {
-            Some(MouseAction::ScrollDown)
+        MouseEventKind::Down(MouseButton::Right) => Some(MouseAction::RightClick(
+            if layout
+                .bento_breakdown
+                .is_some_and(|r| contains(r, event.column, event.row))
+            {
+                RightClickTarget::Breakdown
+            } else if contains(layout.usage_table, event.column, event.row) {
+                RightClickTarget::UsageTable
+            } else if layout
+                .bento_profile
+                .is_some_and(|r| contains(r, event.column, event.row))
+            {
+                RightClickTarget::InlineProfile
+            } else {
+                RightClickTarget::Other
+            },
+        )),
+        MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
+            let up = matches!(event.kind, MouseEventKind::ScrollUp);
+            if contains(layout.usage_table, event.column, event.row) {
+                Some(if up {
+                    MouseAction::ScrollUp
+                } else {
+                    MouseAction::ScrollDown
+                })
+            } else if layout
+                .bento_breakdown
+                .is_some_and(|r| contains(r, event.column, event.row))
+            {
+                Some(MouseAction::BentoScroll {
+                    tile: BentoTileId::Breakdown,
+                    up,
+                })
+            } else if app.bottom_right_mode == BottomRightMode::Sessions
+                && layout
+                    .bento_bottom_right
+                    .is_some_and(|r| contains(r, event.column, event.row))
+            {
+                Some(MouseAction::BentoScroll {
+                    tile: BentoTileId::BottomRight,
+                    up,
+                })
+            } else {
+                None
+            }
         }
         _ => None,
     }
@@ -911,6 +1010,12 @@ fn dashboard_left_click(
         .or_else(|| {
             usage_table::history_fold_hit(layout.usage_table, app, col, row)
                 .then_some(MouseAction::ToggleHistoryFoldAll)
+        })
+        .or_else(|| {
+            layout
+                .bento_cache_mix
+                .and_then(|rect| bento::cache_mix_hit(rect, app, col, row))
+                .map(MouseAction::Bento)
         })
         .or_else(|| {
             layout
@@ -1049,8 +1154,7 @@ pub(crate) fn hover_target(area: Rect, app: &App, event: MouseEvent) -> Option<H
         .or_else(|| {
             layout
                 .bento_cache_mix
-                .filter(|r| contains(*r, event.column, event.row))
-                .map(|_| HoverTarget::Tile(BentoTileId::CacheMix))
+                .and_then(|rect| bento::cache_mix_hover(rect, app, event.column, event.row))
         })
         .or_else(|| {
             status_bar::hover_at(layout.status_bar, app, event.column, event.row)
@@ -1296,10 +1400,26 @@ mod tests {
             mouse_action(
                 area,
                 &app,
-                mouse(MouseEventKind::Down(MouseButton::Right), 10, 2),
+                mouse(MouseEventKind::Down(MouseButton::Middle), 10, 2),
             ),
             None
         );
+        assert_eq!(
+            mouse_action(
+                area,
+                &app,
+                mouse(MouseEventKind::Up(MouseButton::Left), 10, 2),
+            ),
+            None
+        );
+        assert!(matches!(
+            mouse_action(
+                area,
+                &app,
+                mouse(MouseEventKind::Down(MouseButton::Right), 10, 2),
+            ),
+            Some(MouseAction::RightClick(_))
+        ));
     }
 
     #[test]
@@ -1846,5 +1966,100 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn bento_scroll_fullscreen_scroll_and_right_click_targets_match() {
+        let _guard = crate::tui::theme::TEST_THEME_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let area = Rect::new(0, 0, 140, 34);
+        let mut app = sample_app(Scope::Month);
+        let layout = super::dashboard_layout_for_app(area, &app);
+
+        let bd = layout.bento_breakdown.expect("breakdown tile at 140x34");
+        assert_eq!(
+            mouse_action(
+                area,
+                &app,
+                mouse(MouseEventKind::ScrollDown, bd.x + 3, bd.y + 2)
+            ),
+            Some(MouseAction::BentoScroll {
+                tile: crate::tui::widgets::bento::BentoTileId::Breakdown,
+                up: false,
+            })
+        );
+
+        app.bottom_right_mode = crate::config::BottomRightMode::Sessions;
+        let br = layout
+            .bento_bottom_right
+            .expect("bottom-right tile at 140x34");
+        assert_eq!(
+            mouse_action(
+                area,
+                &app,
+                mouse(MouseEventKind::ScrollDown, br.x + 3, br.y + 2)
+            ),
+            Some(MouseAction::BentoScroll {
+                tile: crate::tui::widgets::bento::BentoTileId::BottomRight,
+                up: false,
+            })
+        );
+
+        app.selected_row = Some(0);
+        assert_eq!(
+            mouse_action(
+                area,
+                &app,
+                mouse(
+                    MouseEventKind::Down(MouseButton::Right),
+                    layout.usage_table.x + 4,
+                    layout.usage_table.y + 3,
+                ),
+            ),
+            Some(MouseAction::RightClick(super::RightClickTarget::UsageTable))
+        );
+
+        app.api_filter = Some("anthropic".to_string());
+        assert_eq!(
+            mouse_action(
+                area,
+                &app,
+                mouse(MouseEventKind::Down(MouseButton::Right), bd.x + 4, bd.y + 2),
+            ),
+            Some(MouseAction::RightClick(super::RightClickTarget::Breakdown))
+        );
+
+        app.fullscreen = crate::tui::app::FullscreenView::Heatmap;
+        assert_eq!(
+            mouse_action(area, &app, mouse(MouseEventKind::ScrollDown, 30, 10)),
+            Some(MouseAction::Fullscreen(
+                super::FullscreenMouseAction::HeatmapScroll { up: false }
+            ))
+        );
+        assert_eq!(
+            mouse_action(
+                area,
+                &app,
+                mouse(MouseEventKind::Down(MouseButton::Right), 30, 10),
+            ),
+            Some(MouseAction::RightClick(super::RightClickTarget::Fullscreen))
+        );
+
+        app.fullscreen = crate::tui::app::FullscreenView::ActivityProfile;
+        let plist = crate::tui::widgets::activity_profile::provider_list_inner(
+            super::fullscreen_content_area(area),
+        )
+        .expect("provider list inner rect in ActivityProfile");
+        assert_eq!(
+            mouse_action(
+                area,
+                &app,
+                mouse(MouseEventKind::ScrollDown, plist.x + 2, plist.y + 1),
+            ),
+            Some(MouseAction::Fullscreen(
+                super::FullscreenMouseAction::ProfileScroll { up: false }
+            ))
+        );
     }
 }

@@ -11,6 +11,8 @@ use super::activity_profile::{
     build_hour_axis, level_glyph_and_color, percentile_f64, WEEKDAY_LABELS,
 };
 use super::heatmap::{render_cell_span_interactive, HeatmapDay};
+use super::spike_chart::SpikeViewMode;
+use super::usage_table::SortColumn;
 use super::{intensity_level, provider_name, render_vertical_bars_colored, vertical_bar_slot_at};
 use crate::config::TimezoneMode;
 use crate::cost::PricingEngine;
@@ -19,19 +21,56 @@ use crate::render::{format_cache_hit, format_cost, format_tokens_short};
 use crate::rollup;
 use crate::timestamp;
 use crate::tui::app::{App, FullscreenView, HoverTarget, Scope};
-use crate::tui::hit::{block_top_title_area, default_hover_style, rect_contains, LineBuilder};
+use crate::tui::hit::{
+    block_top_title_area, default_hover_style, rect_contains, surface_pill_hover_style, LineBuilder,
+};
 use crate::tui::theme;
 use crate::types::{Record, SessionSummary};
 
 /// Identifier for interactive Bento dashboard tiles.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BentoTileId {
-    CacheMix,
     Breakdown,
-    PaceForecast,
     Velocity,
     BottomRight,
     Profile,
+}
+
+/// Interactive token segment inside the Cache & Token Mix tile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TokenMixSegment {
+    Input,
+    CacheRead,
+    CacheWrite,
+    Output,
+    Thinking,
+    CacheHit,
+}
+
+impl TokenMixSegment {
+    #[must_use]
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::Input => "Input",
+            Self::CacheRead => "Cache Read",
+            Self::CacheWrite => "Cache Write",
+            Self::Output => "Output",
+            Self::Thinking => "Thinking",
+            Self::CacheHit => "Cache hit",
+        }
+    }
+
+    #[must_use]
+    pub(crate) const fn sort_column(self) -> SortColumn {
+        match self {
+            Self::Input => SortColumn::Input,
+            Self::CacheRead => SortColumn::CacheRead,
+            Self::CacheWrite => SortColumn::CacheWrite,
+            Self::Output => SortColumn::Output,
+            Self::Thinking => SortColumn::Thinking,
+            Self::CacheHit => SortColumn::CacheHit,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -49,9 +88,14 @@ pub(crate) enum BentoClick {
     ToggleClientSolo(String),
     ToggleApiFilter(String),
     ClearBreakdownFilter,
+    SortTable(SortColumn),
     SetVelocityMode(VelocityMode),
     SetBottomRightMode(BottomRightMode),
     OpenFullscreen(FullscreenView),
+    OpenSpikeChart {
+        mode: SpikeViewMode,
+        pinned_bucket: Option<usize>,
+    },
     OpenBudgetSettings,
     CloseInlineProfile,
     OpenSession(usize),
@@ -633,11 +677,159 @@ fn tile_border_style(hovered: bool) -> Style {
 
 // ── Tile 1: Cache & Token Mix ─────────────────────────────────────────────
 
+fn token_mix_bar_segments(
+    mix: &TokenMixMetrics,
+    width: usize,
+) -> [(TokenMixSegment, u64, Color, usize); 5] {
+    let raw = [
+        (TokenMixSegment::Input, mix.input, theme::accent()),
+        (TokenMixSegment::CacheRead, mix.cache_read, theme::green()),
+        (
+            TokenMixSegment::CacheWrite,
+            mix.cache_write,
+            theme::yellow(),
+        ),
+        (TokenMixSegment::Output, mix.output, theme::cyan()),
+        (TokenMixSegment::Thinking, mix.thinking, theme::red()),
+    ];
+    let mut counts = [0_usize; 5];
+    if width > 0 && mix.total_tokens > 0 {
+        let tot = mix.total_tokens as f64;
+        let mut assigned = 0_usize;
+        for (i, &(_, val, _)) in raw.iter().enumerate() {
+            if val > 0 {
+                let w = (((val as f64) / tot) * (width as f64)).round() as usize;
+                let clamped = w.max(1).min(width.saturating_sub(assigned));
+                counts[i] = clamped;
+                assigned = assigned.saturating_add(clamped);
+            }
+        }
+        if assigned < width {
+            if let Some((best_i, _)) = raw.iter().enumerate().max_by_key(|&(_, (_, v, _))| v) {
+                counts[best_i] = counts[best_i].saturating_add(width - assigned);
+            }
+        }
+    }
+    [
+        (raw[0].0, raw[0].1, raw[0].2, counts[0]),
+        (raw[1].0, raw[1].1, raw[1].2, counts[1]),
+        (raw[2].0, raw[2].1, raw[2].2, counts[2]),
+        (raw[3].0, raw[3].1, raw[3].2, counts[3]),
+        (raw[4].0, raw[4].1, raw[4].2, counts[4]),
+    ]
+}
+
+fn push_legend_entry(
+    b: &mut LineBuilder<TokenMixSegment>,
+    dim: Style,
+    color: Color,
+    label: String,
+    seg: TokenMixSegment,
+) {
+    let dot_base = Style::default().fg(color).bg(theme::bg());
+    let dot_hover = Style::default()
+        .fg(color)
+        .bg(theme::surface_hover())
+        .add_modifier(Modifier::BOLD);
+    b.push_action("■", dot_base, dot_hover, seg);
+    b.push_action(label, dim, surface_pill_hover_style(dim), seg);
+}
+
+fn token_mix_legend_builder(
+    mix: &TokenMixMetrics,
+    inner_width: u16,
+) -> LineBuilder<TokenMixSegment> {
+    let tot = mix.total_tokens.max(1) as f64;
+    let pct_str = |v: u64| -> String { format!("{:.0}%", (v as f64 / tot) * 100.0) };
+    let dim = theme::text_dim();
+    let mut b = LineBuilder::new();
+    push_legend_entry(
+        &mut b,
+        dim,
+        theme::accent(),
+        format!("In {} ", pct_str(mix.input)),
+        TokenMixSegment::Input,
+    );
+    push_legend_entry(
+        &mut b,
+        dim,
+        theme::green(),
+        format!("CR {} ", pct_str(mix.cache_read)),
+        TokenMixSegment::CacheRead,
+    );
+    push_legend_entry(
+        &mut b,
+        dim,
+        theme::yellow(),
+        format!("CW {} ", pct_str(mix.cache_write)),
+        TokenMixSegment::CacheWrite,
+    );
+    push_legend_entry(
+        &mut b,
+        dim,
+        theme::cyan(),
+        format!("Out {}", pct_str(mix.output)),
+        TokenMixSegment::Output,
+    );
+    if mix.thinking > 0 && inner_width >= 38 {
+        b.push_raw(" ", dim);
+        push_legend_entry(
+            &mut b,
+            dim,
+            theme::red(),
+            format!("Th {}", pct_str(mix.thinking)),
+            TokenMixSegment::Thinking,
+        );
+    }
+    b
+}
+
+fn token_mix_hover_tooltip(
+    mix: &TokenMixMetrics,
+    seg: TokenMixSegment,
+    cache_str: &str,
+) -> Line<'static> {
+    let accent = Style::default()
+        .fg(theme::accent())
+        .bg(theme::bg())
+        .add_modifier(Modifier::BOLD);
+    let dim = theme::text_dim();
+    if seg == TokenMixSegment::CacheHit {
+        return Line::from(vec![
+            Span::styled("Cache hit: ", accent),
+            Span::styled(format!("{cache_str} · click to sort"), dim),
+        ]);
+    }
+    let tokens = match seg {
+        TokenMixSegment::Input => mix.input,
+        TokenMixSegment::CacheRead => mix.cache_read,
+        TokenMixSegment::CacheWrite => mix.cache_write,
+        TokenMixSegment::Output => mix.output,
+        TokenMixSegment::Thinking => mix.thinking,
+        TokenMixSegment::CacheHit => 0,
+    };
+    let pct = (tokens as f64 / mix.total_tokens.max(1) as f64) * 100.0;
+    Line::from(vec![
+        Span::styled(format!("{}: ", seg.label()), accent),
+        Span::styled(
+            format!(
+                "{} ({pct:.1}%) · click to sort",
+                format_tokens_short(tokens)
+            ),
+            theme::text(),
+        ),
+    ])
+}
+
 /// Render the Cache & Token Mix tile in the right sidebar.
-pub fn render_cache_mix(frame: &mut Frame, area: Rect, app: &App, hovered: bool) {
+pub fn render_cache_mix(frame: &mut Frame, area: Rect, app: &App, _hovered: bool) {
+    let hovered_seg = match app.hovered {
+        Some(HoverTarget::CacheMixSegment(seg)) => Some(seg),
+        _ => None,
+    };
     let block = Block::default()
         .borders(Borders::ALL)
-        .border_style(tile_border_style(hovered))
+        .border_style(tile_border_style(hovered_seg.is_some()))
         .title(Span::styled(" Cache & Token Mix ", theme::header()))
         .style(theme::text());
     let inner = block.inner(area);
@@ -665,55 +857,94 @@ pub fn render_cache_mix(frame: &mut Frame, area: Rect, app: &App, hovered: bool)
     // Row 1: Stacked proportional bar + cache hit %
     let suffix = format!("  {cache_str} hit");
     let bar_w = usize::from(inner.width).saturating_sub(suffix.chars().count());
-    let mut row1 = build_token_mix_bar(mix, bar_w);
+    let mut row1 = build_token_mix_bar(mix, bar_w, hovered_seg);
     let cache_color = cache_hit_color(mix);
-    row1.push(Span::styled(
-        suffix,
-        Style::default()
-            .fg(cache_color)
-            .bg(theme::bg())
-            .add_modifier(Modifier::BOLD),
-    ));
+    let cache_style = Style::default()
+        .fg(cache_color)
+        .bg(if hovered_seg == Some(TokenMixSegment::CacheHit) {
+            theme::surface_hover()
+        } else {
+            theme::bg()
+        })
+        .add_modifier(Modifier::BOLD);
+    row1.push(Span::styled(suffix, cache_style));
     lines.push(Line::from(row1));
 
-    // Row 2: Compact color-coded legend (% shares)
-    let tot = mix.total_tokens as f64;
-    let in_pct = (mix.input as f64 / tot) * 100.0;
-    let cache_read_pct = (mix.cache_read as f64 / tot) * 100.0;
-    let cache_write_pct = (mix.cache_write as f64 / tot) * 100.0;
-    let out_pct = (mix.output as f64 / tot) * 100.0;
-    let mut legend = vec![
-        Span::styled("■", Style::default().fg(theme::accent()).bg(theme::bg())),
-        Span::styled(format!("In {in_pct:.0}% "), theme::text_dim()),
-        Span::styled("■", Style::default().fg(theme::green()).bg(theme::bg())),
-        Span::styled(format!("CR {cache_read_pct:.0}% "), theme::text_dim()),
-        Span::styled("■", Style::default().fg(theme::yellow()).bg(theme::bg())),
-        Span::styled(format!("CW {cache_write_pct:.0}% "), theme::text_dim()),
-        Span::styled("■", Style::default().fg(theme::cyan()).bg(theme::bg())),
-        Span::styled(format!("Out {out_pct:.0}%"), theme::text_dim()),
-    ];
-    if mix.thinking > 0 && inner.width >= 38 {
-        let th_pct = (mix.thinking as f64 / tot) * 100.0;
-        legend.push(Span::styled(" ", theme::text_dim()));
-        legend.push(Span::styled(
-            "■",
-            Style::default().fg(theme::red()).bg(theme::bg()),
-        ));
-        legend.push(Span::styled(format!("Th {th_pct:.0}%"), theme::text_dim()));
-    }
-    lines.push(Line::from(legend));
+    // Row 2: Interactive color-coded legend (% shares)
+    lines.push(
+        token_mix_legend_builder(mix, inner.width).into_line(hovered_seg.as_ref(), Alignment::Left),
+    );
 
-    // Row 3: Dollar economics (savings + $/1M tok) or token efficiency in --no-cost
-    if inner.height >= 3 {
-        lines.push(cache_mix_economics_line(mix, app.no_cost));
-    }
-
-    // Row 4: Output/Input ratio + Thinking share + Unpriced note
+    // Row 3 & 4: Dollar economics / hover tooltip readout
     if inner.height >= 4 {
-        lines.push(cache_mix_ratio_line(mix, app.no_cost));
+        lines.push(cache_mix_economics_line(mix, app.no_cost));
+        if let Some(seg) = hovered_seg {
+            lines.push(token_mix_hover_tooltip(mix, seg, &cache_str));
+        } else {
+            lines.push(cache_mix_ratio_line(mix, app.no_cost));
+        }
+    } else if inner.height >= 3 {
+        if let Some(seg) = hovered_seg {
+            lines.push(token_mix_hover_tooltip(mix, seg, &cache_str));
+        } else {
+            lines.push(cache_mix_economics_line(mix, app.no_cost));
+        }
     }
 
     frame.render_widget(Paragraph::new(lines), inner);
+}
+
+/// Resolve pointer hover inside the Cache & Token Mix tile (`None` on borders/empty rows).
+#[must_use]
+pub(crate) fn cache_mix_hover(area: Rect, app: &App, col: u16, row: u16) -> Option<HoverTarget> {
+    cache_mix_segment_at(area, app, col, row).map(HoverTarget::CacheMixSegment)
+}
+
+/// Resolve a left click inside the Cache & Token Mix tile (sorts main table by clicked class).
+#[must_use]
+pub(crate) fn cache_mix_hit(area: Rect, app: &App, col: u16, row: u16) -> Option<BentoClick> {
+    cache_mix_segment_at(area, app, col, row).map(|seg| BentoClick::SortTable(seg.sort_column()))
+}
+
+fn cache_mix_segment_at(area: Rect, app: &App, col: u16, row: u16) -> Option<TokenMixSegment> {
+    let inner = Block::default().borders(Borders::ALL).inner(area);
+    let mix = &app.bento.token_mix;
+    if !rect_contains(inner, col, row)
+        || inner.height < 2
+        || inner.width < 16
+        || mix.total_tokens == 0
+    {
+        return None;
+    }
+    if row == inner.y {
+        let cache_str = format_cache_hit(mix.input, mix.cache_read, mix.cache_write);
+        let suffix = format!("  {cache_str} hit");
+        let suffix_w = suffix.chars().count();
+        let bar_w = usize::from(inner.width).saturating_sub(suffix_w);
+        let rel_x = usize::from(col - inner.x);
+        let mut cursor = 0usize;
+        for (seg, _, _, count) in token_mix_bar_segments(mix, bar_w) {
+            if count > 0 {
+                if rel_x >= cursor && rel_x < cursor + count {
+                    return Some(seg);
+                }
+                cursor += count;
+            }
+        }
+        if rel_x >= bar_w && rel_x < bar_w + suffix_w {
+            return Some(TokenMixSegment::CacheHit);
+        }
+        return None;
+    }
+    if row == inner.y + 1 {
+        return token_mix_legend_builder(mix, inner.width).hit_at(
+            Rect::new(inner.x, inner.y + 1, inner.width, 1),
+            Alignment::Left,
+            col,
+            row,
+        );
+    }
+    None
 }
 
 fn cache_mix_economics_line(mix: &TokenMixMetrics, no_cost: bool) -> Line<'static> {
@@ -780,44 +1011,25 @@ fn cache_mix_ratio_line(mix: &TokenMixMetrics, no_cost: bool) -> Line<'static> {
     Line::from(spans)
 }
 
-fn build_token_mix_bar(mix: &TokenMixMetrics, width: usize) -> Vec<Span<'static>> {
+fn build_token_mix_bar(
+    mix: &TokenMixMetrics,
+    width: usize,
+    hovered_seg: Option<TokenMixSegment>,
+) -> Vec<Span<'static>> {
     if width == 0 || mix.total_tokens == 0 {
         return Vec::new();
     }
-    let segments = [
-        (mix.input, theme::accent()),
-        (mix.cache_read, theme::green()),
-        (mix.cache_write, theme::yellow()),
-        (mix.output, theme::cyan()),
-        (mix.thinking, theme::red()),
-    ];
-    let tot = mix.total_tokens as f64;
-    let mut counts = [0_usize; 5];
-    let mut assigned = 0_usize;
-    for (i, (val, _)) in segments.iter().enumerate() {
-        if *val > 0 {
-            let w = (((*val as f64) / tot) * (width as f64)).round() as usize;
-            let clamped = w.max(1).min(width.saturating_sub(assigned));
-            counts[i] = clamped;
-            assigned = assigned.saturating_add(clamped);
-        }
-    }
-    // Fill rounding remainder onto the largest segment
-    if assigned < width {
-        if let Some((best_i, _)) = segments.iter().enumerate().max_by_key(|&(_, (v, _))| v) {
-            counts[best_i] = counts[best_i].saturating_add(width - assigned);
-        }
-    }
-
-    segments
-        .iter()
-        .enumerate()
-        .filter(|&(i, _)| counts[i] > 0)
-        .map(|(i, &(_, color))| {
-            Span::styled(
-                "█".repeat(counts[i]),
-                Style::default().fg(color).bg(theme::bg()),
-            )
+    token_mix_bar_segments(mix, width)
+        .into_iter()
+        .filter(|&(_, _, _, count)| count > 0)
+        .map(|(seg, _, color, count)| {
+            let mut style = Style::default().fg(color).bg(theme::bg());
+            if hovered_seg == Some(seg) {
+                style = style
+                    .bg(theme::surface_hover())
+                    .add_modifier(Modifier::BOLD);
+            }
+            Span::styled("█".repeat(count), style)
         })
         .collect()
 }
@@ -949,6 +1161,9 @@ pub fn render_breakdown(frame: &mut Frame, area: Rect, app: &App, hovered: bool)
     }
 
     let max_rows = usize::from(inner.height);
+    let scroll = app
+        .breakdown_scroll
+        .min(items.len().saturating_sub(max_rows));
     let total_w = usize::from(inner.width);
     let label_w = (total_w / 3).clamp(10, 14);
     let val_w = 8_usize;
@@ -962,8 +1177,9 @@ pub fn render_breakdown(frame: &mut Frame, area: Rect, app: &App, hovered: bool)
 
     let lines: Vec<Line> = items
         .iter()
-        .take(max_rows)
         .enumerate()
+        .skip(scroll)
+        .take(max_rows)
         .map(|(idx, item)| {
             render_breakdown_row(
                 app,
@@ -973,6 +1189,7 @@ pub fn render_breakdown(frame: &mut Frame, area: Rect, app: &App, hovered: bool)
                 label_w,
                 bar_w,
                 val_w,
+                total_w,
                 hovered_row == Some(idx),
             )
         })
@@ -990,6 +1207,7 @@ fn render_breakdown_row(
     label_w: usize,
     bar_w: usize,
     val_w: usize,
+    total_w: usize,
     row_hovered: bool,
 ) -> Line<'static> {
     let (is_active_filter, is_dimmed) = match app.breakdown_mode {
@@ -1053,7 +1271,8 @@ fn render_breakdown_row(
             .bg(row_bg)
             .add_modifier(Modifier::BOLD)
     };
-    Line::from(vec![
+    let val_padded = crate::render::helpers::pad_left_width(&val_text, val_w);
+    let mut spans = vec![
         Span::styled(format!("{name:<label_w$}"), name_style),
         Span::styled(" ", Style::default().fg(theme::dim()).bg(row_bg)),
         Span::styled(
@@ -1068,8 +1287,16 @@ fn render_breakdown_row(
             format!(" {:>3.0}%", item.share_pct),
             Style::default().fg(theme::dim()).bg(row_bg),
         ),
-        Span::styled(format!(" {val_text:>val_w$}"), val_style),
-    ])
+        Span::styled(format!(" {val_padded}"), val_style),
+    ];
+    let used_w: usize = spans.iter().map(Span::width).sum();
+    if total_w > used_w {
+        spans.push(Span::styled(
+            " ".repeat(total_w - used_w),
+            Style::default().bg(row_bg),
+        ));
+    }
+    Line::from(spans)
 }
 
 fn active_breakdown_items(app: &App) -> &[BreakdownItem] {
@@ -1105,8 +1332,12 @@ pub(crate) fn breakdown_hit(area: Rect, app: &App, col: u16, row: u16) -> Option
     }
     let inner = Block::default().borders(Borders::ALL).inner(area);
     if rect_contains(inner, col, row) && inner.height > 0 && inner.width >= 18 {
-        let idx = usize::from(row - inner.y);
         let items = active_breakdown_items(app);
+        let max_rows = usize::from(inner.height);
+        let scroll = app
+            .breakdown_scroll
+            .min(items.len().saturating_sub(max_rows));
+        let idx = scroll.saturating_add(usize::from(row - inner.y));
         if let Some(item) = items.get(idx) {
             return Some(match app.breakdown_mode {
                 BreakdownMode::Clients => BentoClick::ToggleClientSolo(item.filter_query.clone()),
@@ -1146,8 +1377,13 @@ pub(crate) fn breakdown_hover(area: Rect, app: &App, col: u16, row: u16) -> Opti
     }
     let inner = Block::default().borders(Borders::ALL).inner(area);
     if rect_contains(inner, col, row) && inner.height > 0 && inner.width >= 18 {
-        let idx = usize::from(row - inner.y);
-        if idx < active_breakdown_items(app).len() {
+        let items = active_breakdown_items(app);
+        let max_rows = usize::from(inner.height);
+        let scroll = app
+            .breakdown_scroll
+            .min(items.len().saturating_sub(max_rows));
+        let idx = scroll.saturating_add(usize::from(row - inner.y));
+        if idx < items.len() {
             return Some(HoverTarget::BreakdownRow(idx));
         }
     }
@@ -1277,7 +1513,8 @@ fn render_pace_compact_strip(frame: &mut Frame, inner: Rect, app: &App) {
     }
     apply_row_hover_bg(
         &mut row1,
-        !app.no_cost && app.hovered == Some(HoverTarget::PaceBudget),
+        app.hovered == Some(HoverTarget::PaceBudget)
+            || app.hovered == Some(HoverTarget::PaceSessions),
     );
 
     let peak = app
@@ -1342,10 +1579,19 @@ fn pace_row5_line(app: &App) -> Option<Line<'static>> {
 }
 
 /// Render the Pace, Forecast & Deterministic Insights tile without duplicating Header or Budget Bar badges.
-pub fn render_pace_forecast(frame: &mut Frame, area: Rect, app: &App, hovered: bool) {
+pub fn render_pace_forecast(frame: &mut Frame, area: Rect, app: &App, _hovered: bool) {
+    let pace_hovered = matches!(
+        app.hovered,
+        Some(
+            HoverTarget::PaceBudget
+                | HoverTarget::PaceSessions
+                | HoverTarget::PaceStreak
+                | HoverTarget::PacePeak
+        )
+    );
     let block = Block::default()
         .borders(Borders::ALL)
-        .border_style(tile_border_style(hovered))
+        .border_style(tile_border_style(pace_hovered))
         .title(Span::styled(" Pace & Forecast ", theme::header()))
         .style(theme::text());
     let inner = block.inner(area);
@@ -1366,14 +1612,17 @@ pub fn render_pace_forecast(frame: &mut Frame, area: Rect, app: &App, hovered: b
     let mut row1 = pace_projected_spans(app);
     apply_row_hover_bg(
         &mut row1,
-        !app.no_cost && app.hovered == Some(HoverTarget::PaceBudget),
+        app.hovered == Some(HoverTarget::PaceBudget)
+            || app.hovered == Some(HoverTarget::PaceSessions),
     );
     lines.push(Line::from(row1));
 
-    // Row 2: Streak & Best day (or avg/req fallback)
-    lines.push(Line::from(pace_streak_and_best_spans(app)));
+    // Row 2: Streak & Best day (or avg/req fallback) -> clicks to Fullscreen Heatmap
+    let mut row2 = pace_streak_and_best_spans(app);
+    apply_row_hover_bg(&mut row2, app.hovered == Some(HoverTarget::PaceStreak));
+    lines.push(Line::from(row2));
 
-    // Row 3: Peak hour + weekday share + median/p90 session cost
+    // Row 3: Peak hour + weekday share + median/p90 session cost -> clicks to Fullscreen 24×7 Profile
     if inner.height >= 3 {
         let peak = app
             .bento
@@ -1425,7 +1674,7 @@ pub fn render_pace_forecast(frame: &mut Frame, area: Rect, app: &App, hovered: b
     frame.render_widget(Paragraph::new(lines), inner);
 }
 
-/// Resolve a left click inside the Pace & Forecast tile (projection -> budget settings, Peak -> 24×7 profile).
+/// Resolve a left click inside the Pace & Forecast tile.
 #[must_use]
 pub(crate) fn pace_hit(area: Rect, app: &App, col: u16, row: u16) -> Option<BentoClick> {
     let inner = Block::default().borders(Borders::ALL).inner(area);
@@ -1433,27 +1682,37 @@ pub(crate) fn pace_hit(area: Rect, app: &App, col: u16, row: u16) -> Option<Bent
         return None;
     }
     let rel_row = row - inner.y;
-    if rel_row == 0 && !app.no_cost {
-        return Some(BentoClick::OpenBudgetSettings);
+    if rel_row == 0 {
+        return if !app.no_cost && app.bento.projected_scope_cost.is_some() {
+            Some(BentoClick::OpenBudgetSettings)
+        } else {
+            Some(BentoClick::ShowSessionsView)
+        };
     }
-    if (inner.height == 2 && rel_row == 1) || (inner.height >= 3 && rel_row == 2) {
+    if inner.height == 2 && inner.width >= 60 {
+        return (rel_row == 1)
+            .then_some(BentoClick::OpenFullscreen(FullscreenView::ActivityProfile));
+    }
+    if rel_row == 1 {
+        return Some(BentoClick::OpenFullscreen(FullscreenView::Heatmap));
+    }
+    if inner.height >= 3 && rel_row == 2 {
         return Some(BentoClick::OpenFullscreen(FullscreenView::ActivityProfile));
     }
     None
 }
 
-/// Resolve pointer hover inside the Pace & Forecast tile.
+/// Resolve pointer hover inside the Pace & Forecast tile (`None` on borders/static rows).
 #[must_use]
 pub(crate) fn pace_hover(area: Rect, app: &App, col: u16, row: u16) -> Option<HoverTarget> {
-    if !rect_contains(area, col, row) {
-        return None;
-    }
     match pace_hit(area, app, col, row) {
         Some(BentoClick::OpenBudgetSettings) => Some(HoverTarget::PaceBudget),
+        Some(BentoClick::ShowSessionsView) => Some(HoverTarget::PaceSessions),
+        Some(BentoClick::OpenFullscreen(FullscreenView::Heatmap)) => Some(HoverTarget::PaceStreak),
         Some(BentoClick::OpenFullscreen(FullscreenView::ActivityProfile)) => {
             Some(HoverTarget::PacePeak)
         }
-        _ => Some(HoverTarget::Tile(BentoTileId::PaceForecast)),
+        _ => None,
     }
 }
 
@@ -1595,6 +1854,7 @@ fn render_today_velocity(frame: &mut Frame, inner: Rect, app: &App) {
         Line::from(vec![
             Span::styled(format!("{h:02}:00 · "), theme::text_dim()),
             Span::styled(metric, theme::text_bold()),
+            Span::styled(" · click to inspect", theme::text_dim()),
         ])
     } else {
         let peak_str = peak_idx.map_or_else(
@@ -1768,14 +2028,26 @@ fn velocity_bar_slot(area: Rect, app: &App, col: u16, row: u16) -> Option<usize>
         return None;
     }
     let count = match app.velocity_mode {
-        VelocityMode::Today => 24,
-        VelocityMode::Daily14d => app.bento.daily_trend.len(),
+        VelocityMode::Today => {
+            let has_data = app.bento.today_hourly_tokens.iter().any(|&t| t > 0)
+                || app.bento.today_hourly_cost.iter().any(|&c| c > 0.0);
+            if !has_data {
+                return None;
+            }
+            24
+        }
+        VelocityMode::Daily14d => {
+            if app.bento.daily_trend.iter().all(|d| d.tokens == 0) {
+                return None;
+            }
+            app.bento.daily_trend.len()
+        }
     };
     let rel_x = usize::from(col - inner.x);
     vertical_bar_slot_at(usize::from(inner.width), count, rel_x)
 }
 
-/// Resolve a left click inside the Velocity tile (`Today`, `14d Trend`, `[↗]`, or a 14d bar).
+/// Resolve a left click inside the Velocity tile (`Today`, `14d Trend`, `[↗]`, or a chart bar).
 #[must_use]
 pub(crate) fn velocity_hit(area: Rect, app: &App, col: u16, row: u16) -> Option<BentoClick> {
     if !rect_contains(area, col, row) {
@@ -1788,7 +2060,14 @@ pub(crate) fn velocity_hit(area: Rect, app: &App, col: u16, row: u16) -> Option<
                 .hit_at(title_area, Alignment::Right, col, row)
                 .is_some()
         {
-            return Some(BentoClick::OpenFullscreen(FullscreenView::SpikeChart));
+            let mode = match app.velocity_mode {
+                VelocityMode::Today => SpikeViewMode::HourlyToday,
+                VelocityMode::Daily14d => SpikeViewMode::Daily14d,
+            };
+            return Some(BentoClick::OpenSpikeChart {
+                mode,
+                pinned_bucket: None,
+            });
         }
         if let Some(VelocityHeaderAction::Mode(mode)) =
             velocity_tabs_builder(app).hit_at(title_area, Alignment::Left, col, row)
@@ -1797,14 +2076,18 @@ pub(crate) fn velocity_hit(area: Rect, app: &App, col: u16, row: u16) -> Option<
         }
         return None;
     }
-    if app.velocity_mode == VelocityMode::Daily14d {
-        if let Some(slot) = velocity_bar_slot(area, app, col, row) {
-            return app
+    if let Some(slot) = velocity_bar_slot(area, app, col, row) {
+        return match app.velocity_mode {
+            VelocityMode::Daily14d => app
                 .bento
                 .daily_trend
                 .get(slot)
-                .map(|p| BentoClick::SelectDate(p.date));
-        }
+                .map(|p| BentoClick::SelectDate(p.date)),
+            VelocityMode::Today => Some(BentoClick::OpenSpikeChart {
+                mode: SpikeViewMode::HourlyToday,
+                pinned_bucket: Some(slot),
+            }),
+        };
     }
     None
 }
@@ -1960,7 +2243,7 @@ pub fn render_bottom_right_with_options(
     let effective_mode = effective_bottom_right_mode(app.bottom_right_mode, inline_profile_visible);
     let hovered_hdr = match app.hovered {
         Some(HoverTarget::BottomRightTab(mode)) => Some(BottomRightHeaderAction::Mode(mode)),
-        Some(HoverTarget::BottomRightExpand) => Some(BottomRightHeaderAction::Expand),
+        Some(HoverTarget::BottomRightExpandHeader) => Some(BottomRightHeaderAction::Expand),
         _ => None,
     };
 
@@ -2026,6 +2309,7 @@ fn top_sessions_footer_builder(
 }
 
 struct TopSessionRowLayout {
+    total_w: usize,
     model_w: usize,
     client_w: usize,
     cache_w: usize,
@@ -2106,6 +2390,13 @@ fn render_top_session_row(
             Style::default().fg(theme::empty_cell_color()).bg(row_bg),
         ));
     }
+    let used_w: usize = spans.iter().map(Span::width).sum();
+    if l.total_w > used_w {
+        spans.push(Span::styled(
+            " ".repeat(l.total_w - used_w),
+            Style::default().bg(row_bg),
+        ));
+    }
     Line::from(spans)
 }
 
@@ -2138,6 +2429,7 @@ fn render_top_sessions(frame: &mut Frame, inner: Rect, app: &App) {
     let client_w = if total_w >= 46 { 11 } else { 0 };
     let cache_w = 5_usize;
     let row_layout = TopSessionRowLayout {
+        total_w,
         model_w: total_w
             .saturating_sub(4 + client_w + cache_w + val_w + bar_w + 4)
             .max(10),
@@ -2152,10 +2444,14 @@ fn render_top_sessions(frame: &mut Frame, inner: Rect, app: &App) {
     };
 
     let shown = top_sessions_shown(sessions.len(), inner.height);
+    let scroll = app
+        .top_sessions_scroll
+        .min(sessions.len().saturating_sub(shown));
     let mut lines: Vec<Line> = sessions
         .iter()
-        .take(shown)
         .enumerate()
+        .skip(scroll)
+        .take(shown)
         .map(|(idx, s)| {
             render_top_session_row(
                 idx,
@@ -2173,7 +2469,9 @@ fn render_top_sessions(frame: &mut Frame, inner: Rect, app: &App) {
             lines.push(Line::default());
         }
         let hovered_footer = match app.hovered {
-            Some(HoverTarget::BottomRightExpand) => Some(BottomRightFooterAction::ShowSessions),
+            Some(HoverTarget::BottomRightExpandFooter) => {
+                Some(BottomRightFooterAction::ShowSessions)
+            }
             _ => None,
         };
         lines.push(footer_b.into_line(hovered_footer.as_ref(), Alignment::Left));
@@ -2333,6 +2631,9 @@ fn render_mini_heatmap(frame: &mut Frame, inner: Rect, app: &App) {
         lines.push(Line::from(spans));
     }
     if max_rows >= 8 {
+        while lines.len() + 1 < max_rows {
+            lines.push(Line::default());
+        }
         let hovered_cell_day = hovered_cell.and_then(|(d, w)| {
             let cell_date = display_start
                 + Duration::weeks(i64::try_from(w).unwrap_or(0))
@@ -2340,9 +2641,9 @@ fn render_mini_heatmap(frame: &mut Frame, inner: Rect, app: &App) {
             (cell_date <= today).then(|| (cell_date, day_map.get(&cell_date).copied()))
         });
         let hovered_footer = match app.hovered {
-            Some(HoverTarget::BottomRightExpand) => Some(BottomRightFooterAction::OpenFullscreen(
-                FullscreenView::Heatmap,
-            )),
+            Some(HoverTarget::BottomRightExpandFooter) => Some(
+                BottomRightFooterAction::OpenFullscreen(FullscreenView::Heatmap),
+            ),
             _ => None,
         };
         let footer_b =
@@ -2355,17 +2656,27 @@ fn render_mini_heatmap(frame: &mut Frame, inner: Rect, app: &App) {
 fn mini_rhythm_footer_builder(
     peak_hour: Option<u8>,
     weekday_share_pct: f64,
+    hovered_cell: Option<(usize, usize, u64)>,
 ) -> LineBuilder<BottomRightFooterAction> {
     let dim = theme::text_dim();
     let pill = Style::default()
         .fg(theme::accent())
         .bg(theme::bg())
         .add_modifier(Modifier::BOLD);
-    let peak = peak_hour.map_or_else(|| "—".to_string(), |h| format!("{h:02}:00"));
     let mut b = LineBuilder::new();
-    b.push_raw("00..23 · Peak ", dim);
-    b.push_raw(peak, theme::text_bold());
-    b.push_raw(format!(" · Wkday {weekday_share_pct:.0}%  "), dim);
+    if let Some((day_idx, hour_idx, tok)) = hovered_cell {
+        let day_lbl = WEEKDAY_LABELS.get(day_idx).copied().unwrap_or("Day");
+        b.push_raw(format!("{day_lbl} {hour_idx:02}:00 · "), theme::text_dim());
+        b.push_raw(
+            format!("{} tok  ", format_tokens_short(tok)),
+            theme::text_bold(),
+        );
+    } else {
+        let peak = peak_hour.map_or_else(|| "—".to_string(), |h| format!("{h:02}:00"));
+        b.push_raw("00..23 · Peak ", dim);
+        b.push_raw(peak, theme::text_bold());
+        b.push_raw(format!(" · Wkday {weekday_share_pct:.0}%  "), dim);
+    }
     b.push_action(
         "[Full ↗]",
         pill,
@@ -2392,6 +2703,10 @@ fn render_mini_rhythm(frame: &mut Frame, inner: Rect, app: &App) {
         .unwrap_or(0);
     let cell_w: u16 = if usize::from(inner.width) >= 54 { 2 } else { 1 };
     let max_rows = usize::from(inner.height);
+    let hovered_cell = match app.hovered {
+        Some(HoverTarget::MiniRhythmCell(d, h)) if d < 7 && h < 24 => Some((d, h)),
+        _ => None,
+    };
 
     let mut lines: Vec<Line> = Vec::with_capacity(max_rows);
     for (d, label) in WEEKDAY_LABELS.iter().enumerate().take(max_rows.min(7)) {
@@ -2404,24 +2719,33 @@ fn render_mini_rhythm(frame: &mut Frame, inner: Rect, app: &App) {
                 theme::text_dim()
             },
         ));
-        for &cell in &matrix[d] {
+        for (h, &cell) in matrix[d].iter().enumerate() {
             let lvl = intensity_level(cell, max_cell);
             let (glyph, color) = level_glyph_and_color(lvl, cell_w);
-            spans.push(Span::styled(
-                glyph,
-                Style::default().fg(color).bg(theme::bg()),
-            ));
+            let style = if hovered_cell == Some((d, h)) {
+                Style::default()
+                    .fg(theme::fg_bright())
+                    .bg(theme::surface_hover())
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(color).bg(theme::bg())
+            };
+            spans.push(Span::styled(glyph, style));
         }
         lines.push(Line::from(spans));
     }
     if max_rows >= 8 {
+        while lines.len() + 1 < max_rows {
+            lines.push(Line::default());
+        }
         let hovered_footer = match app.hovered {
-            Some(HoverTarget::BottomRightExpand) => Some(BottomRightFooterAction::OpenFullscreen(
-                FullscreenView::ActivityProfile,
-            )),
+            Some(HoverTarget::BottomRightExpandFooter) => Some(
+                BottomRightFooterAction::OpenFullscreen(FullscreenView::ActivityProfile),
+            ),
             _ => None,
         };
-        let footer_b = mini_rhythm_footer_builder(peak_hour, weekday_share_pct);
+        let hovered_detail = hovered_cell.map(|(d, h)| (d, h, matrix[d][h]));
+        let footer_b = mini_rhythm_footer_builder(peak_hour, weekday_share_pct, hovered_detail);
         lines.push(footer_b.into_line(hovered_footer.as_ref(), Alignment::Left));
     }
     frame.render_widget(Paragraph::new(lines), inner);
@@ -2473,7 +2797,7 @@ fn bottom_right_footer_hit(
                 Some(p) => (p.peak_hour, p.weekday_share_pct),
                 None => (app.bento.peak_hour, app.bento.weekday_share_pct),
             };
-            mini_rhythm_footer_builder(peak_hour, weekday_share_pct).hit_at(
+            mini_rhythm_footer_builder(peak_hour, weekday_share_pct, None).hit_at(
                 footer_rect,
                 Alignment::Left,
                 col,
@@ -2483,7 +2807,7 @@ fn bottom_right_footer_hit(
     }
 }
 
-/// Resolve a left click inside the bottom-right tile (tabs, expand pills, session rows, or mini heatmap cells).
+/// Resolve a left click inside the bottom-right tile (tabs, expand pills, session rows, or grid cells).
 #[cfg(test)]
 #[must_use]
 pub(crate) fn bottom_right_hit(area: Rect, app: &App, col: u16, row: u16) -> Option<BentoClick> {
@@ -2543,9 +2867,13 @@ pub(crate) fn bottom_right_hit_with_options(
 
     match effective_mode {
         BottomRightMode::Sessions => {
-            let idx = usize::from(row - inner.y);
-            if idx < top_sessions_shown(app.bento.top_sessions.len(), inner.height) {
-                return Some(BentoClick::OpenSession(idx));
+            let shown = top_sessions_shown(app.bento.top_sessions.len(), inner.height);
+            let scroll = app
+                .top_sessions_scroll
+                .min(app.bento.top_sessions.len().saturating_sub(shown));
+            let vis_idx = usize::from(row - inner.y);
+            if vis_idx < shown {
+                return Some(BentoClick::OpenSession(scroll.saturating_add(vis_idx)));
             }
         }
         BottomRightMode::Heatmap => {
@@ -2565,7 +2893,17 @@ pub(crate) fn bottom_right_hit_with_options(
                 }
             }
         }
-        BottomRightMode::Rhythm24x7 => {}
+        BottomRightMode::Rhythm24x7 => {
+            let d = usize::from(row - inner.y);
+            let rel_x = usize::from(col - inner.x);
+            let cell_w = if usize::from(inner.width) >= 54 { 2 } else { 1 };
+            if d < 7 && rel_x >= 4 {
+                let h = (rel_x - 4) / cell_w;
+                if h < 24 {
+                    return Some(BentoClick::OpenFullscreen(FullscreenView::ActivityProfile));
+                }
+            }
+        }
     }
     None
 }
@@ -2593,7 +2931,7 @@ pub(crate) fn bottom_right_hover_with_options(
                 .hit_at(title_area, Alignment::Right, col, row)
                 .is_some()
             {
-                return Some(HoverTarget::BottomRightExpand);
+                return Some(HoverTarget::BottomRightExpandHeader);
             }
         }
         if let Some(BottomRightHeaderAction::Mode(mode)) =
@@ -2607,13 +2945,19 @@ pub(crate) fn bottom_right_hover_with_options(
     let inner = Block::default().borders(Borders::ALL).inner(area);
     if rect_contains(inner, col, row) && inner.height >= 2 && inner.width >= 20 {
         if bottom_right_footer_hit(inner, app, effective_mode, col, row).is_some() {
-            return Some(HoverTarget::BottomRightExpand);
+            return Some(HoverTarget::BottomRightExpandFooter);
         }
         match effective_mode {
             BottomRightMode::Sessions => {
-                let idx = usize::from(row - inner.y);
-                if idx < top_sessions_shown(app.bento.top_sessions.len(), inner.height) {
-                    return Some(HoverTarget::BottomRightSession(idx));
+                let shown = top_sessions_shown(app.bento.top_sessions.len(), inner.height);
+                let scroll = app
+                    .top_sessions_scroll
+                    .min(app.bento.top_sessions.len().saturating_sub(shown));
+                let vis_idx = usize::from(row - inner.y);
+                if vis_idx < shown {
+                    return Some(HoverTarget::BottomRightSession(
+                        scroll.saturating_add(vis_idx),
+                    ));
                 }
             }
             BottomRightMode::Heatmap => {
@@ -2633,7 +2977,17 @@ pub(crate) fn bottom_right_hover_with_options(
                     }
                 }
             }
-            BottomRightMode::Rhythm24x7 => {}
+            BottomRightMode::Rhythm24x7 => {
+                let d = usize::from(row - inner.y);
+                let rel_x = usize::from(col - inner.x);
+                let cell_w = if usize::from(inner.width) >= 54 { 2 } else { 1 };
+                if d < 7 && rel_x >= 4 {
+                    let h = (rel_x - 4) / cell_w;
+                    if h < 24 {
+                        return Some(HoverTarget::MiniRhythmCell(d, h));
+                    }
+                }
+            }
         }
     }
     Some(HoverTarget::Tile(BentoTileId::BottomRight))
@@ -2719,20 +3073,107 @@ fn profile_controls_builder() -> LineBuilder<ProfileControl> {
     b
 }
 
-fn inline_profile_api_area(area: Rect) -> Option<Rect> {
+struct InlineProfileSections {
+    matrix: Rect,
+    div1: Option<Rect>,
+    stats: Option<Rect>,
+    div2: Option<Rect>,
+    api: Option<Rect>,
+    wide_cells: bool,
+    show_top_api_line: bool,
+}
+
+fn inline_profile_sections(area: Rect) -> Option<InlineProfileSections> {
     let inner = Block::default().borders(Borders::ALL).inner(area);
-    if inner.height < 7 || inner.width < 118 {
+    if inner.height < 7 || inner.width < 28 {
         return None;
     }
-    let [_, _, _, _, api_area] = Layout::horizontal([
-        Constraint::Length(53),
-        Constraint::Length(2),
-        Constraint::Length(34),
-        Constraint::Length(2),
-        Constraint::Min(24),
-    ])
-    .areas(inner);
-    Some(api_area)
+    if inner.width >= 118 {
+        let [matrix, div1, stats, div2, api] = Layout::horizontal([
+            Constraint::Length(53),
+            Constraint::Length(2),
+            Constraint::Length(34),
+            Constraint::Length(2),
+            Constraint::Min(24),
+        ])
+        .areas(inner);
+        Some(InlineProfileSections {
+            matrix,
+            div1: Some(div1),
+            stats: Some(stats),
+            div2: Some(div2),
+            api: Some(api),
+            wide_cells: true,
+            show_top_api_line: false,
+        })
+    } else if inner.width >= 88 {
+        let [matrix, div1, stats] = Layout::horizontal([
+            Constraint::Length(53),
+            Constraint::Length(2),
+            Constraint::Min(28),
+        ])
+        .areas(inner);
+        Some(InlineProfileSections {
+            matrix,
+            div1: Some(div1),
+            stats: Some(stats),
+            div2: None,
+            api: None,
+            wide_cells: true,
+            show_top_api_line: true,
+        })
+    } else if inner.width >= 56 {
+        let [matrix, div1, stats] = Layout::horizontal([
+            Constraint::Length(29),
+            Constraint::Length(2),
+            Constraint::Min(24),
+        ])
+        .areas(inner);
+        Some(InlineProfileSections {
+            matrix,
+            div1: Some(div1),
+            stats: Some(stats),
+            div2: None,
+            api: None,
+            wide_cells: false,
+            show_top_api_line: true,
+        })
+    } else {
+        Some(InlineProfileSections {
+            matrix: inner,
+            div1: None,
+            stats: None,
+            div2: None,
+            api: None,
+            wide_cells: false,
+            show_top_api_line: false,
+        })
+    }
+}
+
+fn inline_profile_matrix_cell(
+    matrix_area: Rect,
+    wide_cells: bool,
+    col: u16,
+    row: u16,
+) -> Option<(usize, usize)> {
+    if !rect_contains(matrix_area, col, row) {
+        return None;
+    }
+    let grid_top = if matrix_area.height >= 8 {
+        matrix_area.y.saturating_add(1)
+    } else {
+        matrix_area.y
+    };
+    let grid_left = matrix_area.x.saturating_add(4);
+    let cell_w: u16 = if wide_cells { 2 } else { 1 };
+    if row >= grid_top && row < grid_top.saturating_add(7) && col >= grid_left {
+        let h = usize::from((col - grid_left) / cell_w);
+        if h < 24 {
+            return Some((usize::from(row - grid_top), h));
+        }
+    }
+    None
 }
 
 /// Render the toggleable inline 24×7 Activity Profile & Session Shape Bento tile.
@@ -2745,6 +3186,11 @@ pub fn render_inline_profile(frame: &mut Frame, area: Rect, app: &App, hovered: 
         Some(HoverTarget::ProfileApiRow(idx)) => Some(idx),
         _ => None,
     };
+    let hovered_cell = match app.hovered {
+        Some(HoverTarget::ProfileMatrixCell(d, h)) if d < 7 && h < 24 => Some((d, h)),
+        _ => None,
+    };
+    let stats_hovered = matches!(app.hovered, Some(HoverTarget::ProfileStats));
 
     let mut block = Block::default()
         .borders(Borders::ALL)
@@ -2756,34 +3202,40 @@ pub fn render_inline_profile(frame: &mut Frame, area: Rect, app: &App, hovered: 
             profile_controls_builder().into_line(hovered_ctrl.as_ref(), Alignment::Right),
         );
     }
-    let inner = block.inner(area);
     frame.render_widget(block, area);
 
-    if inner.height < 7 || inner.width < 28 {
+    let Some(sections) = inline_profile_sections(area) else {
         return;
-    }
+    };
 
     let snap = inline_profile_snapshot(app);
-    if inner.width >= 118 {
-        let [matrix_area, div1, stats_area, div2, api_area] = Layout::horizontal([
-            Constraint::Length(53),
-            Constraint::Length(2),
-            Constraint::Length(34),
-            Constraint::Length(2),
-            Constraint::Min(24),
-        ])
-        .areas(inner);
-        render_inline_profile_matrix(frame, matrix_area, &snap, true);
+    render_inline_profile_matrix(
+        frame,
+        sections.matrix,
+        &snap,
+        sections.wide_cells,
+        hovered_cell,
+    );
+    if let Some(div1) = sections.div1 {
         render_vertical_divider(frame, div1);
+    }
+    if let Some(stats_area) = sections.stats {
         render_inline_profile_stats(
             frame,
             stats_area,
             &snap,
-            app.no_cost,
-            false,
-            matrix_area.height < 9,
+            InlineProfileStatsOpts {
+                no_cost: app.no_cost,
+                include_top_api_line: sections.show_top_api_line,
+                include_rhythm_line: sections.matrix.height < 9,
+                hovered: stats_hovered,
+            },
         );
+    }
+    if let Some(div2) = sections.div2 {
         render_vertical_divider(frame, div2);
+    }
+    if let Some(api_area) = sections.api {
         render_inline_profile_apis(
             frame,
             api_area,
@@ -2791,42 +3243,6 @@ pub fn render_inline_profile(frame: &mut Frame, area: Rect, app: &App, hovered: 
             app.api_filter.as_deref(),
             hovered_api,
         );
-    } else if inner.width >= 88 {
-        let [matrix_area, div, stats_area] = Layout::horizontal([
-            Constraint::Length(53),
-            Constraint::Length(2),
-            Constraint::Min(28),
-        ])
-        .areas(inner);
-        render_inline_profile_matrix(frame, matrix_area, &snap, true);
-        render_vertical_divider(frame, div);
-        render_inline_profile_stats(
-            frame,
-            stats_area,
-            &snap,
-            app.no_cost,
-            true,
-            matrix_area.height < 9,
-        );
-    } else if inner.width >= 56 {
-        let [matrix_area, div, stats_area] = Layout::horizontal([
-            Constraint::Length(29),
-            Constraint::Length(2),
-            Constraint::Min(24),
-        ])
-        .areas(inner);
-        render_inline_profile_matrix(frame, matrix_area, &snap, false);
-        render_vertical_divider(frame, div);
-        render_inline_profile_stats(
-            frame,
-            stats_area,
-            &snap,
-            app.no_cost,
-            true,
-            matrix_area.height < 9,
-        );
-    } else {
-        render_inline_profile_matrix(frame, inner, &snap, false);
     }
 }
 
@@ -2842,6 +3258,7 @@ fn render_inline_profile_matrix(
     area: Rect,
     snap: &InlineProfileSnapshot<'_>,
     wide_cells: bool,
+    hovered_cell: Option<(usize, usize)>,
 ) {
     let max_cell = snap
         .matrix
@@ -2871,103 +3288,147 @@ fn render_inline_profile_matrix(
                 theme::text_dim()
             },
         ));
-        for &cell in &snap.matrix[d] {
+        for (h, &cell) in snap.matrix[d].iter().enumerate() {
             let lvl = intensity_level(cell, max_cell);
             let (glyph, color) = level_glyph_and_color(lvl, cell_w);
-            spans.push(Span::styled(
-                glyph,
-                Style::default().fg(color).bg(theme::bg()),
-            ));
+            let style = if hovered_cell == Some((d, h)) {
+                Style::default()
+                    .fg(theme::fg_bright())
+                    .bg(theme::surface_hover())
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(color).bg(theme::bg())
+            };
+            spans.push(Span::styled(glyph, style));
         }
         lines.push(Line::from(spans));
     }
 
     if max_rows >= 9 {
-        let peak = snap
-            .peak_hour
-            .map_or_else(|| "—".to_string(), |h| format!("{h:02}:00"));
-        let mut legend = vec![
-            Span::styled("Peak ", theme::text_dim()),
-            Span::styled(peak, theme::text_bold()),
-            Span::styled(
-                format!(" · Wkday {:.0}%", snap.weekday_share_pct),
-                theme::text_dim(),
-            ),
-        ];
-        if wide_cells {
-            legend.push(Span::styled(
-                format!("/{:.0}% · ", snap.weekend_share_pct),
-                theme::text_dim(),
-            ));
-            for lvl in 0..=4_u8 {
-                let (glyph, color) = level_glyph_and_color(lvl, 1);
-                legend.push(Span::styled(
-                    glyph,
-                    Style::default().fg(color).bg(theme::bg()),
+        let legend = if let Some((d, h)) = hovered_cell {
+            let day_lbl = WEEKDAY_LABELS.get(d).copied().unwrap_or("Day");
+            vec![
+                Span::styled(format!("{day_lbl} {h:02}:00 · "), theme::text_dim()),
+                Span::styled(
+                    format!("{} tok", format_tokens_short(snap.matrix[d][h])),
+                    theme::text_bold(),
+                ),
+                Span::styled(" · click ↗", theme::text_dim()),
+            ]
+        } else {
+            let peak = snap
+                .peak_hour
+                .map_or_else(|| "—".to_string(), |h| format!("{h:02}:00"));
+            let mut spans = vec![
+                Span::styled("Peak ", theme::text_dim()),
+                Span::styled(peak, theme::text_bold()),
+                Span::styled(
+                    format!(" · Wkday {:.0}%", snap.weekday_share_pct),
+                    theme::text_dim(),
+                ),
+            ];
+            if wide_cells {
+                spans.push(Span::styled(
+                    format!("/{:.0}% · ", snap.weekend_share_pct),
+                    theme::text_dim(),
                 ));
+                for lvl in 0..=4_u8 {
+                    let (glyph, color) = level_glyph_and_color(lvl, 1);
+                    spans.push(Span::styled(
+                        glyph,
+                        Style::default().fg(color).bg(theme::bg()),
+                    ));
+                }
             }
-        }
+            spans
+        };
         lines.push(Line::from(legend));
     }
 
     frame.render_widget(Paragraph::new(lines), area);
 }
 
-fn render_inline_profile_stats(
-    frame: &mut Frame,
-    area: Rect,
-    snap: &InlineProfileSnapshot<'_>,
+#[derive(Clone, Copy)]
+struct InlineProfileStatsOpts {
     no_cost: bool,
     include_top_api_line: bool,
     include_rhythm_line: bool,
-) {
-    let max_rows = usize::from(area.height);
-    let mut lines: Vec<Line> = Vec::with_capacity(max_rows);
-    lines.push(Line::from(Span::styled("Session Shape", theme::header())));
+    hovered: bool,
+}
 
+fn append_inline_profile_session_rows(
+    lines: &mut Vec<Line<'static>>,
+    snap: &InlineProfileSnapshot<'_>,
+    no_cost: bool,
+) {
     if snap.session_count == 0 {
         lines.push(Line::from(Span::styled(
             "No sessions recorded",
             theme::text_dim(),
         )));
-    } else {
+        return;
+    }
+    lines.push(Line::from(vec![
+        Span::styled("Sessions  ", theme::text_dim()),
+        Span::styled(format!("{}", snap.session_count), theme::text_bold()),
+    ]));
+    lines.push(Line::from(vec![
+        Span::styled("Reqs      ", theme::text_dim()),
+        Span::styled(
+            format!(
+                "p50 {:.1} · p90 {:.1}",
+                snap.median_requests, snap.p90_requests
+            ),
+            theme::text(),
+        ),
+    ]));
+    if !no_cost {
         lines.push(Line::from(vec![
-            Span::styled("Sessions  ", theme::text_dim()),
-            Span::styled(format!("{}", snap.session_count), theme::text_bold()),
-        ]));
-        lines.push(Line::from(vec![
-            Span::styled("Reqs      ", theme::text_dim()),
+            Span::styled("Cost      ", theme::text_dim()),
             Span::styled(
                 format!(
-                    "p50 {:.1} · p90 {:.1}",
-                    snap.median_requests, snap.p90_requests
+                    "p50 {} · p90 {}",
+                    format_cost(snap.median_cost),
+                    format_cost(snap.p90_cost)
                 ),
-                theme::text(),
-            ),
-        ]));
-        if !no_cost {
-            lines.push(Line::from(vec![
-                Span::styled("Cost      ", theme::text_dim()),
-                Span::styled(
-                    format!(
-                        "p50 {} · p90 {}",
-                        format_cost(snap.median_cost),
-                        format_cost(snap.p90_cost)
-                    ),
-                    theme::text(),
-                ),
-            ]));
-        }
-        lines.push(Line::from(vec![
-            Span::styled("Avg/sess  ", theme::text_dim()),
-            Span::styled(
-                format!("{} tok", format_tokens_short(snap.avg_tokens)),
                 theme::text(),
             ),
         ]));
     }
+    lines.push(Line::from(vec![
+        Span::styled("Avg/sess  ", theme::text_dim()),
+        Span::styled(
+            format!("{} tok", format_tokens_short(snap.avg_tokens)),
+            theme::text(),
+        ),
+    ]));
+}
 
-    if include_rhythm_line && lines.len() < max_rows {
+fn render_inline_profile_stats(
+    frame: &mut Frame,
+    area: Rect,
+    snap: &InlineProfileSnapshot<'_>,
+    opts: InlineProfileStatsOpts,
+) {
+    let max_rows = usize::from(area.height);
+    let mut lines: Vec<Line<'static>> = Vec::with_capacity(max_rows);
+    let hdr_style = if opts.hovered {
+        Style::default()
+            .fg(theme::accent())
+            .bg(theme::surface_hover())
+            .add_modifier(Modifier::BOLD)
+    } else {
+        theme::header()
+    };
+    let hdr_title = if opts.hovered && area.width >= 20 {
+        "Session Shape · ↗"
+    } else {
+        "Session Shape"
+    };
+    lines.push(Line::from(Span::styled(hdr_title, hdr_style)));
+    append_inline_profile_session_rows(&mut lines, snap, opts.no_cost);
+
+    if opts.include_rhythm_line && lines.len() < max_rows {
         let peak = snap
             .peak_hour
             .map_or_else(|| "—".to_string(), |h| format!("{h:02}:00"));
@@ -2998,7 +3459,7 @@ fn render_inline_profile_stats(
         ]));
     }
 
-    if include_top_api_line && lines.len() < max_rows && !snap.top_apis.is_empty() {
+    if opts.include_top_api_line && lines.len() < max_rows && !snap.top_apis.is_empty() {
         let summary: String = snap
             .top_apis
             .iter()
@@ -3070,7 +3531,7 @@ fn render_inline_profile_apis(
         } else {
             Style::default().fg(theme::fg()).bg(row_bg)
         };
-        lines.push(Line::from(vec![
+        let mut row_spans = vec![
             Span::styled(format!("{label:<label_w$}"), name_style),
             Span::styled(" ", Style::default().fg(theme::dim()).bg(row_bg)),
             Span::styled(
@@ -3085,7 +3546,15 @@ fn render_inline_profile_apis(
                 format!(" {share_pct:>3.0}%"),
                 Style::default().fg(theme::dim()).bg(row_bg),
             ),
-        ]));
+        ];
+        let used_w: usize = row_spans.iter().map(Span::width).sum();
+        if total_w > used_w {
+            row_spans.push(Span::styled(
+                " ".repeat(total_w - used_w),
+                Style::default().bg(row_bg),
+            ));
+        }
+        lines.push(Line::from(row_spans));
     }
 
     frame.render_widget(Paragraph::new(lines), area);
@@ -3107,13 +3576,14 @@ pub(crate) fn profile_hit(area: Rect, col: u16, row: u16) -> Option<BentoClick> 
     }
 }
 
-/// Resolve a left click anywhere inside the inline Activity Profile tile (controls or API rows).
+/// Resolve a left click anywhere inside the inline Activity Profile tile.
 #[must_use]
 pub(crate) fn profile_hit_at(area: Rect, app: &App, col: u16, row: u16) -> Option<BentoClick> {
     if let Some(ctrl_click) = profile_hit(area, col, row) {
         return Some(ctrl_click);
     }
-    if let Some(api_area) = inline_profile_api_area(area) {
+    let sections = inline_profile_sections(area)?;
+    if let Some(api_area) = sections.api {
         if rect_contains(api_area, col, row) && row > api_area.y {
             let idx = usize::from(row - api_area.y - 1);
             let snap = inline_profile_snapshot(app);
@@ -3121,6 +3591,12 @@ pub(crate) fn profile_hit_at(area: Rect, app: &App, col: u16, row: u16) -> Optio
                 return Some(BentoClick::ToggleApiFilter(name.clone()));
             }
         }
+    }
+    if rect_contains(sections.matrix, col, row) {
+        return Some(BentoClick::OpenFullscreen(FullscreenView::ActivityProfile));
+    }
+    if sections.stats.is_some_and(|s| rect_contains(s, col, row)) {
+        return Some(BentoClick::ShowSessionsView);
     }
     None
 }
@@ -3141,13 +3617,23 @@ pub(crate) fn profile_hover_at(area: Rect, app: &App, col: u16, row: u16) -> Opt
             return Some(HoverTarget::ProfileControl(ctrl));
         }
     }
-    if let Some(api_area) = inline_profile_api_area(area) {
-        if rect_contains(api_area, col, row) && row > api_area.y {
-            let idx = usize::from(row - api_area.y - 1);
-            let snap = inline_profile_snapshot(app);
-            if idx < snap.top_apis.len() {
-                return Some(HoverTarget::ProfileApiRow(idx));
+    if let Some(sections) = inline_profile_sections(area) {
+        if let Some(api_area) = sections.api {
+            if rect_contains(api_area, col, row) && row > api_area.y {
+                let idx = usize::from(row - api_area.y - 1);
+                let snap = inline_profile_snapshot(app);
+                if idx < snap.top_apis.len() {
+                    return Some(HoverTarget::ProfileApiRow(idx));
+                }
             }
+        }
+        if let Some((d, h)) =
+            inline_profile_matrix_cell(sections.matrix, sections.wide_cells, col, row)
+        {
+            return Some(HoverTarget::ProfileMatrixCell(d, h));
+        }
+        if sections.stats.is_some_and(|s| rect_contains(s, col, row)) {
+            return Some(HoverTarget::ProfileStats);
         }
     }
     Some(HoverTarget::Tile(BentoTileId::Profile))
@@ -3389,7 +3875,10 @@ mod tests {
         );
         assert_eq!(
             velocity_hit(vel, &app, 55, 0),
-            Some(BentoClick::OpenFullscreen(FullscreenView::SpikeChart))
+            Some(BentoClick::OpenSpikeChart {
+                mode: SpikeViewMode::HourlyToday,
+                pinned_bucket: None,
+            })
         );
         app.velocity_mode = VelocityMode::Daily14d;
         assert!(matches!(
@@ -3639,5 +4128,210 @@ mod tests {
             0,
         );
         assert_eq!(suppressed.projected_scope_cost, None);
+    }
+
+    #[test]
+    fn cache_mix_and_pace_fallback_or_compact_hit_and_hover_behave_accurately() {
+        let _guard = theme::TEST_THEME_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let cfg = Config::default();
+        let app = App::new_sample(&cfg, Scope::Month);
+        let mut terminal = Terminal::new(TestBackend::new(60, 12)).unwrap();
+
+        let mix = Rect::new(0, 0, 44, 7);
+        terminal
+            .draw(|f| render_cache_mix(f, mix, &app, false))
+            .unwrap();
+        assert_eq!(cache_mix_hover(mix, &app, 0, 0), None);
+        assert_eq!(cache_mix_hit(mix, &app, 0, 0), None);
+        assert!(matches!(
+            cache_mix_hover(mix, &app, 4, 2),
+            Some(HoverTarget::CacheMixSegment(_))
+        ));
+        assert!(matches!(
+            cache_mix_hit(mix, &app, 4, 2),
+            Some(BentoClick::SortTable(_))
+        ));
+
+        let no_budget = App::from_records_for_test(
+            cfg,
+            Scope::Today,
+            vec![make_record("claude-code", "claude-sonnet-4", 10, 2.0, 400)],
+        );
+        let pace = Rect::new(0, 0, 44, 7);
+        terminal
+            .draw(|f| render_pace_forecast(f, pace, &no_budget, false))
+            .unwrap();
+        let buf = terminal.backend().buffer();
+        let sess_y = (1_u16..6)
+            .find(|&y| {
+                let row: String = (0..44).map(|x| buf[(x, y)].symbol()).collect();
+                row.contains("Sessions")
+            })
+            .expect("fallback Sessions row in Pace tile");
+        assert_eq!(
+            pace_hover(pace, &no_budget, 4, sess_y),
+            Some(HoverTarget::PaceSessions)
+        );
+        assert_eq!(
+            pace_hit(pace, &no_budget, 4, sess_y),
+            Some(BentoClick::ShowSessionsView)
+        );
+
+        let compact = Rect::new(0, 0, 50, 4);
+        terminal
+            .draw(|f| render_pace_forecast(f, compact, &app, false))
+            .unwrap();
+        assert_eq!(pace_hover(compact, &app, 0, 0), None);
+        assert_eq!(
+            pace_hover(compact, &app, 40, 2),
+            Some(HoverTarget::PaceStreak)
+        );
+        assert_eq!(
+            pace_hit(compact, &app, 40, 2),
+            Some(BentoClick::OpenFullscreen(FullscreenView::Heatmap))
+        );
+    }
+
+    #[test]
+    fn velocity_syncs_mode_today_bars_and_suppresses_empty_clicks() {
+        let _guard = theme::TEST_THEME_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let cfg = Config::default();
+        let mut app = App::new_sample(&cfg, Scope::Month);
+        let vel = Rect::new(0, 0, 58, 10);
+        let mut terminal = Terminal::new(TestBackend::new(58, 10)).unwrap();
+        terminal
+            .draw(|f| render_velocity(f, vel, &app, false))
+            .unwrap();
+        assert!(matches!(
+            velocity_hit(vel, &app, 12, 4),
+            Some(BentoClick::OpenSpikeChart {
+                mode: SpikeViewMode::HourlyToday,
+                pinned_bucket: Some(_),
+            })
+        ));
+        app.velocity_mode = VelocityMode::Daily14d;
+        assert_eq!(
+            velocity_hit(vel, &app, 55, 0),
+            Some(BentoClick::OpenSpikeChart {
+                mode: SpikeViewMode::Daily14d,
+                pinned_bucket: None,
+            })
+        );
+
+        let empty = App::from_records_for_test(cfg, Scope::Month, Vec::new());
+        assert_eq!(velocity_hit(vel, &empty, 12, 4), None);
+    }
+
+    #[test]
+    fn bottom_right_footer_rhythm_cells_and_scroll_offsets_align() {
+        let _guard = theme::TEST_THEME_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let cfg = Config::default();
+        let mut app = App::new_sample(&cfg, Scope::Month);
+        let br_tall = Rect::new(0, 0, 58, 12);
+        let mut terminal = Terminal::new(TestBackend::new(58, 12)).unwrap();
+        terminal
+            .draw(|f| render_bottom_right_with_options(f, br_tall, &app, false, false))
+            .unwrap();
+        let buf = terminal.backend().buffer();
+        let top_row: String = (0..58).map(|x| buf[(x, 0)].symbol()).collect();
+        let footer_row: String = (0..58).map(|x| buf[(x, 10)].symbol()).collect();
+        let hdr_x =
+            u16::try_from(top_row[..top_row.find("[All ↗]").unwrap()].chars().count()).unwrap() + 2;
+        let ftr_x = u16::try_from(
+            footer_row[..footer_row.find("[View all →]").unwrap()]
+                .chars()
+                .count(),
+        )
+        .unwrap()
+            + 2;
+        assert_eq!(
+            bottom_right_hover_with_options(br_tall, &app, hdr_x, 0, false),
+            Some(HoverTarget::BottomRightExpandHeader)
+        );
+        assert_eq!(
+            bottom_right_hover_with_options(br_tall, &app, ftr_x, 10, false),
+            Some(HoverTarget::BottomRightExpandFooter)
+        );
+        assert_eq!(
+            bottom_right_hit_with_options(br_tall, &app, ftr_x, 10, false),
+            Some(BentoClick::ShowSessionsView)
+        );
+
+        app.top_sessions_scroll = 1;
+        assert_eq!(
+            bottom_right_hit_with_options(br_tall, &app, 8, 1, false),
+            Some(BentoClick::OpenSession(1))
+        );
+
+        app.bottom_right_mode = BottomRightMode::Rhythm24x7;
+        terminal
+            .draw(|f| render_bottom_right_with_options(f, br_tall, &app, false, false))
+            .unwrap();
+        let rbuf = terminal.backend().buffer();
+        let mon_y = (1_u16..10)
+            .find(|&y| {
+                let r: String = (0..8).map(|x| rbuf[(x, y)].symbol()).collect();
+                r.contains("Mon")
+            })
+            .expect("Mon row in 24x7 Rhythm tile");
+        assert!(matches!(
+            bottom_right_hover_with_options(br_tall, &app, 10, mon_y, false),
+            Some(HoverTarget::MiniRhythmCell(0, _))
+        ));
+        assert_eq!(
+            bottom_right_hit_with_options(br_tall, &app, 10, mon_y, false),
+            Some(BentoClick::OpenFullscreen(FullscreenView::ActivityProfile))
+        );
+    }
+
+    #[test]
+    fn inline_profile_matrix_cells_and_stats_support_hover_and_click() {
+        let _guard = theme::TEST_THEME_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let cfg = Config::default();
+        let app = App::new_sample(&cfg, Scope::Month);
+        let rect = Rect::new(0, 0, 94, 11);
+        let mut terminal = Terminal::new(TestBackend::new(94, 11)).unwrap();
+        terminal
+            .draw(|f| render_inline_profile(f, rect, &app, true))
+            .unwrap();
+        let buf = terminal.backend().buffer();
+        let mon_y = (1_u16..10)
+            .find(|&y| {
+                let r: String = (0..10).map(|x| buf[(x, y)].symbol()).collect();
+                r.contains("Mon")
+            })
+            .expect("Mon row in inline profile");
+        let (stats_x, stats_y) = (1_u16..10)
+            .find_map(|y| {
+                let r: String = (0..94).map(|x| buf[(x, y)].symbol()).collect();
+                r.find("Session Shape")
+                    .map(|idx| (u16::try_from(r[..idx].chars().count()).unwrap() + 1, y))
+            })
+            .expect("Session Shape header in inline profile");
+
+        assert!(matches!(
+            profile_hover_at(rect, &app, 10, mon_y),
+            Some(HoverTarget::ProfileMatrixCell(0, _))
+        ));
+        assert_eq!(
+            profile_hit_at(rect, &app, 10, mon_y),
+            Some(BentoClick::OpenFullscreen(FullscreenView::ActivityProfile))
+        );
+        assert_eq!(
+            profile_hover_at(rect, &app, stats_x, stats_y),
+            Some(HoverTarget::ProfileStats)
+        );
+        assert_eq!(
+            profile_hit_at(rect, &app, stats_x, stats_y),
+            Some(BentoClick::ShowSessionsView)
+        );
     }
 }

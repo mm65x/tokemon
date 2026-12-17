@@ -108,7 +108,7 @@ fn push_badges_builder(
     if let Some(ref range) = app.custom_range {
         push(
             range.compact_badge(),
-            bold_badge(theme::cyan()),
+            theme::filter_badge(),
             StatusBarAction::OpenDateRange,
         );
     }
@@ -154,7 +154,7 @@ fn fullscreen_bindings(view: FullscreenView, theme_label: &str) -> Option<Vec<Bi
         FullscreenView::SpikeChart => Some(vec![
             spec(
                 "c",
-                "calendar",
+                "heatmap",
                 StatusBarAction::OpenFullscreen(FullscreenView::Heatmap),
             ),
             spec(
@@ -169,7 +169,7 @@ fn fullscreen_bindings(view: FullscreenView, theme_label: &str) -> Option<Vec<Bi
         FullscreenView::ActivityProfile => Some(vec![
             spec(
                 "c",
-                "calendar",
+                "heatmap",
                 StatusBarAction::OpenFullscreen(FullscreenView::Heatmap),
             ),
             spec(
@@ -207,7 +207,7 @@ fn collect_optional_bindings<'a>(
     items.extend([
         spec("d", "dates", StatusBarAction::OpenDateRange),
         spec("D", compare_label, StatusBarAction::ToggleCompare),
-        spec("p", "providers", StatusBarAction::OpenProviderFilter),
+        spec("p", "clients", StatusBarAction::OpenProviderFilter),
         spec("h", "history", StatusBarAction::ToggleHistory),
         spec("e", "sessions", StatusBarAction::ToggleSessions),
         spec("s", sort_label, StatusBarAction::CycleSortOrder),
@@ -225,7 +225,7 @@ fn collect_optional_bindings<'a>(
         spec("P", theme_label, StatusBarAction::CycleTheme),
         spec(
             "c",
-            "calendar",
+            "heatmap",
             StatusBarAction::OpenFullscreen(FullscreenView::Heatmap),
         ),
         spec(
@@ -286,7 +286,11 @@ fn budget_bindings<'a>(
     result
 }
 
-fn build_line_builder(app: &App, max_width: usize) -> LineBuilder<StatusBarAction> {
+fn build_line_builder(
+    app: &App,
+    max_width: usize,
+    show_filter_badges: bool,
+) -> LineBuilder<StatusBarAction> {
     let sort_arrow = if app.sort_descending { "▼" } else { "▲" };
     let sort_label = format!(
         "sort:{}{sort_arrow}",
@@ -314,39 +318,45 @@ fn build_line_builder(app: &App, max_width: usize) -> LineBuilder<StatusBarActio
         },
     ];
 
-    let sep = " │ ";
-    let sep_width = sep.chars().count();
+    let (mut b, fitted) = if show_filter_badges {
+        let sep = " │ ";
+        let sep_width = sep.chars().count();
 
-    // First pass without `cmp` badge: if `D compare:on` fits on the right, skip duplicate `cmp`.
-    let mut probe = LineBuilder::new();
-    let (probe_used, probe_badge) = push_badges_builder(&mut probe, app, max_width, false);
-    let probe_binding_avail = max_width.saturating_sub(
-        probe_used
-            + if probe_badge && probe_used + sep_width <= max_width {
-                sep_width
-            } else {
-                0
-            },
-    );
-    let probe_fitted = budget_bindings(&optional_bindings, &pinned, probe_binding_avail);
-    let compare_hint_visible = probe_fitted
-        .iter()
-        .any(|spec| spec.action == Some(StatusBarAction::ToggleCompare));
+        // First pass without `cmp` badge: if `D compare:on` fits on the right, skip duplicate `cmp`.
+        let mut probe = LineBuilder::new();
+        let (probe_used, probe_badge) = push_badges_builder(&mut probe, app, max_width, false);
+        let probe_binding_avail = max_width.saturating_sub(
+            probe_used
+                + if probe_badge && probe_used + sep_width <= max_width {
+                    sep_width
+                } else {
+                    0
+                },
+        );
+        let probe_fitted = budget_bindings(&optional_bindings, &pinned, probe_binding_avail);
+        let compare_hint_visible = probe_fitted
+            .iter()
+            .any(|spec| spec.action == Some(StatusBarAction::ToggleCompare));
 
-    let (mut b, fitted) = if app.show_compare && !compare_hint_visible {
-        let mut with_cmp = LineBuilder::new();
-        let (mut used, has_badge) = push_badges_builder(&mut with_cmp, app, max_width, true);
-        if has_badge && used + sep_width <= max_width {
-            with_cmp.push_raw(sep, theme::status_bar());
-            used += sep_width;
+        if app.show_compare && !compare_hint_visible {
+            let mut with_cmp = LineBuilder::new();
+            let (mut used, has_badge) = push_badges_builder(&mut with_cmp, app, max_width, true);
+            if has_badge && used + sep_width <= max_width {
+                with_cmp.push_raw(sep, theme::status_bar());
+                used += sep_width;
+            }
+            let fitted =
+                budget_bindings(&optional_bindings, &pinned, max_width.saturating_sub(used));
+            (with_cmp, fitted)
+        } else {
+            if probe_badge && probe_used + sep_width <= max_width {
+                probe.push_raw(sep, theme::status_bar());
+            }
+            (probe, probe_fitted)
         }
-        let fitted = budget_bindings(&optional_bindings, &pinned, max_width.saturating_sub(used));
-        (with_cmp, fitted)
     } else {
-        if probe_badge && probe_used + sep_width <= max_width {
-            probe.push_raw(sep, theme::status_bar());
-        }
-        (probe, probe_fitted)
+        let fitted = budget_bindings(&optional_bindings, &pinned, max_width);
+        (LineBuilder::new(), fitted)
     };
 
     for (i, spec) in fitted.iter().enumerate() {
@@ -387,8 +397,52 @@ fn build_line_builder(app: &App, max_width: usize) -> LineBuilder<StatusBarActio
     b
 }
 
+fn active_toast(app: &App) -> Option<(StatusBarAction, String, Style)> {
+    if let Some(warning) = app.active_warning() {
+        return Some((
+            StatusBarAction::DismissWarning,
+            format!(" ⚠ {warning} "),
+            Style::default()
+                .fg(theme::yellow())
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+    if let Some(notice) = app.active_notice() {
+        return Some((
+            StatusBarAction::DismissNotice,
+            format!(" ✓ {notice} "),
+            Style::default()
+                .fg(theme::green())
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+    None
+}
+
+fn wide_toast_layout(area: Rect, toast_raw: &str) -> (Rect, Rect, String) {
+    let max_toast_w = usize::from((area.width / 2).min(52));
+    let fitted = truncate_hint(toast_raw, max_toast_w);
+    let toast_w = u16::try_from(Span::raw(&fitted).width())
+        .unwrap_or(area.width / 2)
+        .clamp(1, area.width);
+    let hints_w = area.width.saturating_sub(toast_w);
+    let hints_area = Rect::new(area.x, area.y, hints_w, 1);
+    let toast_area = Rect::new(area.x.saturating_add(hints_w), area.y, toast_w, 1);
+    (hints_area, toast_area, fitted)
+}
+
 /// Render the bottom status bar with keybinding hints, confirmation toasts, or filter input.
 pub fn render(frame: &mut Frame, area: Rect, app: &App) {
+    render_with_options(frame, area, app, true);
+}
+
+/// Render the bottom status bar with optional suppression of duplicate filter badges.
+pub(crate) fn render_with_options(
+    frame: &mut Frame,
+    area: Rect,
+    app: &App,
+    show_filter_badges: bool,
+) {
     if area.width == 0 || area.height == 0 {
         return;
     }
@@ -414,53 +468,35 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
         return;
     }
 
-    if let Some(warning) = app.active_warning() {
-        let base_bg = if matches!(
-            app.hovered,
-            Some(HoverTarget::StatusItem(StatusBarAction::DismissWarning))
-        ) {
-            theme::surface_hover()
-        } else {
-            theme::surface()
-        };
-        let warning_style = Style::default()
-            .fg(theme::yellow())
-            .bg(base_bg)
-            .add_modifier(Modifier::BOLD);
-        let line = Line::from(vec![
-            Span::styled("⚠ ", warning_style),
-            Span::styled(warning.to_string(), warning_style),
-        ]);
-        frame.render_widget(line, area);
-        return;
-    }
-
-    if let Some(notice) = app.active_notice() {
-        let base_bg = if matches!(
-            app.hovered,
-            Some(HoverTarget::StatusItem(StatusBarAction::DismissNotice))
-        ) {
-            theme::surface_hover()
-        } else {
-            theme::surface()
-        };
-        let notice_style = Style::default()
-            .fg(theme::green())
-            .bg(base_bg)
-            .add_modifier(Modifier::BOLD);
-        let line = Line::from(vec![
-            Span::styled("✓ ", notice_style),
-            Span::styled(notice.to_string(), notice_style),
-        ]);
-        frame.render_widget(line, area);
-        return;
-    }
-
     let hovered = match app.hovered {
         Some(HoverTarget::StatusItem(act)) => Some(act),
         _ => None,
     };
-    let line = build_line_builder(app, usize::from(area.width))
+
+    if let Some((toast_action, toast_raw, style_fg)) = active_toast(app) {
+        let base_bg = if hovered == Some(toast_action) {
+            theme::surface_hover()
+        } else {
+            theme::surface()
+        };
+        let toast_style = style_fg.bg(base_bg);
+        if area.width < 72 {
+            frame.render_widget(Line::from(Span::styled(toast_raw, toast_style)), area);
+            return;
+        }
+        let (hints_area, toast_area, fitted) = wide_toast_layout(area, &toast_raw);
+        let hints_line = build_line_builder(
+            app,
+            usize::from(hints_area.width.saturating_sub(1)),
+            show_filter_badges,
+        )
+        .into_line(hovered.as_ref(), Alignment::Left);
+        frame.render_widget(hints_line, hints_area);
+        frame.render_widget(Line::from(Span::styled(fitted, toast_style)), toast_area);
+        return;
+    }
+
+    let line = build_line_builder(app, usize::from(area.width), show_filter_badges)
         .into_line(hovered.as_ref(), Alignment::Left);
     frame.render_widget(line, area);
 }
@@ -562,24 +598,60 @@ fn truncate_hint(text: &str, max_width: usize) -> String {
 }
 
 /// Resolve a left click on a status bar badge, binding hint, or toast.
+#[cfg_attr(not(test), allow(dead_code))]
 #[must_use]
 pub(crate) fn hit_test(area: Rect, app: &App, col: u16, row: u16) -> Option<StatusBarAction> {
+    hit_test_with_options(area, app, col, row, true)
+}
+
+/// Resolve a left click inside the bottom status bar matching `render_with_options`.
+#[must_use]
+pub(crate) fn hit_test_with_options(
+    area: Rect,
+    app: &App,
+    col: u16,
+    row: u16,
+    show_filter_badges: bool,
+) -> Option<StatusBarAction> {
     if !rect_contains(area, col, row) || app.filter_active || app.command_active {
         return None;
     }
-    if app.active_warning().is_some() {
-        return Some(StatusBarAction::DismissWarning);
+    if let Some((toast_action, toast_raw, _)) = active_toast(app) {
+        if area.width < 72 {
+            return Some(toast_action);
+        }
+        let (hints_area, toast_area, _) = wide_toast_layout(area, &toast_raw);
+        if rect_contains(toast_area, col, row) {
+            return Some(toast_action);
+        }
+        if rect_contains(hints_area, col, row) {
+            return build_line_builder(
+                app,
+                usize::from(hints_area.width.saturating_sub(1)),
+                show_filter_badges,
+            )
+            .hit_at(hints_area, Alignment::Left, col, row);
+        }
+        return None;
     }
-    if app.active_notice().is_some() {
-        return Some(StatusBarAction::DismissNotice);
-    }
-    build_line_builder(app, usize::from(area.width)).hit_at(area, Alignment::Left, col, row)
+    build_line_builder(app, usize::from(area.width), show_filter_badges).hit_at(
+        area,
+        Alignment::Left,
+        col,
+        row,
+    )
 }
 
 /// Resolve pointer hover inside the bottom status bar.
 #[must_use]
-pub(crate) fn hover_at(area: Rect, app: &App, col: u16, row: u16) -> Option<StatusBarAction> {
-    hit_test(area, app, col, row)
+pub(crate) fn hover_at_with_options(
+    area: Rect,
+    app: &App,
+    col: u16,
+    row: u16,
+    show_filter_badges: bool,
+) -> Option<StatusBarAction> {
+    hit_test_with_options(area, app, col, row, show_filter_badges)
 }
 
 #[cfg(test)]
@@ -645,8 +717,8 @@ mod tests {
 
         let (line_160, _) = render_bar(&app, 160);
         assert!(
-            !line_160.contains("prov:1/2"),
-            "provider badge owned by header: {line_160}"
+            !line_160.contains("clients:1/2"),
+            "client badge owned by header/filter strip: {line_160}"
         );
         assert!(line_160.contains("api:Other"), "{line_160}");
         assert!(line_160.contains("D compare:on"), "{line_160}");
@@ -786,6 +858,48 @@ mod tests {
         assert_eq!(
             hit_test(area, &app, enter_x, 0),
             Some(StatusBarAction::FilterHeatmapDay)
+        );
+    }
+
+    #[test]
+    fn wide_toast_is_right_aligned_non_destructive_and_clickable_with_left_hints() {
+        let _guard = theme::TEST_THEME_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut app = App::new_sample(&crate::config::Config::default(), Scope::Month);
+        app.last_notice = Some(("Saved settings".to_string(), std::time::Instant::now()));
+
+        let wide = Rect::new(0, 0, 100, 1);
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 1)).unwrap();
+        terminal.draw(|f| render(f, wide, &app)).unwrap();
+        let buf = terminal.backend().buffer();
+        let row: String = (0..100).map(|x| buf[(x, 0)].symbol()).collect();
+        assert!(row.contains("t/w/m/a scope"), "{row}");
+        assert!(row.contains("? help"), "{row}");
+        assert!(row.contains("✓ Saved settings"), "{row}");
+
+        let help_x = u16::try_from(row[..row.find("? help").unwrap()].chars().count()).unwrap() + 1;
+        let toast_x =
+            u16::try_from(row[..row.find("✓ Saved").unwrap()].chars().count()).unwrap() + 2;
+        assert_eq!(
+            hit_test(wide, &app, help_x, 0),
+            Some(StatusBarAction::OpenHelp)
+        );
+        assert_eq!(
+            hit_test(wide, &app, toast_x, 0),
+            Some(StatusBarAction::DismissNotice)
+        );
+
+        let narrow = Rect::new(0, 0, 60, 1);
+        let mut nterm = ratatui::Terminal::new(ratatui::backend::TestBackend::new(60, 1)).unwrap();
+        nterm.draw(|f| render(f, narrow, &app)).unwrap();
+        let nbuf = nterm.backend().buffer();
+        let nrow: String = (0..60).map(|x| nbuf[(x, 0)].symbol()).collect();
+        assert!(nrow.contains("✓ Saved settings"), "{nrow}");
+        assert_eq!(
+            hit_test(narrow, &app, 5, 0),
+            Some(StatusBarAction::DismissNotice)
         );
     }
 }

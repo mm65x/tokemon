@@ -26,17 +26,65 @@ fn header_regions(area: Rect) -> (Rect, Rect, bool) {
     (left, right, show_refresh)
 }
 
-fn build_left_builder(left_width: usize, app: &App) -> LineBuilder<HeaderAction> {
+fn compute_rate_text(app: &App) -> String {
+    if app.burn_rate.is_active() {
+        crate::pacemaker::format_burn_rate(&app.burn_rate)
+    } else if app.today_active_pace.is_active() {
+        format!(
+            "idle · today {}",
+            crate::pacemaker::format_burn_rate(&app.today_active_pace)
+        )
+    } else {
+        "idle".to_string()
+    }
+}
+
+fn push_active_session_badge(
+    b: &mut LineBuilder<HeaderAction>,
+    active_reserved: Option<(&'static str, String)>,
+) {
+    if let Some((active_sep, active_badge)) = active_reserved {
+        b.push_raw(active_sep, theme::text_dim());
+        let active_style = Style::default()
+            .fg(theme::green())
+            .bg(theme::bg())
+            .add_modifier(Modifier::BOLD);
+        b.push_action(
+            active_badge,
+            active_style,
+            default_hover_style(active_style),
+            HeaderAction::OpenSessions,
+        );
+    }
+}
+
+fn build_left_builder(
+    left_width: usize,
+    app: &App,
+    show_client_badge: bool,
+) -> LineBuilder<HeaderAction> {
     let mut b = LineBuilder::new();
     let version_str = concat!(" v", env!("CARGO_PKG_VERSION"));
     let sep = "  ·  ";
     let sep_len = sep.chars().count();
 
-    b.push_raw("◆ ", theme::header());
+    b.push_raw(
+        "◆ ",
+        Style::default()
+            .fg(theme::accent())
+            .bg(theme::bg())
+            .add_modifier(Modifier::BOLD),
+    );
     b.push_raw("tokemon", theme::text_bold());
     b.push_raw(version_str, theme::text_dim());
     if app.sample_mode {
-        b.push_raw(" [sample]", theme::header());
+        b.push_raw(
+            " [sample]",
+            Style::default()
+                .fg(theme::yellow())
+                .bg(theme::bg())
+                .add_modifier(Modifier::BOLD),
+        );
     }
     if let Some(update) = app
         .available_update
@@ -47,22 +95,15 @@ fn build_left_builder(left_width: usize, app: &App) -> LineBuilder<HeaderAction>
     }
     let base_prefix_len = b.width();
 
-    let prov_badge = app.provider_filter_badge();
+    let prov_badge = show_client_badge
+        .then(|| app.provider_filter_badge())
+        .flatten();
     let prov_reserved = match &prov_badge {
         Some(badge) => sep_len + badge.chars().count(),
         None => 0,
     };
 
-    let rate_text = if app.burn_rate.is_active() {
-        crate::pacemaker::format_burn_rate(&app.burn_rate)
-    } else if app.today_active_pace.is_active() {
-        format!(
-            "idle · today {}",
-            crate::pacemaker::format_burn_rate(&app.today_active_pace)
-        )
-    } else {
-        "idle".to_string()
-    };
+    let rate_text = compute_rate_text(app);
 
     let active_reserved = if app.active_session_count > 0 {
         let full_badge = format!("● {} active", app.active_session_count);
@@ -104,19 +145,7 @@ fn build_left_builder(left_width: usize, app: &App) -> LineBuilder<HeaderAction>
         );
     }
 
-    if let Some((active_sep, active_badge)) = active_reserved {
-        b.push_raw(active_sep, theme::text_dim());
-        let active_style = Style::default()
-            .fg(theme::green())
-            .bg(theme::bg())
-            .add_modifier(Modifier::BOLD);
-        b.push_action(
-            active_badge,
-            active_style,
-            default_hover_style(active_style),
-            HeaderAction::OpenSessions,
-        );
-    }
+    push_active_session_badge(&mut b, active_reserved);
 
     if let Some(ref warmth) = app.cache_warmth {
         push_cache_warmth_badge(&mut b, warmth, sep, sep_len, prov_reserved, left_width);
@@ -159,6 +188,16 @@ fn build_right_builder(app: &App, show_refresh: bool) -> LineBuilder<HeaderActio
 /// ◆ tokemon v0.x.y  ·  $1.42/hr · 14.5k/m  ·  ● 2 active           10 Mar 2026
 /// ```
 pub fn render(frame: &mut Frame, area: Rect, app: &App) {
+    render_with_options(frame, area, app, true);
+}
+
+/// Render the top header bar with optional active-client filter badge suppression.
+pub(crate) fn render_with_options(
+    frame: &mut Frame,
+    area: Rect,
+    app: &App,
+    show_client_badge: bool,
+) {
     if area.width == 0 || area.height == 0 {
         return;
     }
@@ -168,7 +207,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
         _ => None,
     };
 
-    let left_b = build_left_builder(usize::from(left.width), app);
+    let left_b = build_left_builder(usize::from(left.width), app, show_client_badge);
     frame.render_widget(left_b.into_line(hovered.as_ref(), Alignment::Left), left);
 
     let right_b = build_right_builder(app, show_refresh);
@@ -176,14 +215,27 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
 }
 
 /// Resolve a left click inside the top header bar.
+#[cfg_attr(not(test), allow(dead_code))]
 #[must_use]
 pub(crate) fn hit_test(area: Rect, app: &App, col: u16, row: u16) -> Option<HeaderAction> {
+    hit_test_with_options(area, app, col, row, true)
+}
+
+/// Resolve a left click inside the top header bar matching `render_with_options`.
+#[must_use]
+pub(crate) fn hit_test_with_options(
+    area: Rect,
+    app: &App,
+    col: u16,
+    row: u16,
+    show_client_badge: bool,
+) -> Option<HeaderAction> {
     if !rect_contains(area, col, row) {
         return None;
     }
     let (left, right, show_refresh) = header_regions(area);
     if rect_contains(left, col, row) {
-        return build_left_builder(usize::from(left.width), app).hit_at(
+        return build_left_builder(usize::from(left.width), app, show_client_badge).hit_at(
             left,
             Alignment::Left,
             col,
@@ -198,8 +250,14 @@ pub(crate) fn hit_test(area: Rect, app: &App, col: u16, row: u16) -> Option<Head
 
 /// Resolve pointer hover inside the top header bar.
 #[must_use]
-pub(crate) fn hover_at(area: Rect, app: &App, col: u16, row: u16) -> Option<HeaderAction> {
-    hit_test(area, app, col, row)
+pub(crate) fn hover_at_with_options(
+    area: Rect,
+    app: &App,
+    col: u16,
+    row: u16,
+    show_client_badge: bool,
+) -> Option<HeaderAction> {
+    hit_test_with_options(area, app, col, row, show_client_badge)
 }
 
 fn truncate_chars(s: &str, max_chars: usize) -> String {
@@ -237,7 +295,7 @@ fn push_update_badge(
     }
     b.push_raw("  ", theme::text_dim());
     let badge_style = Style::default()
-        .fg(theme::cyan())
+        .fg(theme::accent())
         .bg(theme::bg())
         .add_modifier(Modifier::BOLD);
     b.push_action(
@@ -314,7 +372,7 @@ mod tests {
             let buf = terminal.backend().buffer();
             let row: String = (0..width).map(|x| buf[(x, 0)].symbol()).collect();
 
-            if let Some(pos) = row.find("prov:1/2") {
+            if let Some(pos) = row.find("clients:1/2") {
                 let col = row[..pos].chars().count() as u16 + 2;
                 assert_eq!(
                     hit_test(area, &app, col, 0),
@@ -387,5 +445,16 @@ mod tests {
         let buf = narrow_term.backend().buffer();
         let narrow_row: String = (0..50).map(|x| buf[(x, 0)].symbol()).collect();
         assert!(!narrow_row.contains("[↑"), "{narrow_row}");
+
+        // Suppressing client badge keeps header free of duplicate `clients:` chip.
+        let mut filtered = App::new_sample(&Config::default(), Scope::Month);
+        filtered.disabled_providers.insert("codex".to_string());
+        let wide_area = Rect::new(0, 0, 100, 1);
+        let mut term = Terminal::new(TestBackend::new(100, 1)).unwrap();
+        term.draw(|f| render_with_options(f, wide_area, &filtered, false))
+            .unwrap();
+        let hbuf = term.backend().buffer();
+        let hrow: String = (0..100).map(|x| hbuf[(x, 0)].symbol()).collect();
+        assert!(!hrow.contains("clients:"), "{hrow}");
     }
 }

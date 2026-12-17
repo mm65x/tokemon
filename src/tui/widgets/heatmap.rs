@@ -382,6 +382,7 @@ pub(crate) fn render_interactive(
     let controls = build_fullscreen_controls(FullscreenView::Heatmap, area.width, 68);
     let mut block = Block::default()
         .borders(Borders::ALL)
+        .border_type(ratatui::widgets::BorderType::Rounded)
         .border_style(theme::border())
         .title(Span::styled(
             " Contributions · last 12 months ",

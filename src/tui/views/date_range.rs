@@ -83,6 +83,7 @@ impl CustomDateRange {
 pub enum DatePreset {
     Today,
     Yesterday,
+    ThisWeek,
     Last7Days,
     Last14Days,
     Last30Days,
@@ -92,9 +93,10 @@ pub enum DatePreset {
 }
 
 impl DatePreset {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::Today,
         Self::Yesterday,
+        Self::ThisWeek,
         Self::Last7Days,
         Self::Last14Days,
         Self::Last30Days,
@@ -108,6 +110,7 @@ impl DatePreset {
         match self {
             Self::Today => "Today",
             Self::Yesterday => "Yesterday",
+            Self::ThisWeek => "This Week",
             Self::Last7Days => "Last 7 days",
             Self::Last14Days => "Last 14 days",
             Self::Last30Days => "Last 30 days",
@@ -125,6 +128,10 @@ impl DatePreset {
             Self::Yesterday => {
                 let y = today - Duration::days(1);
                 (y, y)
+            }
+            Self::ThisWeek => {
+                let offset = i64::from(today.weekday().num_days_from_monday());
+                (today - Duration::days(offset), today)
             }
             Self::Last7Days => (today - Duration::days(6), today),
             Self::Last14Days => (today - Duration::days(13), today),
@@ -314,32 +321,36 @@ struct DateRangeLayout {
     scroll: usize,
 }
 
-const TOTAL_BODY_LINES: usize = 15;
+const PRESET_COUNT: usize = DatePreset::ALL.len();
+const TOTAL_BODY_LINES: usize = PRESET_COUNT + 7;
 
 #[must_use]
 const fn item_line_index(item: usize) -> usize {
-    match item {
-        0..=7 => 1 + item,
-        8 => 11,
-        9 => 12,
-        _ => 13,
+    if item < PRESET_COUNT {
+        1 + item
+    } else {
+        3 + item
     }
 }
 
 #[must_use]
 const fn line_to_item(line: usize) -> Option<usize> {
-    match line {
-        1..=8 => Some(line - 1),
-        11 => Some(8),
-        12 => Some(9),
-        13 => Some(10),
-        _ => None,
+    if line >= 1 && line <= PRESET_COUNT {
+        Some(line - 1)
+    } else if line == DateRangeState::SINCE_INDEX + 3 {
+        Some(DateRangeState::SINCE_INDEX)
+    } else if line == DateRangeState::UNTIL_INDEX + 3 {
+        Some(DateRangeState::UNTIL_INDEX)
+    } else if line == DateRangeState::APPLY_INDEX + 3 {
+        Some(DateRangeState::APPLY_INDEX)
+    } else {
+        None
     }
 }
 
 fn modal_layout(area: Rect, state: &DateRangeState) -> DateRangeLayout {
     let popup_width = area.width.min(62).max(area.width.min(40));
-    let popup_height = area.height.min(20);
+    let popup_height = area.height.min(21);
 
     let [popup_area] = Layout::horizontal([Constraint::Length(popup_width)])
         .flex(Flex::Center)
@@ -468,14 +479,9 @@ pub fn render(frame: &mut Frame, app: &App) {
 
     let close_hovered = state.hovered_close.then_some(());
     let mut block = Block::default()
-        .title(Span::styled(
-            title,
-            Style::default()
-                .fg(theme::cyan())
-                .bg(theme::surface())
-                .add_modifier(Modifier::BOLD),
-        ))
+        .title(Span::styled(title, theme::surface_header()))
         .borders(Borders::ALL)
+        .border_type(ratatui::widgets::BorderType::Rounded)
         .border_style(Style::default().fg(border_color).bg(theme::surface()))
         .style(theme::card());
     if popup_area.width >= 20 {
@@ -495,10 +501,7 @@ pub fn render(frame: &mut Frame, app: &App) {
 
     lines.push(Line::from(Span::styled(
         "  Presets",
-        Style::default()
-            .fg(theme::cyan())
-            .bg(theme::surface())
-            .add_modifier(Modifier::BOLD),
+        theme::surface_header(),
     )));
 
     for (idx, preset) in DatePreset::ALL.iter().enumerate() {
@@ -542,10 +545,7 @@ pub fn render(frame: &mut Frame, app: &App) {
     lines.push(Line::from(""));
     lines.push(Line::from(Span::styled(
         "  Custom Range (YYYY-MM-DD)",
-        Style::default()
-            .fg(theme::cyan())
-            .bg(theme::surface())
-            .add_modifier(Modifier::BOLD),
+        theme::surface_header(),
     )));
 
     // Since input row
@@ -868,6 +868,18 @@ mod tests {
                 NaiveDate::from_ymd_opt(2026, 3, 14).unwrap()
             )
         );
+
+        // 2026-03-15 is Sunday -> This Week is Mon 2026-03-09 .. Sun 2026-03-15 (7 days)
+        let tw = DatePreset::ThisWeek.resolve(today);
+        assert_eq!(tw.since, NaiveDate::from_ymd_opt(2026, 3, 9).unwrap());
+        assert_eq!(tw.until, today);
+        assert_eq!(tw.span_days(), 7);
+        // Wednesday 2026-03-11 -> Mon 2026-03-09 .. Wed 2026-03-11 (3 days)
+        let wed = NaiveDate::from_ymd_opt(2026, 3, 11).unwrap();
+        let tw_mid = DatePreset::ThisWeek.resolve(wed);
+        assert_eq!(tw_mid.since, NaiveDate::from_ymd_opt(2026, 3, 9).unwrap());
+        assert_eq!(tw_mid.until, wed);
+        assert_eq!(tw_mid.span_days(), 3);
 
         let l7 = DatePreset::Last7Days.resolve(today);
         assert_eq!(l7.since, NaiveDate::from_ymd_opt(2026, 3, 9).unwrap());

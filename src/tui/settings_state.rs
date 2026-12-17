@@ -17,6 +17,7 @@ pub(crate) enum SettingField {
     Breakdown,
     NoCost,
     Offline,
+    CheckUpdates,
     Refresh,
     Reparse,
     SortOrder,
@@ -47,7 +48,7 @@ pub(crate) enum SettingField {
 
 impl SettingField {
     /// Total number of settings fields.
-    pub const COUNT: usize = 36;
+    pub const COUNT: usize = 37;
 
     /// All fields in display order.
     pub const ALL: [Self; Self::COUNT] = [
@@ -57,6 +58,7 @@ impl SettingField {
         Self::Breakdown,
         Self::NoCost,
         Self::Offline,
+        Self::CheckUpdates,
         Self::Refresh,
         Self::Reparse,
         Self::SortOrder,
@@ -103,6 +105,7 @@ impl SettingField {
             Self::Breakdown => "Model Breakdown",
             Self::NoCost => "Disable Costs",
             Self::Offline => "Offline Pricing",
+            Self::CheckUpdates => "Check for Updates",
             Self::Refresh => "Always Refresh",
             Self::Reparse => "Always Reparse",
             Self::SortOrder => "Sort Order",
@@ -154,6 +157,7 @@ impl SettingField {
             Self::Breakdown
                 | Self::NoCost
                 | Self::Offline
+                | Self::CheckUpdates
                 | Self::Refresh
                 | Self::Reparse
                 | Self::ShowSparklines
@@ -218,6 +222,7 @@ impl SettingField {
             Self::Breakdown => bool_display(config.breakdown),
             Self::NoCost => bool_display(config.no_cost),
             Self::Offline => bool_display(config.offline),
+            Self::CheckUpdates => bool_display(config.check_updates),
             Self::Refresh => bool_display(config.refresh),
             Self::Reparse => bool_display(config.reparse),
             Self::SortOrder => config.sort_order.to_string(),
@@ -268,6 +273,7 @@ impl SettingField {
             Self::Breakdown => config.breakdown = !config.breakdown,
             Self::NoCost => config.no_cost = !config.no_cost,
             Self::Offline => config.offline = !config.offline,
+            Self::CheckUpdates => config.check_updates = !config.check_updates,
             Self::Refresh => config.refresh = !config.refresh,
             Self::Reparse => config.reparse = !config.reparse,
             Self::ShowSparklines => config.show_sparklines = !config.show_sparklines,
@@ -753,5 +759,15 @@ mod tests {
             .expect("clear fx rate");
         assert_eq!(config.fx_rate, None);
         assert_eq!(SettingField::FxRate.display_value(&config), "auto");
+    }
+
+    #[test]
+    fn check_updates_bool_toggles_cleanly() {
+        let mut config = Config::default();
+        assert!(SettingField::CheckUpdates.is_bool());
+        assert_eq!(SettingField::CheckUpdates.display_value(&config), "Yes");
+        SettingField::CheckUpdates.toggle_bool(&mut config);
+        assert!(!config.check_updates);
+        assert_eq!(SettingField::CheckUpdates.display_value(&config), "No");
     }
 }

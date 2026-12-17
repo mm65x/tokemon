@@ -13,6 +13,9 @@ use sha2::{Digest, Sha256};
 
 const DEFAULT_API_BASE: &str = "https://api.github.com/repos/mm65x/tokemon";
 const REPO_GIT_URL: &str = "https://github.com/mm65x/tokemon.git";
+const HOMEBREW_FORMULA: &str = "mm65x/tap/tokemon";
+const UPDATE_CHECK_CACHE_FILENAME: &str = "update_check.json";
+const UPDATE_CHECK_TTL_SECS: u64 = 6 * 3600;
 const CHECKSUMS_FILENAME: &str = "SHA256SUMS.txt";
 const MAX_ARCHIVE_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_BINARY_BYTES: u64 = 128 * 1024 * 1024;
@@ -31,12 +34,42 @@ pub struct UpdateOptions {
 }
 
 /// Detection result for how the current `tokemon` executable was installed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum InstallMethod {
     Homebrew,
     Cargo,
     DevBuild,
     Direct,
+}
+
+/// Cached or freshly fetched latest-release status relative to the running binary.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateCheckInfo {
+    pub current_version: String,
+    pub latest_version: String,
+    pub update_available: bool,
+    pub install_method: InstallMethod,
+    pub release_url: String,
+}
+
+/// Result of executing an in-app update from the TUI.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpdateOutcome {
+    Updated {
+        from: String,
+        to: String,
+        method: InstallMethod,
+    },
+    UpToDate {
+        version: String,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CachedUpdateCheck {
+    checked_at_unix: u64,
+    latest_version: String,
+    release_url: String,
 }
 
 impl InstallMethod {
@@ -507,11 +540,295 @@ pub fn verify_sha256(bytes: &[u8], expected_hex: &str) -> bool {
 
 /// Check for or apply an update to the currently running `tokemon` binary.
 pub fn run(opts: &UpdateOptions) -> anyhow::Result<()> {
-    let current_exe = std::env::current_exe()
+    let current_exe = resolve_current_exe()?;
+    run_with_api_base(opts, DEFAULT_API_BASE, &current_exe)
+}
+
+/// Check GitHub Releases (using a 6-hour disk cache unless `force_refresh` is true).
+///
+/// Always compares any cached or fetched latest tag against the compiled running
+/// package version (`CARGO_PKG_VERSION`) so an updated binary never shows a stale banner.
+pub fn check_for_update_cached(
+    offline: bool,
+    force_refresh: bool,
+) -> anyhow::Result<UpdateCheckInfo> {
+    let exe = resolve_current_exe_best_effort();
+    let cargo_home = default_cargo_home_env();
+    let cache_path = default_update_cache_path();
+    check_for_update_with_api(
+        DEFAULT_API_BASE,
+        &cache_path,
+        &exe,
+        cargo_home.as_deref(),
+        env!("CARGO_PKG_VERSION"),
+        offline,
+        force_refresh,
+        current_unix_secs(),
+    )
+}
+
+/// Execute an in-app update for `tokemon top` (after suspending the TUI).
+pub fn run_for_tui(opts: &UpdateOptions) -> anyhow::Result<UpdateOutcome> {
+    let current_exe = resolve_current_exe()?;
+    let cargo_home = default_cargo_home_env();
+    let cargo_exec = CargoExecConfig {
+        cargo_bin: OsStr::new("cargo"),
+        cargo_home: cargo_home.as_deref(),
+    };
+    let cache_path = default_update_cache_path();
+    run_for_tui_with_backend(
+        opts,
+        DEFAULT_API_BASE,
+        &current_exe,
+        &cargo_exec,
+        OsStr::new("brew"),
+        &cache_path,
+        env!("CARGO_PKG_VERSION"),
+    )
+}
+
+fn resolve_current_exe() -> anyhow::Result<PathBuf> {
+    std::env::current_exe()
         .context("failed to determine current executable path")?
         .canonicalize()
-        .context("failed to resolve current executable path")?;
-    run_with_api_base(opts, DEFAULT_API_BASE, &current_exe)
+        .context("failed to resolve current executable path")
+}
+
+fn resolve_current_exe_best_effort() -> PathBuf {
+    match resolve_current_exe() {
+        Ok(p) => p,
+        Err(_) => std::env::current_exe().unwrap_or_else(|_| PathBuf::from("tokemon")),
+    }
+}
+
+fn default_update_cache_path() -> PathBuf {
+    crate::paths::cache_dir().join(UPDATE_CHECK_CACHE_FILENAME)
+}
+
+fn current_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+fn read_update_cache(cache_path: &Path) -> Option<CachedUpdateCheck> {
+    let raw = fs::read_to_string(cache_path).ok()?;
+    serde_json::from_str::<CachedUpdateCheck>(&raw).ok()
+}
+
+fn write_update_cache(
+    cache_path: &Path,
+    checked_at_unix: u64,
+    version: &SemVer,
+    release_url: &str,
+) {
+    let payload = CachedUpdateCheck {
+        checked_at_unix,
+        latest_version: version.to_string(),
+        release_url: release_url.to_string(),
+    };
+    if let Ok(bytes) = serde_json::to_vec(&payload) {
+        let _ = crate::paths::write_file_atomic_private(cache_path, &bytes, true);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_for_update_with_api(
+    api_base: &str,
+    cache_path: &Path,
+    target_exe: &Path,
+    cargo_home: Option<&Path>,
+    current_version_str: &str,
+    offline: bool,
+    force_refresh: bool,
+    now_unix: u64,
+) -> anyhow::Result<UpdateCheckInfo> {
+    if offline && force_refresh {
+        bail!(
+            "Cannot check for updates while offline mode is enabled (disable offline in config or omit --offline)."
+        );
+    }
+
+    let current = SemVer::parse(current_version_str)
+        .with_context(|| format!("failed to parse current version '{current_version_str}'"))?;
+    let install_method = detect_install_method_with_env(target_exe, cargo_home);
+
+    let cached = if force_refresh {
+        None
+    } else {
+        read_update_cache(cache_path)
+    };
+    if let Some(entry) = cached {
+        let age = now_unix.saturating_sub(entry.checked_at_unix);
+        if age < UPDATE_CHECK_TTL_SECS || offline {
+            if let Some(latest) = SemVer::parse(&entry.latest_version) {
+                return Ok(UpdateCheckInfo {
+                    current_version: current.to_string(),
+                    latest_version: latest.to_string(),
+                    update_available: latest > current,
+                    install_method,
+                    release_url: entry.release_url,
+                });
+            }
+        }
+    }
+
+    if offline {
+        return Ok(UpdateCheckInfo {
+            current_version: current.to_string(),
+            latest_version: current.to_string(),
+            update_available: false,
+            install_method,
+            release_url: String::new(),
+        });
+    }
+
+    let agent = if force_refresh {
+        build_http_agent()
+    } else {
+        build_short_http_agent()
+    };
+    let release = fetch_target_release(&agent, api_base, None, false, true)?;
+    let latest = SemVer::parse(&release.tag_name).with_context(|| {
+        format!(
+            "Release tag '{}' is not a valid semantic version",
+            release.tag_name
+        )
+    })?;
+    if !release.draft {
+        write_update_cache(cache_path, now_unix, &latest, &release.html_url);
+    }
+    Ok(UpdateCheckInfo {
+        current_version: current.to_string(),
+        latest_version: latest.to_string(),
+        update_available: latest > current,
+        install_method,
+        release_url: release.html_url,
+    })
+}
+
+fn run_for_tui_with_backend(
+    opts: &UpdateOptions,
+    api_base: &str,
+    target_exe: &Path,
+    cargo_exec: &CargoExecConfig<'_>,
+    brew_bin: &OsStr,
+    cache_path: &Path,
+    current_version_str: &str,
+) -> anyhow::Result<UpdateOutcome> {
+    if opts.offline {
+        bail!(
+            "Cannot check for updates while offline mode is enabled (disable offline in config or omit --offline)."
+        );
+    }
+
+    let install_method = detect_install_method_with_env(target_exe, cargo_exec.cargo_home);
+    let current = SemVer::parse(current_version_str)
+        .with_context(|| format!("failed to parse current version '{current_version_str}'"))?;
+    let requested = opts
+        .version
+        .as_deref()
+        .map(|raw| {
+            SemVer::parse(raw)
+                .with_context(|| format!("Invalid version '{raw}'. Expected X.Y.Z or vX.Y.Z"))
+        })
+        .transpose()?;
+
+    let agent = build_http_agent();
+    println!("Checking for updates (current: v{current})...");
+    let _ = io::stdout().flush();
+    let release =
+        fetch_target_release(&agent, api_base, requested.as_ref(), opts.prerelease, true)?;
+    let target_ver = SemVer::parse(&release.tag_name).with_context(|| {
+        format!(
+            "Release tag '{}' is not a valid semantic version",
+            release.tag_name
+        )
+    })?;
+
+    if !opts.prerelease && requested.is_none() && !release.draft {
+        write_update_cache(
+            cache_path,
+            current_unix_secs(),
+            &target_ver,
+            &release.html_url,
+        );
+    }
+
+    if !opts.force && requested.is_none() && target_ver <= current {
+        println!("tokemon v{current} is already up to date.");
+        return Ok(UpdateOutcome::UpToDate {
+            version: current.to_string(),
+        });
+    }
+    if !opts.force && target_ver == current {
+        println!("tokemon v{current} is already installed. Pass --force to reinstall.");
+        return Ok(UpdateOutcome::UpToDate {
+            version: current.to_string(),
+        });
+    }
+
+    if install_method == InstallMethod::Homebrew && !opts.force {
+        if requested.is_some() || opts.prerelease {
+            bail!(
+                "tokemon appears to be managed by Homebrew ({}). Installing a pinned tag requires --force, or run `brew upgrade {HOMEBREW_FORMULA}`.",
+                target_exe.display()
+            );
+        }
+        run_homebrew_update(brew_bin, target_exe, &release.html_url)?;
+        return Ok(UpdateOutcome::Updated {
+            from: current.to_string(),
+            to: target_ver.to_string(),
+            method: InstallMethod::Homebrew,
+        });
+    }
+
+    enforce_install_guard(install_method, target_exe, opts.force)?;
+
+    if install_method == InstallMethod::Cargo {
+        run_cargo_update(cargo_exec, &target_ver, &release, target_exe, false)?;
+    } else {
+        install_direct_release(&agent, &release, &target_ver, target_exe, opts)?;
+    }
+
+    println!("Updated tokemon v{current} -> v{target_ver}");
+    Ok(UpdateOutcome::Updated {
+        from: current.to_string(),
+        to: target_ver.to_string(),
+        method: install_method,
+    })
+}
+
+fn run_homebrew_update(
+    brew_bin: &OsStr,
+    target_exe: &Path,
+    release_url: &str,
+) -> anyhow::Result<()> {
+    let brew_display = brew_bin.to_string_lossy();
+    println!("Updating via Homebrew: {brew_display} upgrade {HOMEBREW_FORMULA}");
+    let _ = io::stdout().flush();
+
+    let mut command = Command::new(brew_bin);
+    command
+        .args(["upgrade", HOMEBREW_FORMULA])
+        .stdin(Stdio::inherit())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit());
+
+    match command.status() {
+        Ok(status) if status.success() => Ok(()),
+        Ok(status) => bail!(
+            "`{brew_display} upgrade {HOMEBREW_FORMULA}` failed with status {status}"
+        ),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => bail!(
+            "'brew' was not found on PATH (detected Homebrew installation at {}). Run `brew upgrade {HOMEBREW_FORMULA}` manually or download from {release_url}.",
+            target_exe.display()
+        ),
+        Err(err) => {
+            Err(err).with_context(|| format!("failed to run `{brew_display} upgrade {HOMEBREW_FORMULA}`"))
+        }
+    }
 }
 
 fn cleanup_old_windows_backup(target_exe: &Path) {
@@ -819,6 +1136,13 @@ fn build_http_agent() -> ureq::Agent {
     ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(10))
         .timeout_read(Duration::from_secs(60))
+        .build()
+}
+
+fn build_short_http_agent() -> ureq::Agent {
+    ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(4))
+        .timeout_read(Duration::from_secs(8))
         .build()
 }
 
@@ -2186,5 +2510,246 @@ mod tests {
             run_with_backend(&stream_opts, &base_stream, &target_exe, &ok_exec).unwrap();
             handle_stream.join().unwrap();
         }
+    }
+
+    #[test]
+    fn cached_update_check_respects_ttl_offline_and_version_bumps() {
+        let dir = TempDir::new().unwrap();
+        let cache_path = dir.path().join("update_check.json");
+        let fake_exe = dir.path().join(".cargo/bin/tokemon");
+        fs::create_dir_all(fake_exe.parent().unwrap()).unwrap();
+        fs::write(&fake_exe, b"bin").unwrap();
+
+        // 1. Fresh cache hit avoids any HTTP request and detects available update.
+        write_update_cache(
+            &cache_path,
+            1_000,
+            &SemVer::parse("1.2.0").unwrap(),
+            "https://example.invalid/releases/tag/v1.2.0",
+        );
+        let fresh = check_for_update_with_api(
+            "http://127.0.0.1:9",
+            &cache_path,
+            &fake_exe,
+            None,
+            "1.0.0",
+            false,
+            false,
+            1_000 + 60,
+        )
+        .unwrap();
+        assert!(fresh.update_available);
+        assert_eq!(fresh.latest_version, "1.2.0");
+        assert_eq!(fresh.install_method, InstallMethod::Cargo);
+
+        // 2. Compiled binary already >= cached version never advertises stale update.
+        let already_new = check_for_update_with_api(
+            "http://127.0.0.1:9",
+            &cache_path,
+            &fake_exe,
+            None,
+            "1.2.0",
+            false,
+            false,
+            1_000 + 60,
+        )
+        .unwrap();
+        assert!(!already_new.update_available);
+
+        // 3. Offline background check reuses stale cache without failing.
+        let offline_stale = check_for_update_with_api(
+            "http://127.0.0.1:9",
+            &cache_path,
+            &fake_exe,
+            None,
+            "1.0.0",
+            true,
+            false,
+            1_000 + UPDATE_CHECK_TTL_SECS + 500,
+        )
+        .unwrap();
+        assert!(offline_stale.update_available);
+        assert_eq!(offline_stale.latest_version, "1.2.0");
+
+        // 4. Explicit force refresh in offline mode fails with clear guidance.
+        assert!(check_for_update_with_api(
+            "http://127.0.0.1:9",
+            &cache_path,
+            &fake_exe,
+            None,
+            "1.0.0",
+            true,
+            true,
+            1_000 + 60,
+        )
+        .is_err());
+
+        // 5. Expired cache queries mock server and updates cache atomically.
+        let (base, handle) = spawn_mock_server(
+            |_base| {
+                let body = serde_json::json!({
+                    "tag_name": "v2.5.0",
+                    "prerelease": false,
+                    "draft": false,
+                    "html_url": "https://example.invalid/releases/tag/v2.5.0",
+                    "assets": []
+                });
+                let mut m = HashMap::new();
+                m.insert(
+                    "/releases/latest".to_string(),
+                    (
+                        200,
+                        "application/json".to_string(),
+                        serde_json::to_vec(&body).unwrap(),
+                    ),
+                );
+                m
+            },
+            1,
+        );
+        let refreshed = check_for_update_with_api(
+            &base,
+            &cache_path,
+            &fake_exe,
+            None,
+            "1.0.0",
+            false,
+            false,
+            1_000 + UPDATE_CHECK_TTL_SECS + 1,
+        )
+        .unwrap();
+        handle.join().unwrap();
+        assert!(refreshed.update_available);
+        assert_eq!(refreshed.latest_version, "2.5.0");
+        let saved = read_update_cache(&cache_path).unwrap();
+        assert_eq!(saved.latest_version, "2.5.0");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_for_tui_supports_homebrew_cargo_and_up_to_date_outcomes() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = TempDir::new().unwrap();
+        let cache_path = dir.path().join("update_check.json");
+        let brew_exe = dir.path().join("opt/homebrew/bin/tokemon");
+        fs::create_dir_all(brew_exe.parent().unwrap()).unwrap();
+        fs::write(&brew_exe, b"brew-bin").unwrap();
+
+        let log_path = dir.path().join("brew.log");
+        let fake_brew = dir.path().join("fake-brew");
+        fs::write(
+            &fake_brew,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"{}\"\n",
+                log_path.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&fake_brew, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let empty_cargo = CargoExecConfig {
+            cargo_bin: OsStr::new("cargo"),
+            cargo_home: None,
+        };
+        let opts = UpdateOptions {
+            check: false,
+            version: None,
+            prerelease: false,
+            force: false,
+            allow_unverified: false,
+            json: false,
+            offline: false,
+        };
+
+        // 1. UpToDate outcome when installed version >= latest.
+        let (base_cur, handle_cur) = spawn_mock_server(
+            |_base| {
+                let body = serde_json::json!({
+                    "tag_name": "v1.0.0",
+                    "prerelease": false,
+                    "draft": false,
+                    "html_url": "https://example.invalid/v1.0.0",
+                    "assets": []
+                });
+                let mut m = HashMap::new();
+                m.insert(
+                    "/releases/latest".to_string(),
+                    (
+                        200,
+                        "application/json".to_string(),
+                        serde_json::to_vec(&body).unwrap(),
+                    ),
+                );
+                m
+            },
+            1,
+        );
+        let outcome_up = run_for_tui_with_backend(
+            &opts,
+            &base_cur,
+            &brew_exe,
+            &empty_cargo,
+            fake_brew.as_os_str(),
+            &cache_path,
+            "1.0.0",
+        )
+        .unwrap();
+        handle_cur.join().unwrap();
+        assert_eq!(
+            outcome_up,
+            UpdateOutcome::UpToDate {
+                version: "1.0.0".to_string()
+            }
+        );
+
+        // 2. Homebrew upgrade runs `brew upgrade mm65x/tap/tokemon` cleanly.
+        let (base_new, handle_new) = spawn_mock_server(
+            |_base| {
+                let body = serde_json::json!({
+                    "tag_name": "v1.3.0",
+                    "prerelease": false,
+                    "draft": false,
+                    "html_url": "https://example.invalid/v1.3.0",
+                    "assets": []
+                });
+                let mut m = HashMap::new();
+                m.insert(
+                    "/releases/latest".to_string(),
+                    (
+                        200,
+                        "application/json".to_string(),
+                        serde_json::to_vec(&body).unwrap(),
+                    ),
+                );
+                m
+            },
+            1,
+        );
+        let outcome_brew = run_for_tui_with_backend(
+            &opts,
+            &base_new,
+            &brew_exe,
+            &empty_cargo,
+            fake_brew.as_os_str(),
+            &cache_path,
+            "1.0.0",
+        )
+        .unwrap();
+        handle_new.join().unwrap();
+        assert_eq!(
+            outcome_brew,
+            UpdateOutcome::Updated {
+                from: "1.0.0".to_string(),
+                to: "1.3.0".to_string(),
+                method: InstallMethod::Homebrew,
+            }
+        );
+        let logged: Vec<String> = fs::read_to_string(&log_path)
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect();
+        assert_eq!(logged, vec!["upgrade", HOMEBREW_FORMULA]);
     }
 }

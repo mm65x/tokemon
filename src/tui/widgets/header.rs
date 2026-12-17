@@ -1,40 +1,49 @@
-use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
-use ratatui::text::{Line, Span};
 use ratatui::Frame;
 
 use crate::timestamp;
-use crate::tui::app::App;
+use crate::tui::app::{App, HoverTarget};
+use crate::tui::hit::{default_hover_style, rect_contains, LineBuilder};
 use crate::tui::theme;
 
-/// Render the top header bar.
-///
-/// ```text
-/// ◆ tokemon v0.x.y  ·  $1.42/hr · 14.5k/m  ·  ● 2 active           10 Mar 2026
-/// ```
-pub fn render(frame: &mut Frame, area: Rect, app: &App) {
-    let [left, right] =
-        Layout::horizontal([Constraint::Min(20), Constraint::Length(12)]).areas(area);
+/// Interactive action triggered by clicking a badge or indicator in the top header bar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HeaderAction {
+    OpenSpikes,
+    OpenSessions,
+    OpenProviderFilter,
+    OpenDateRange,
+    Refresh,
+}
 
+fn header_regions(area: Rect) -> (Rect, Rect, bool) {
+    let show_refresh = area.width >= 96;
+    let right_len = if show_refresh { 16 } else { 12 };
+    let [left, right] =
+        Layout::horizontal([Constraint::Min(20), Constraint::Length(right_len)]).areas(area);
+    (left, right, show_refresh)
+}
+
+fn build_left_builder(left_width: usize, app: &App) -> LineBuilder<HeaderAction> {
+    let mut b = LineBuilder::new();
     let version_str = concat!(" v", env!("CARGO_PKG_VERSION"));
     let sep = "  ·  ";
     let sep_len = sep.chars().count();
 
-    // Left: branding, version, live/today active burn rate, active sessions pulse, provider badge
-    let mut brand_spans = vec![
-        Span::styled("◆ ", theme::header()),
-        Span::styled("tokemon", theme::text_bold()),
-        Span::styled(version_str, theme::text_dim()),
-    ];
+    b.push_raw("◆ ", theme::header());
+    b.push_raw("tokemon", theme::text_bold());
+    b.push_raw(version_str, theme::text_dim());
     if app.sample_mode {
-        brand_spans.push(Span::styled(" [sample]", theme::header()));
+        b.push_raw(" [sample]", theme::header());
     }
-    let base_prefix_len: usize = brand_spans.iter().map(|s| s.content.chars().count()).sum();
+    let base_prefix_len = b.width();
 
     let prov_badge = app.provider_filter_badge();
-    let prov_reserved = prov_badge
-        .as_ref()
-        .map_or(0, |b| sep_len + b.chars().count());
+    let prov_reserved = match &prov_badge {
+        Some(badge) => sep_len + badge.chars().count(),
+        None => 0,
+    };
 
     let rate_text = if app.burn_rate.is_active() {
         crate::pacemaker::format_burn_rate(&app.burn_rate)
@@ -47,7 +56,6 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
         "idle".to_string()
     };
 
-    let left_width = usize::from(left.width);
     let active_reserved = if app.active_session_count > 0 {
         let full_badge = format!("● {} active", app.active_session_count);
         let compact_badge = format!("● {}", app.active_session_count);
@@ -70,55 +78,120 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
     } else {
         None
     };
-    let active_len = active_reserved
-        .as_ref()
-        .map_or(0, |(s, b)| s.chars().count() + b.chars().count());
+    let active_len = match &active_reserved {
+        Some((s, badge)) => s.chars().count() + badge.chars().count(),
+        None => 0,
+    };
 
     let rate_budget =
         left_width.saturating_sub(base_prefix_len + sep_len + active_len + prov_reserved);
     if rate_budget >= 4 {
         let fitted_rate = truncate_chars(&rate_text, rate_budget);
-        brand_spans.push(Span::styled(sep, theme::text_dim()));
-        brand_spans.push(Span::styled(fitted_rate, theme::text_dim()));
-    }
-
-    if let Some((active_sep, active_badge)) = active_reserved {
-        brand_spans.push(Span::styled(active_sep, theme::text_dim()));
-        brand_spans.push(Span::styled(
-            active_badge,
-            Style::default()
-                .fg(theme::green())
-                .bg(theme::bg())
-                .add_modifier(Modifier::BOLD),
-        ));
-    }
-
-    if let Some(ref warmth) = app.cache_warmth {
-        push_cache_warmth_badge(
-            &mut brand_spans,
-            warmth,
-            sep,
-            sep_len,
-            prov_reserved,
-            left_width,
+        b.push_raw(sep, theme::text_dim());
+        b.push_action(
+            fitted_rate,
+            theme::text_dim(),
+            default_hover_style(theme::text_dim()),
+            HeaderAction::OpenSpikes,
         );
     }
 
-    if let Some(badge_text) = prov_badge {
-        brand_spans.push(Span::styled(sep, theme::text_dim()));
-        brand_spans.push(Span::styled(
-            badge_text,
-            Style::default().fg(theme::yellow()).bg(theme::bg()),
-        ));
+    if let Some((active_sep, active_badge)) = active_reserved {
+        b.push_raw(active_sep, theme::text_dim());
+        let active_style = Style::default()
+            .fg(theme::green())
+            .bg(theme::bg())
+            .add_modifier(Modifier::BOLD);
+        b.push_action(
+            active_badge,
+            active_style,
+            default_hover_style(active_style),
+            HeaderAction::OpenSessions,
+        );
     }
-    let brand = Line::from(brand_spans);
-    frame.render_widget(brand, left);
 
-    // Right: current date
+    if let Some(ref warmth) = app.cache_warmth {
+        push_cache_warmth_badge(&mut b, warmth, sep, sep_len, prov_reserved, left_width);
+    }
+
+    if let Some(badge_text) = prov_badge {
+        b.push_raw(sep, theme::text_dim());
+        let prov_style = Style::default().fg(theme::yellow()).bg(theme::bg());
+        b.push_action(
+            badge_text,
+            prov_style,
+            default_hover_style(prov_style),
+            HeaderAction::OpenProviderFilter,
+        );
+    }
+    b
+}
+
+fn build_right_builder(app: &App, show_refresh: bool) -> LineBuilder<HeaderAction> {
+    let mut b = LineBuilder::new();
+    let dim = theme::text_dim();
+    if show_refresh {
+        b.push_action("[↻]", dim, default_hover_style(dim), HeaderAction::Refresh);
+        b.push_raw("  ", dim);
+    }
     let today = timestamp::today_in(app.config.timezone);
     let date_str = today.format("%d %b %Y").to_string();
-    let date_line = Line::from(Span::styled(date_str, theme::text_dim())).right_aligned();
-    frame.render_widget(date_line, right);
+    b.push_action(
+        date_str,
+        dim,
+        default_hover_style(dim),
+        HeaderAction::OpenDateRange,
+    );
+    b
+}
+
+/// Render the top header bar.
+///
+/// ```text
+/// ◆ tokemon v0.x.y  ·  $1.42/hr · 14.5k/m  ·  ● 2 active           10 Mar 2026
+/// ```
+pub fn render(frame: &mut Frame, area: Rect, app: &App) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let (left, right, show_refresh) = header_regions(area);
+    let hovered = match app.hovered {
+        Some(HoverTarget::Header(action)) => Some(action),
+        _ => None,
+    };
+
+    let left_b = build_left_builder(usize::from(left.width), app);
+    frame.render_widget(left_b.into_line(hovered.as_ref(), Alignment::Left), left);
+
+    let right_b = build_right_builder(app, show_refresh);
+    frame.render_widget(right_b.into_line(hovered.as_ref(), Alignment::Right), right);
+}
+
+/// Resolve a left click inside the top header bar.
+#[must_use]
+pub(crate) fn hit_test(area: Rect, app: &App, col: u16, row: u16) -> Option<HeaderAction> {
+    if !rect_contains(area, col, row) {
+        return None;
+    }
+    let (left, right, show_refresh) = header_regions(area);
+    if rect_contains(left, col, row) {
+        return build_left_builder(usize::from(left.width), app).hit_at(
+            left,
+            Alignment::Left,
+            col,
+            row,
+        );
+    }
+    if rect_contains(right, col, row) {
+        return build_right_builder(app, show_refresh).hit_at(right, Alignment::Right, col, row);
+    }
+    None
+}
+
+/// Resolve pointer hover inside the top header bar.
+#[must_use]
+pub(crate) fn hover_at(area: Rect, app: &App, col: u16, row: u16) -> Option<HeaderAction> {
+    hit_test(area, app, col, row)
 }
 
 fn truncate_chars(s: &str, max_chars: usize) -> String {
@@ -134,14 +207,14 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
 }
 
 fn push_cache_warmth_badge(
-    brand_spans: &mut Vec<Span<'static>>,
+    b: &mut LineBuilder<HeaderAction>,
     warmth: &crate::pacemaker::CacheWarmth,
     sep: &'static str,
     sep_len: usize,
     prov_reserved: usize,
     left_width: usize,
 ) {
-    let used_len: usize = brand_spans.iter().map(|s| s.content.chars().count()).sum();
+    let used_len = b.width();
     let mins = warmth.remaining_secs / 60;
     let secs = warmth.remaining_secs % 60;
     let full_badge = warmth.rebuild_cost_usd.map_or_else(
@@ -169,10 +242,65 @@ fn push_cache_warmth_badge(
         } else {
             theme::green()
         };
-        brand_spans.push(Span::styled(sep, theme::text_dim()));
-        brand_spans.push(Span::styled(
-            cache_badge,
-            Style::default().fg(color).bg(theme::bg()),
-        ));
+        b.push_raw(sep, theme::text_dim());
+        b.push_raw(cache_badge, Style::default().fg(color).bg(theme::bg()));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
+
+    use super::*;
+    use crate::config::Config;
+    use crate::tui::app::Scope;
+
+    #[test]
+    fn header_hit_spans_match_rendered_controls_on_wide_and_narrow_widths() {
+        let _guard = theme::TEST_THEME_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut app = App::new_sample(&Config::default(), Scope::Month);
+        app.disabled_providers.insert("codex".to_string());
+        app.active_session_count = 2;
+
+        for width in [80_u16, 120_u16] {
+            let area = Rect::new(0, 0, width, 1);
+            let mut terminal = Terminal::new(TestBackend::new(width, 1)).unwrap();
+            terminal.draw(|f| render(f, area, &app)).unwrap();
+            let buf = terminal.backend().buffer();
+            let row: String = (0..width).map(|x| buf[(x, 0)].symbol()).collect();
+
+            if let Some(pos) = row.find("prov:1/2") {
+                let col = row[..pos].chars().count() as u16 + 2;
+                assert_eq!(
+                    hit_test(area, &app, col, 0),
+                    Some(HeaderAction::OpenProviderFilter)
+                );
+            }
+            if let Some(pos) = row.find("● 2") {
+                let col = row[..pos].chars().count() as u16 + 1;
+                assert_eq!(
+                    hit_test(area, &app, col, 0),
+                    Some(HeaderAction::OpenSessions)
+                );
+            }
+            if width >= 96 {
+                let refresh_col = row
+                    .find("[↻]")
+                    .map(|i| row[..i].chars().count() as u16 + 1)
+                    .unwrap();
+                assert_eq!(
+                    hit_test(area, &app, refresh_col, 0),
+                    Some(HeaderAction::Refresh)
+                );
+            }
+            let date_col = width - 3;
+            assert_eq!(
+                hit_test(area, &app, date_col, 0),
+                Some(HeaderAction::OpenDateRange)
+            );
+        }
     }
 }

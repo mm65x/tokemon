@@ -77,13 +77,13 @@ const COLORBLIND_PALETTE: Palette = Palette {
     dim: Color::Rgb(110, 120, 138),
     fg: Color::Rgb(210, 215, 225),
     fg_bright: Color::Rgb(242, 245, 250),
-    accent: Color::Rgb(86, 180, 233),
+    accent: Color::Rgb(204, 121, 167),
     accent_dim: Color::Rgb(0, 114, 178),
     green: Color::Rgb(0, 158, 115),
     yellow: Color::Rgb(240, 228, 66),
     red: Color::Rgb(213, 94, 0),
     cyan: Color::Rgb(86, 180, 233),
-    highlight_green: Color::Rgb(86, 180, 233),
+    highlight_green: Color::Rgb(72, 218, 170),
     selection_fg: Color::Rgb(242, 245, 250),
     selection_edit_fg: Color::Rgb(255, 248, 150),
 };
@@ -207,6 +207,16 @@ pub fn red() -> Color {
 #[allow(dead_code)]
 pub fn cyan() -> Color {
     active_palette().cyan
+}
+
+/// Subtle colour for empty grid cells and chart baselines (higher contrast on Light theme).
+#[must_use]
+pub fn empty_cell_color() -> Color {
+    if current_theme() == TuiTheme::Light {
+        dim()
+    } else {
+        border_color()
+    }
 }
 
 /// Highlight colour for updated cell text — fades to normal.
@@ -626,5 +636,31 @@ mod tests {
         assert_eq!(format_pct_delta(24.6), ("+25%".to_string(), red()));
         assert_eq!(format_pct_delta(1500.0), ("+999%+".to_string(), red()));
         assert_eq!(format_pct_delta(f64::NAN), ("—".to_string(), dim()));
+    }
+
+    #[test]
+    fn colorblind_palette_assigns_distinct_semantic_colors() {
+        let _guard = TEST_THEME_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        set_theme(TuiTheme::Colorblind);
+        let semantic = [
+            accent(),
+            accent_dim(),
+            green(),
+            yellow(),
+            red(),
+            cyan(),
+            highlight_green(),
+        ];
+        for (i, a) in semantic.iter().enumerate() {
+            for b in &semantic[i + 1..] {
+                assert_ne!(a, b, "colorblind semantic collision: {a:?}");
+            }
+        }
+        assert_ne!(accent(), cyan());
+        assert_ne!(accent(), highlight_green());
+        assert_ne!(cyan(), highlight_green());
+        set_theme(TuiTheme::Dark);
     }
 }

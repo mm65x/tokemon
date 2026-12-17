@@ -419,6 +419,19 @@ fn apply_budget_value(target: &mut Option<f64>, value: &str) -> Result<(), &'sta
     }
 }
 
+/// Interactive footer button targets inside the settings overlay.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SettingsFooterButton {
+    ConfirmSave,
+    CancelSave,
+    ReviewSave,
+    Discard,
+    EditApply,
+    EditCancel,
+    EditToggle,
+    Close,
+}
+
 /// Interactive settings editor state.
 pub(crate) struct SettingsState {
     /// Working copy of config — edits happen here.
@@ -427,6 +440,14 @@ pub(crate) struct SettingsState {
     pub unsaved: bool,
     /// Currently selected field index.
     pub selected: usize,
+    /// Independent vertical scroll offset (lines) for the settings body.
+    pub scroll_offset: usize,
+    /// Field currently under the mouse pointer, if any.
+    pub hovered_field: Option<usize>,
+    /// Footer button currently under the mouse pointer, if any.
+    pub hovered_footer: Option<SettingsFooterButton>,
+    /// Whether the top-right `[×]` close button is hovered.
+    pub hovered_close: bool,
     /// Whether we're currently editing a text/numeric field.
     pub editing: bool,
     /// Whether the user is reviewing a save before it is written.
@@ -443,11 +464,55 @@ impl SettingsState {
             draft: config.clone(),
             unsaved: false,
             selected: 0,
+            scroll_offset: 0,
+            hovered_field: None,
+            hovered_footer: None,
+            hovered_close: false,
             editing: false,
             confirming_save: false,
             edit_buffer: String::new(),
             flash_message: None,
         }
+    }
+
+    /// Select a field by enum variant and ensure it is scrolled into view on next render.
+    pub fn select_field(&mut self, target: SettingField, content_height: usize) {
+        if let Some(idx) = SettingField::ALL.iter().position(|&f| f == target) {
+            self.selected = idx;
+            self.ensure_selected_visible(content_height);
+        }
+    }
+
+    /// Adjust `scroll_offset` minimally so `selected` stays inside a viewport of `content_height` lines.
+    pub fn ensure_selected_visible(&mut self, content_height: usize) {
+        if content_height == 0 {
+            return;
+        }
+        let line_indices = field_line_indices();
+        let Some(&selected_line) = line_indices.get(self.selected) else {
+            return;
+        };
+        if selected_line < self.scroll_offset {
+            self.scroll_offset = selected_line;
+        } else if selected_line >= self.scroll_offset.saturating_add(content_height) {
+            self.scroll_offset = selected_line
+                .saturating_add(1)
+                .saturating_sub(content_height);
+        }
+    }
+
+    /// Maximum valid scroll offset for the settings body given `content_height` and flash presence.
+    #[must_use]
+    pub fn max_scroll_offset(&self, content_height: usize) -> usize {
+        let total_lines = total_content_lines(self.flash_message.is_some());
+        total_lines.saturating_sub(content_height)
+    }
+
+    /// Clear pointer hover state when closing or resetting the overlay.
+    pub fn clear_hover(&mut self) {
+        self.hovered_field = None;
+        self.hovered_footer = None;
+        self.hovered_close = false;
     }
 
     /// The currently selected field.
@@ -464,6 +529,34 @@ impl SettingsState {
             }
         }
     }
+}
+
+/// Line indices in the rendered settings content corresponding to each [`SettingField`].
+#[must_use]
+pub(crate) fn field_line_indices() -> Vec<usize> {
+    let mut lines = 3; // source, path, blank
+    let mut indices = Vec::with_capacity(SettingField::COUNT);
+    for (idx, field) in SettingField::ALL.iter().enumerate() {
+        if field.section_header().is_some() {
+            if idx > 0 {
+                lines += 1;
+            }
+            lines += 1;
+        }
+        indices.push(lines);
+        lines += 1;
+    }
+    indices
+}
+
+/// Total number of lines in the settings content paragraph.
+#[must_use]
+pub(crate) fn total_content_lines(has_flash: bool) -> usize {
+    let mut lines = field_line_indices().last().map_or(3, |last| last + 1);
+    if has_flash {
+        lines += 2;
+    }
+    lines
 }
 
 #[cfg(test)]

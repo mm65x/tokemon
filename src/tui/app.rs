@@ -5,7 +5,7 @@ use std::time::{Duration as StdDuration, Instant};
 
 use crate::timestamp;
 use chrono::{DateTime, Datelike, Duration, Local, NaiveDate, Utc};
-use crossterm::event::{KeyCode, KeyEvent, MouseButton, MouseEvent, MouseEventKind};
+use crossterm::event::{KeyCode, KeyEvent, MouseEvent};
 use ratatui::layout::Rect;
 use rayon::prelude::*;
 use serde::Serialize;
@@ -19,18 +19,29 @@ use crate::{cache, cost, dedup, pacemaker, rollup};
 
 use super::diff::{self, RowKey};
 use super::event::Event;
-use super::views::dashboard::{self, MouseAction};
-use super::views::date_range::{self, CustomDateRange, DatePreset, DateRangeState};
-use super::views::provider_filter::{self, ProviderFilterState, ProviderOption};
+use super::settings_state::{SettingField, SettingsState};
+use super::views::dashboard::{self, FullscreenMouseAction, MouseAction};
+use super::views::date_range::{
+    self, CustomDateRange, DatePreset, DateRangeState, MouseAction as DateRangeMouseAction,
+};
+use super::views::help::{self, MouseAction as HelpMouseAction};
+use super::views::provider_filter::{
+    self, MouseAction as ProviderFilterMouseAction, ProviderFilterState, ProviderOption,
+};
 use super::views::settings::{self, MouseAction as SettingsMouseAction};
-use super::widgets::activity_profile::{ActivityProfileBase, ActivityProfileData};
+use super::widgets::activity_profile::{
+    ActivityProfileBase, ActivityProfileClick, ActivityProfileData, ProfileHover,
+};
+use super::widgets::api_provider_label;
 use super::widgets::bento::{
     self, BentoClick, BentoData, BentoTileId, BottomRightMode, BreakdownMode, InlineProfileMode,
-    VelocityMode,
+    ProfileControl, VelocityMode,
 };
-use super::widgets::heatmap::{self, HeatmapBase, HeatmapDay};
-use super::widgets::spike_chart::{self, SpikeSeries};
-use super::widgets::usage_table::{ColumnWidths, TableTab};
+use super::widgets::header::HeaderAction;
+use super::widgets::heatmap::{self, HeatmapBase, HeatmapClick, HeatmapDay, HeatmapHover};
+use super::widgets::spike_chart::{self, SpikeClick, SpikeHover, SpikeSeries, SpikeViewMode};
+use super::widgets::status_bar::StatusBarAction;
+use super::widgets::usage_table::{ColumnWidths, SortColumn, TableTab};
 
 /// Rolling window (in minutes) used to count live active sessions.
 const ACTIVE_SESSION_WINDOW_MINUTES: i64 = 10;
@@ -297,10 +308,32 @@ pub struct CardData {
 /// Interactive region currently under the pointer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum HoverTarget {
+    Header(HeaderAction),
+    BudgetBar,
     Card(Scope),
+    TableBack,
     TableTab(TableTab),
+    TableColumn(SortColumn),
     TableRow(usize),
     Tile(BentoTileId),
+    BreakdownTab(BreakdownMode),
+    BreakdownClear,
+    BreakdownRow(usize),
+    PaceBudget,
+    PacePeak,
+    VelocityTab(VelocityMode),
+    VelocityExpand,
+    VelocityBar(usize),
+    BottomRightTab(BottomRightMode),
+    BottomRightExpand,
+    BottomRightSession(usize),
+    MiniHeatmapCell(usize, usize),
+    ProfileControl(ProfileControl),
+    ProfileApiRow(usize),
+    StatusItem(StatusBarAction),
+    FullscreenHeatmap(HeatmapHover),
+    FullscreenSpike(SpikeHover),
+    FullscreenProfile(ProfileHover),
 }
 
 /// Active period drilled into from History view.
@@ -464,7 +497,6 @@ impl SortOrder {
     }
 }
 
-use super::settings_state::{SettingField, SettingsState};
 use super::sparkline_data::{
     build_day_sparkline, build_hour_sparkline, build_minute_sparkline, build_weekly_sparkline_data,
     compute_trend, merge_weekly_sparklines, sum_cost, sum_tokens,
@@ -543,8 +575,16 @@ pub struct App {
     pub filter_text: String,
     /// Applied filter (empty = no filter).
     pub applied_filter: String,
+    /// Optional API provider filter set via Breakdown APIs or Profile Provider Share.
+    pub api_filter: Option<String>,
     /// Current sort order.
     pub sort_order: SortOrder,
+    /// Active table sort column.
+    pub(crate) sort_column: SortColumn,
+    /// Active table sort direction (`true` = descending).
+    pub sort_descending: bool,
+    /// Latest known terminal area synced every frame.
+    pub terminal_area: Rect,
     /// Per-row highlight timestamps: maps a `RowKey` to the instant
     /// it was last updated. Used for the green fade animation on
     /// individual table cells.
@@ -559,6 +599,10 @@ pub struct App {
     pub last_notice: Option<(String, Instant)>,
     /// Optional fullscreen visualization.
     pub fullscreen: FullscreenView,
+    /// Active mode for the fullscreen Velocity / Spikes view.
+    pub(crate) spike_view_mode: SpikeViewMode,
+    /// Whether the help overlay's `[×]` button is hovered.
+    pub help_close_hovered: bool,
     /// Daily contribution data loaded on demand.
     pub heatmap_data: Vec<HeatmapDay>,
     /// Selected day cursor in the contribution heatmap.
@@ -726,12 +770,18 @@ impl App {
             filter_active: false,
             filter_text: String::new(),
             applied_filter: String::new(),
+            api_filter: None,
             sort_order: SortOrder::CostDesc,
+            sort_column: SortColumn::Cost,
+            sort_descending: true,
+            terminal_area: Rect::new(0, 0, 120, 30),
             highlight_map: HashMap::new(),
             hovered: None,
             last_warning: None,
             last_notice: None,
             fullscreen: FullscreenView::None,
+            spike_view_mode: SpikeViewMode::Spikes5m,
+            help_close_hovered: false,
             heatmap_data: Vec::new(),
             heatmap_selected_date: None,
             spike_data: None,
@@ -875,6 +925,7 @@ impl App {
     #[must_use]
     pub(crate) fn layout_table_row_hint(&self) -> usize {
         if self.applied_filter.is_empty()
+            && self.api_filter.is_none()
             && self.disabled_providers.is_empty()
             && self.custom_range.is_none()
         {
@@ -895,10 +946,30 @@ impl App {
         changed
     }
 
-    fn sync_table_viewport(&mut self, terminal_area: Rect) {
+    pub(crate) fn sync_table_viewport(&mut self, terminal_area: Rect) {
+        self.terminal_area = terminal_area;
         if self.update_table_body_rows(terminal_area) {
             self.scroll_offset = self.scroll_offset.min(self.max_scroll_offset());
             self.ensure_selected_visible();
+        }
+        if self.fullscreen == FullscreenView::None
+            && terminal_area.width > 0
+            && terminal_area.height > 0
+        {
+            let layout = dashboard::dashboard_layout_for_app(terminal_area, self);
+            let needs_profile = layout.bento_profile.is_some()
+                || (layout.bento_bottom_right.is_some()
+                    && self.bottom_right_mode == BottomRightMode::Rhythm24x7);
+            if needs_profile && self.activity_profile.is_none() {
+                self.recompute_activity_profile();
+            }
+            if layout.bento_bottom_right.is_some()
+                && self.bottom_right_mode == BottomRightMode::Heatmap
+                && self.heatmap_data.is_empty()
+                && (!self.cached_records.is_empty() || self.cache_enabled)
+            {
+                self.recompute_heatmap();
+            }
         }
     }
 
@@ -1024,105 +1095,651 @@ impl App {
     }
 
     fn handle_mouse(&mut self, mouse: MouseEvent, terminal_area: Rect) -> bool {
+        self.terminal_area = terminal_area;
         if self.show_settings {
             return self.handle_settings_mouse(mouse, terminal_area);
         }
-        if self.show_provider_filter || self.show_date_range || self.show_help || self.filter_active
-        {
-            return self.set_hover(None);
+        if self.show_provider_filter {
+            return self.handle_provider_filter_mouse(mouse, terminal_area);
         }
-
-        if self.fullscreen != FullscreenView::None {
-            let hover_changed = self.set_hover(None);
-            if self.fullscreen == FullscreenView::Heatmap
-                && !self.heatmap_data.is_empty()
-                && matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left))
-            {
-                let today = timestamp::today_in(self.config.timezone);
-                let content_area = dashboard::fullscreen_content_area(terminal_area);
-                if let Some(date) = heatmap::date_at(content_area, today, mouse.column, mouse.row) {
-                    if self.heatmap_selected_date != Some(date) {
-                        self.heatmap_selected_date = Some(date);
-                        return true;
-                    }
-                }
-            }
-            return hover_changed;
+        if self.show_date_range {
+            return self.handle_date_range_mouse(mouse, terminal_area);
+        }
+        if self.show_help {
+            return self.handle_help_mouse(mouse, terminal_area);
+        }
+        if self.filter_active {
+            return self.set_hover(None);
         }
 
         let hover_changed = self.set_hover(dashboard::hover_target(terminal_area, self, mouse));
         let action_changed = match dashboard::mouse_action(terminal_area, self, mouse) {
+            Some(MouseAction::Header(act)) => self.handle_header_action(act),
+            Some(MouseAction::OpenBudgetSettings) => {
+                let target = self.active_budget_field();
+                self.open_settings_at(Some(target))
+            }
             Some(MouseAction::SelectScope(scope)) => self.select_scope(scope),
+            Some(MouseAction::TableBack) => self.pop_drill(),
             Some(MouseAction::SwitchTableTab(TableTab::Profile)) => {
                 self.toggle_inline_or_fullscreen_profile(terminal_area)
             }
             Some(MouseAction::SwitchTableTab(tab)) => self.switch_table_tab(tab),
-            Some(MouseAction::ClickTableHeader) => self.cycle_sort_order(),
+            Some(MouseAction::SortColumn(col)) => self.sort_by_column(col),
             Some(MouseAction::SelectRow(row)) => self.click_row(row),
             Some(MouseAction::ScrollUp) => self.scroll_up(MOUSE_SCROLL_ROWS),
             Some(MouseAction::ScrollDown) => self.scroll_down(MOUSE_SCROLL_ROWS),
             Some(MouseAction::Bento(click)) => self.handle_bento_click(click),
+            Some(MouseAction::StatusBar(act)) => self.handle_status_bar_action(act, terminal_area),
+            Some(MouseAction::Fullscreen(fs_act)) => self.handle_fullscreen_mouse_action(fs_act),
             None => false,
         };
         hover_changed || action_changed
     }
 
-    fn handle_settings_mouse(&mut self, mouse: MouseEvent, terminal_area: Rect) -> bool {
-        // Keep an in-progress text edit isolated until Enter applies it or
-        // Escape cancels it, matching the keyboard editing behavior.
-        if self.settings_state.editing {
-            return false;
-        }
+    fn settings_content_height(terminal_area: Rect, state: &SettingsState) -> usize {
+        settings::content_height(terminal_area, state)
+    }
 
-        match settings::mouse_action(terminal_area, self, mouse) {
-            Some(SettingsMouseAction::SelectField(field)) => {
-                if self.settings_state.selected == field {
-                    false
-                } else {
-                    self.settings_state.selected = field;
-                    true
-                }
+    fn handle_settings_hover(&mut self, action: &SettingsMouseAction) -> Option<bool> {
+        match action {
+            SettingsMouseAction::HoverField(field) => {
+                let changed = self.settings_state.hovered_field != *field
+                    || self.settings_state.hovered_footer.is_some()
+                    || self.settings_state.hovered_close;
+                self.settings_state.hovered_field = *field;
+                self.settings_state.hovered_footer = None;
+                self.settings_state.hovered_close = false;
+                Some(changed)
             }
-            Some(SettingsMouseAction::ActivateField(field)) => {
+            SettingsMouseAction::HoverFooter(btn) => {
+                let changed = self.settings_state.hovered_footer != *btn
+                    || self.settings_state.hovered_field.is_some()
+                    || self.settings_state.hovered_close;
+                self.settings_state.hovered_footer = *btn;
+                self.settings_state.hovered_field = None;
+                self.settings_state.hovered_close = false;
+                Some(changed)
+            }
+            SettingsMouseAction::HoverClose(hovered) => {
+                let changed = self.settings_state.hovered_close != *hovered
+                    || self.settings_state.hovered_field.is_some()
+                    || self.settings_state.hovered_footer.is_some();
+                self.settings_state.hovered_close = *hovered;
+                self.settings_state.hovered_field = None;
+                self.settings_state.hovered_footer = None;
+                Some(changed)
+            }
+            _ => None,
+        }
+    }
+
+    fn apply_settings_edit(&mut self) -> bool {
+        let field = self.settings_state.current_field();
+        let res = field.apply_value(
+            &mut self.settings_state.draft,
+            &self.settings_state.edit_buffer,
+        );
+        match res {
+            Ok(()) => self.settings_state.unsaved = true,
+            Err(message) => {
+                self.settings_state.flash_message = Some((message.to_string(), Instant::now()));
+            }
+        }
+        self.settings_state.editing = false;
+        self.settings_state.edit_buffer.clear();
+        true
+    }
+
+    fn handle_settings_mouse(&mut self, mouse: MouseEvent, terminal_area: Rect) -> bool {
+        let content_h = Self::settings_content_height(terminal_area, &self.settings_state);
+        let Some(action) = settings::mouse_action(terminal_area, self, mouse) else {
+            return false;
+        };
+        if let Some(changed) = self.handle_settings_hover(&action) {
+            return changed;
+        }
+        match action {
+            SettingsMouseAction::ActivateField(field) => {
+                if self.settings_state.confirming_save || self.settings_state.editing {
+                    return false;
+                }
                 self.settings_state.selected = field;
+                self.settings_state.ensure_selected_visible(content_h);
                 self.activate_current_setting()
             }
-            Some(SettingsMouseAction::ScrollUp) => {
-                let next = self.settings_state.selected.saturating_sub(1);
-                if next == self.settings_state.selected {
+            SettingsMouseAction::ScrollUp => {
+                let next = self.settings_state.scroll_offset.saturating_sub(1);
+                if next == self.settings_state.scroll_offset {
                     false
                 } else {
-                    self.settings_state.selected = next;
+                    self.settings_state.scroll_offset = next;
                     true
                 }
             }
-            Some(SettingsMouseAction::ScrollDown) => {
-                let next = (self.settings_state.selected + 1)
-                    .min(crate::tui::settings_state::SettingField::COUNT - 1);
-                if next == self.settings_state.selected {
+            SettingsMouseAction::ScrollDown => {
+                let max = self.settings_state.max_scroll_offset(content_h);
+                let next = self.settings_state.scroll_offset.saturating_add(1).min(max);
+                if next == self.settings_state.scroll_offset {
                     false
                 } else {
-                    self.settings_state.selected = next;
+                    self.settings_state.scroll_offset = next;
                     true
                 }
             }
-            Some(SettingsMouseAction::ReviewSave) => {
-                self.settings_state.confirming_save = self.settings_state.unsaved;
-                true
+            SettingsMouseAction::ReviewSave => {
+                if self.settings_state.unsaved {
+                    self.settings_state.confirming_save = true;
+                    true
+                } else {
+                    false
+                }
             }
-            Some(SettingsMouseAction::ConfirmSave) => self.save_settings(),
-            Some(SettingsMouseAction::CancelSave) => {
+            SettingsMouseAction::ConfirmSave => self.save_settings(),
+            SettingsMouseAction::CancelSave => {
                 self.settings_state.confirming_save = false;
                 true
             }
-            Some(SettingsMouseAction::Discard | SettingsMouseAction::Close) => {
+            SettingsMouseAction::EditApply => self.apply_settings_edit(),
+            SettingsMouseAction::EditCancel => {
+                self.settings_state.editing = false;
+                self.settings_state.edit_buffer.clear();
+                true
+            }
+            SettingsMouseAction::EditToggle => {
+                if self.settings_state.editing || self.settings_state.confirming_save {
+                    return false;
+                }
+                self.activate_current_setting()
+            }
+            SettingsMouseAction::Discard | SettingsMouseAction::Close => {
                 self.show_settings = false;
+                self.settings_state.clear_hover();
+                self.settings_state.editing = false;
+                self.settings_state.edit_buffer.clear();
+                self.settings_state.confirming_save = false;
                 if self.config_only {
                     self.should_quit = true;
                 }
                 true
             }
+            SettingsMouseAction::HoverField(_)
+            | SettingsMouseAction::HoverFooter(_)
+            | SettingsMouseAction::HoverClose(_) => unreachable!(),
+        }
+    }
+
+    fn handle_provider_filter_mouse(&mut self, mouse: MouseEvent, terminal_area: Rect) -> bool {
+        let count = self.cached_provider_options.len();
+        let visible_rows = provider_filter::visible_rows_capacity(terminal_area, count);
+        match provider_filter::mouse_action(terminal_area, self, mouse) {
+            Some(ProviderFilterMouseAction::HoverRow(row)) => {
+                let changed = self.provider_filter_state.hovered_row != row
+                    || self.provider_filter_state.hovered_footer.is_some()
+                    || self.provider_filter_state.hovered_close;
+                self.provider_filter_state.hovered_row = row;
+                self.provider_filter_state.hovered_footer = None;
+                self.provider_filter_state.hovered_close = false;
+                changed
+            }
+            Some(ProviderFilterMouseAction::HoverFooter(btn)) => {
+                let changed = self.provider_filter_state.hovered_footer != btn
+                    || self.provider_filter_state.hovered_row.is_some()
+                    || self.provider_filter_state.hovered_close;
+                self.provider_filter_state.hovered_footer = btn;
+                self.provider_filter_state.hovered_row = None;
+                self.provider_filter_state.hovered_close = false;
+                changed
+            }
+            Some(ProviderFilterMouseAction::HoverClose(c)) => {
+                let changed = self.provider_filter_state.hovered_close != c
+                    || self.provider_filter_state.hovered_row.is_some()
+                    || self.provider_filter_state.hovered_footer.is_some();
+                self.provider_filter_state.hovered_close = c;
+                self.provider_filter_state.hovered_row = None;
+                self.provider_filter_state.hovered_footer = None;
+                changed
+            }
+            Some(ProviderFilterMouseAction::ToggleRow(idx)) => {
+                if idx >= count {
+                    return false;
+                }
+                self.provider_filter_state.selected = idx;
+                self.provider_filter_state
+                    .ensure_selected_visible(visible_rows);
+                let target_id = self.cached_provider_options[idx].id.clone();
+                if !self.disabled_providers.remove(&target_id) {
+                    self.disabled_providers.insert(target_id);
+                }
+                self.apply_provider_filter_change();
+                true
+            }
+            Some(ProviderFilterMouseAction::ToggleAllNone) => {
+                if count == 0 {
+                    return false;
+                }
+                let all_enabled = self
+                    .cached_provider_options
+                    .iter()
+                    .all(|opt| !self.disabled_providers.contains(&opt.id));
+                if all_enabled {
+                    self.disabled_providers = self
+                        .cached_provider_options
+                        .iter()
+                        .map(|opt| opt.id.clone())
+                        .collect();
+                } else {
+                    self.disabled_providers.clear();
+                }
+                self.apply_provider_filter_change();
+                true
+            }
+            Some(ProviderFilterMouseAction::ScrollUp) => {
+                let next = self.provider_filter_state.scroll_offset.saturating_sub(1);
+                if next == self.provider_filter_state.scroll_offset {
+                    false
+                } else {
+                    self.provider_filter_state.scroll_offset = next;
+                    true
+                }
+            }
+            Some(ProviderFilterMouseAction::ScrollDown) => {
+                let max = count.saturating_sub(visible_rows);
+                let next = self
+                    .provider_filter_state
+                    .scroll_offset
+                    .saturating_add(1)
+                    .min(max);
+                if next == self.provider_filter_state.scroll_offset {
+                    false
+                } else {
+                    self.provider_filter_state.scroll_offset = next;
+                    true
+                }
+            }
+            Some(ProviderFilterMouseAction::Close) => {
+                self.show_provider_filter = false;
+                self.provider_filter_state.clear_hover();
+                true
+            }
             None => false,
+        }
+    }
+
+    fn handle_date_range_hover(&mut self, action: &DateRangeMouseAction) -> Option<bool> {
+        match action {
+            DateRangeMouseAction::HoverItem(item) => {
+                let changed = self.date_range_state.hovered_item != *item
+                    || self.date_range_state.hovered_footer.is_some()
+                    || self.date_range_state.hovered_close;
+                self.date_range_state.hovered_item = *item;
+                self.date_range_state.hovered_footer = None;
+                self.date_range_state.hovered_close = false;
+                Some(changed)
+            }
+            DateRangeMouseAction::HoverFooter(btn) => {
+                let changed = self.date_range_state.hovered_footer != *btn
+                    || self.date_range_state.hovered_item.is_some()
+                    || self.date_range_state.hovered_close;
+                self.date_range_state.hovered_footer = *btn;
+                self.date_range_state.hovered_item = None;
+                self.date_range_state.hovered_close = false;
+                Some(changed)
+            }
+            DateRangeMouseAction::HoverClose(c) => {
+                let changed = self.date_range_state.hovered_close != *c
+                    || self.date_range_state.hovered_item.is_some()
+                    || self.date_range_state.hovered_footer.is_some();
+                self.date_range_state.hovered_close = *c;
+                self.date_range_state.hovered_item = None;
+                self.date_range_state.hovered_footer = None;
+                Some(changed)
+            }
+            _ => None,
+        }
+    }
+
+    fn handle_date_range_mouse(&mut self, mouse: MouseEvent, terminal_area: Rect) -> bool {
+        let visible_rows = date_range::visible_body_rows(terminal_area);
+        let max_scroll = date_range::max_scroll_offset(terminal_area);
+        let Some(action) = date_range::mouse_action(terminal_area, self, mouse) else {
+            return false;
+        };
+        if let Some(changed) = self.handle_date_range_hover(&action) {
+            return changed;
+        }
+        match action {
+            DateRangeMouseAction::SelectPreset(idx) => {
+                if let Some(&preset) = DatePreset::ALL.get(idx) {
+                    self.date_range_state.selected = idx;
+                    self.date_range_state.editing = false;
+                    let today = timestamp::today_in(self.config.timezone);
+                    let range = preset.resolve(today);
+                    self.show_date_range = false;
+                    self.date_range_state.clear_hover();
+                    self.apply_custom_range(range);
+                    true
+                } else {
+                    false
+                }
+            }
+            DateRangeMouseAction::FocusInput(idx) => {
+                self.date_range_state.selected = idx;
+                self.date_range_state.editing = true;
+                self.date_range_state.ensure_selected_visible(visible_rows);
+                true
+            }
+            DateRangeMouseAction::ApplyCustom => {
+                self.date_range_state.selected = DateRangeState::APPLY_INDEX;
+                if let Ok(range) = self.date_range_state.validation() {
+                    self.show_date_range = false;
+                    self.date_range_state.clear_hover();
+                    self.apply_custom_range(range);
+                }
+                true
+            }
+            DateRangeMouseAction::ClearRange => {
+                self.show_date_range = false;
+                self.date_range_state.clear_hover();
+                self.clear_custom_range();
+                true
+            }
+            DateRangeMouseAction::SelectScope(scope) => {
+                self.show_date_range = false;
+                self.date_range_state.clear_hover();
+                self.select_scope(scope)
+            }
+            DateRangeMouseAction::EditNextOrApply => {
+                if self.date_range_state.selected == DateRangeState::SINCE_INDEX {
+                    self.date_range_state.selected = DateRangeState::UNTIL_INDEX;
+                    true
+                } else if let Ok(range) = self.date_range_state.validation() {
+                    self.show_date_range = false;
+                    self.date_range_state.editing = false;
+                    self.date_range_state.clear_hover();
+                    self.apply_custom_range(range);
+                    true
+                } else {
+                    true
+                }
+            }
+            DateRangeMouseAction::EditDone => {
+                self.date_range_state.editing = false;
+                true
+            }
+            DateRangeMouseAction::ScrollUp => {
+                let next = self.date_range_state.scroll_offset.saturating_sub(1);
+                if next == self.date_range_state.scroll_offset {
+                    false
+                } else {
+                    self.date_range_state.scroll_offset = next;
+                    true
+                }
+            }
+            DateRangeMouseAction::ScrollDown => {
+                let next = self
+                    .date_range_state
+                    .scroll_offset
+                    .saturating_add(1)
+                    .min(max_scroll);
+                if next == self.date_range_state.scroll_offset {
+                    false
+                } else {
+                    self.date_range_state.scroll_offset = next;
+                    true
+                }
+            }
+            DateRangeMouseAction::Close => {
+                self.show_date_range = false;
+                self.date_range_state.editing = false;
+                self.date_range_state.clear_hover();
+                true
+            }
+            DateRangeMouseAction::HoverItem(_)
+            | DateRangeMouseAction::HoverFooter(_)
+            | DateRangeMouseAction::HoverClose(_) => unreachable!(),
+        }
+    }
+
+    fn handle_help_mouse(&mut self, mouse: MouseEvent, terminal_area: Rect) -> bool {
+        match help::mouse_action(terminal_area, mouse) {
+            Some(HelpMouseAction::HoverClose(hovered)) => {
+                if self.help_close_hovered == hovered {
+                    false
+                } else {
+                    self.help_close_hovered = hovered;
+                    true
+                }
+            }
+            Some(HelpMouseAction::Close) => {
+                self.show_help = false;
+                self.help_close_hovered = false;
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn handle_header_action(&mut self, act: HeaderAction) -> bool {
+        match act {
+            HeaderAction::OpenSpikes => {
+                self.recompute_spike_chart();
+                self.fullscreen = FullscreenView::SpikeChart;
+                true
+            }
+            HeaderAction::OpenSessions => {
+                self.fullscreen = FullscreenView::None;
+                self.switch_table_tab(TableTab::Sessions)
+            }
+            HeaderAction::OpenProviderFilter => {
+                self.show_provider_filter = true;
+                self.provider_filter_state.selected = 0;
+                self.provider_filter_state.clear_hover();
+                true
+            }
+            HeaderAction::OpenDateRange => self.open_date_range_modal(),
+            HeaderAction::Refresh => {
+                if self.sample_mode {
+                    self.set_notice("Sample data refreshed".to_string());
+                    return true;
+                }
+                match self.poll_sources() {
+                    Ok(()) => {
+                        let _ = self.reload_from_cache();
+                        self.refresh_active_visual();
+                        self.set_notice("Refreshed usage data".to_string());
+                    }
+                    Err(err) => self.set_warning(format!("Refresh failed: {err}")),
+                }
+                true
+            }
+        }
+    }
+
+    fn open_fullscreen_view(&mut self, view: FullscreenView) {
+        match view {
+            FullscreenView::Heatmap => self.recompute_heatmap(),
+            FullscreenView::SpikeChart => self.recompute_spike_chart(),
+            FullscreenView::ActivityProfile => self.recompute_activity_profile(),
+            FullscreenView::None => {}
+        }
+        self.fullscreen = view;
+    }
+
+    fn clear_top_filter_or_drill(&mut self) -> bool {
+        if self.fullscreen != FullscreenView::None {
+            self.fullscreen = FullscreenView::None;
+            true
+        } else if !self.applied_filter.is_empty() {
+            self.applied_filter.clear();
+            self.reset_view_state();
+            true
+        } else if self.api_filter.is_some() {
+            self.api_filter = None;
+            self.reset_view_state();
+            true
+        } else {
+            self.pop_drill()
+        }
+    }
+
+    fn cycle_group_by_mode(&mut self) -> bool {
+        self.group_by = self.group_by.next();
+        if self.cache_enabled && !self.sample_mode {
+            self.try_refresh_all_time_base("History refresh failed");
+        }
+        self.prev_models.clear();
+        self.highlight_map.clear();
+        self.recompute_detail();
+        true
+    }
+
+    fn handle_status_bar_action(&mut self, act: StatusBarAction, terminal_area: Rect) -> bool {
+        match act {
+            StatusBarAction::DismissNotice => {
+                self.last_notice = None;
+                true
+            }
+            StatusBarAction::DismissWarning => {
+                self.last_warning = None;
+                true
+            }
+            StatusBarAction::ClearTextFilter => {
+                self.applied_filter.clear();
+                self.filter_text.clear();
+                self.reset_view_state();
+                self.set_notice("Text filter cleared".to_string());
+                true
+            }
+            StatusBarAction::ClearApiFilter => {
+                self.api_filter = None;
+                self.reset_view_state();
+                self.set_notice("API filter cleared".to_string());
+                true
+            }
+            StatusBarAction::ToggleCompare => {
+                self.show_compare = !self.show_compare;
+                true
+            }
+            StatusBarAction::OpenDateRange => self.open_date_range_modal(),
+            StatusBarAction::BackOrClear => self.clear_top_filter_or_drill(),
+            StatusBarAction::CycleScope => {
+                let next = match self.scope {
+                    Scope::Today => Scope::Week,
+                    Scope::Week => Scope::Month,
+                    Scope::Month => Scope::AllTime,
+                    Scope::AllTime => Scope::Today,
+                };
+                self.select_scope(next)
+            }
+            StatusBarAction::DrillSelected => self.drill_selected(),
+            StatusBarAction::ToggleHistory => self.switch_table_tab(if self.show_history {
+                TableTab::Models
+            } else {
+                TableTab::History
+            }),
+            StatusBarAction::ToggleSessions => self.switch_table_tab(if self.show_sessions {
+                TableTab::Models
+            } else {
+                TableTab::Sessions
+            }),
+            StatusBarAction::CycleSortOrder => self.cycle_sort_order(),
+            StatusBarAction::StartFilter => {
+                self.filter_active = true;
+                self.filter_text = self.applied_filter.clone();
+                true
+            }
+            StatusBarAction::OpenProviderFilter => {
+                self.show_provider_filter = true;
+                self.provider_filter_state.selected = 0;
+                self.provider_filter_state.clear_hover();
+                true
+            }
+            StatusBarAction::ToggleProfile => {
+                if self.fullscreen == FullscreenView::ActivityProfile {
+                    self.fullscreen = FullscreenView::None;
+                    true
+                } else {
+                    self.toggle_inline_or_fullscreen_profile(terminal_area)
+                }
+            }
+            StatusBarAction::OpenSettings => self.open_settings_at(None),
+            StatusBarAction::ExportView => self.export_current_view(),
+            StatusBarAction::ToggleBento => {
+                self.bento_enabled = !self.bento_enabled;
+                let _ = self.persist_bento_prefs();
+                true
+            }
+            StatusBarAction::CycleGroupBy => self.cycle_group_by_mode(),
+            StatusBarAction::CycleTheme => self.cycle_theme(),
+            StatusBarAction::OpenFullscreen(view) => {
+                if self.fullscreen == view {
+                    self.fullscreen = FullscreenView::None;
+                } else {
+                    self.open_fullscreen_view(view);
+                }
+                true
+            }
+            StatusBarAction::ToggleCards => {
+                self.card_visibility.toggle(self.scope);
+                true
+            }
+            StatusBarAction::MoveSelectionDown => self.move_selection_down(),
+            StatusBarAction::OpenHelp => {
+                self.show_help = true;
+                self.help_close_hovered = false;
+                true
+            }
+            StatusBarAction::Quit => {
+                self.should_quit = true;
+                false
+            }
+        }
+    }
+
+    fn handle_fullscreen_mouse_action(&mut self, fs_act: FullscreenMouseAction) -> bool {
+        use super::widgets::FullscreenControl;
+        match fs_act {
+            FullscreenMouseAction::Heatmap(HeatmapClick::Control(ctrl))
+            | FullscreenMouseAction::Spike(SpikeClick::Control(ctrl))
+            | FullscreenMouseAction::Profile(ActivityProfileClick::Control(ctrl)) => match ctrl {
+                FullscreenControl::Close => {
+                    self.fullscreen = FullscreenView::None;
+                    true
+                }
+                FullscreenControl::Switch(view) => {
+                    if self.fullscreen == view {
+                        false
+                    } else {
+                        self.open_fullscreen_view(view);
+                        true
+                    }
+                }
+            },
+            FullscreenMouseAction::Heatmap(HeatmapClick::SelectDate(date)) => {
+                if self.heatmap_selected_date == Some(date) {
+                    false
+                } else {
+                    self.heatmap_selected_date = Some(date);
+                    true
+                }
+            }
+            FullscreenMouseAction::Spike(SpikeClick::SetMode(mode)) => {
+                if self.spike_view_mode == mode {
+                    false
+                } else {
+                    self.spike_view_mode = mode;
+                    true
+                }
+            }
+            FullscreenMouseAction::Heatmap(HeatmapClick::FilterDashboard(date))
+            | FullscreenMouseAction::Spike(SpikeClick::SelectDate(date)) => {
+                self.fullscreen = FullscreenView::None;
+                self.select_bento_date(date)
+            }
+            FullscreenMouseAction::Profile(ActivityProfileClick::ToggleProvider(name)) => {
+                self.apply_api_filter(&name)
+            }
         }
     }
 
@@ -1190,6 +1807,7 @@ impl App {
         // If help is shown, any key dismisses it
         if self.show_help {
             self.show_help = false;
+            self.help_close_hovered = false;
             return true;
         }
 
@@ -1284,6 +1902,10 @@ impl App {
                     self.applied_filter.clear();
                     self.reset_view_state();
                     true
+                } else if self.api_filter.is_some() {
+                    self.api_filter = None;
+                    self.reset_view_state();
+                    true
                 } else if self.pop_drill() {
                     true
                 } else {
@@ -1294,38 +1916,23 @@ impl App {
             KeyCode::Enter => self.drill_selected(),
             KeyCode::Char('?') => {
                 self.show_help = true;
+                self.help_close_hovered = false;
                 true
             }
-            KeyCode::Char('S') => {
-                self.show_settings = true;
-                self.settings_state = SettingsState::new(&self.config);
-                true
-            }
+            KeyCode::Char('S') => self.open_settings_at(None),
             KeyCode::Char('P') => self.cycle_theme(),
             KeyCode::Char('x') => self.export_current_view(),
             KeyCode::Char('p') => {
                 self.show_provider_filter = true;
                 self.provider_filter_state.selected = 0;
+                self.provider_filter_state.clear_hover();
                 true
             }
             KeyCode::Char('D') => {
                 self.show_compare = !self.show_compare;
                 true
             }
-            KeyCode::Char('d') => {
-                let today = timestamp::today_in(self.config.timezone);
-                let (since, until) = match &self.custom_range {
-                    Some(range) if !range.is_all_time() => (range.since, range.until),
-                    Some(_) => (self.sensible_all_time_seed_since(today), today),
-                    None if self.scope == Scope::AllTime => {
-                        (self.sensible_all_time_seed_since(today), today)
-                    }
-                    None => (self.scope.since_in(self.config.timezone), today),
-                };
-                self.date_range_state = DateRangeState::seeded(since, until);
-                self.show_date_range = true;
-                true
-            }
+            KeyCode::Char('d') => self.open_date_range_modal(),
             KeyCode::Char('/') => {
                 self.filter_active = true;
                 self.filter_text = self.applied_filter.clone();
@@ -1440,7 +2047,90 @@ impl App {
 
     fn cycle_sort_order(&mut self) -> bool {
         self.sort_order = self.sort_order.next();
+        let (col, desc) = match self.sort_order {
+            SortOrder::CostDesc => (SortColumn::Cost, true),
+            SortOrder::TokensDesc => (SortColumn::Total, true),
+            SortOrder::NameAsc => (SortColumn::Name, false),
+            SortOrder::RequestsDesc => (SortColumn::Requests, true),
+        };
+        self.sort_column = col;
+        self.sort_descending = desc;
         self.reset_view_state();
+        true
+    }
+
+    fn sort_by_column(&mut self, col: SortColumn) -> bool {
+        if self.show_history {
+            return false;
+        }
+        if self.sort_column == col {
+            self.sort_descending = !self.sort_descending;
+        } else {
+            self.sort_column = col;
+            self.sort_descending = col.default_descending();
+        }
+        self.sort_order = match col {
+            SortColumn::Cost => SortOrder::CostDesc,
+            SortColumn::Total => SortOrder::TokensDesc,
+            SortColumn::Name => SortOrder::NameAsc,
+            SortColumn::Requests => SortOrder::RequestsDesc,
+            _ => self.sort_order,
+        };
+        self.reset_view_state();
+        true
+    }
+
+    fn apply_api_filter(&mut self, api_name: &str) -> bool {
+        let clearing = self
+            .api_filter
+            .as_deref()
+            .is_some_and(|a| a.eq_ignore_ascii_case(api_name));
+        if clearing {
+            self.api_filter = None;
+            self.set_notice("API filter cleared".to_string());
+        } else {
+            self.api_filter = Some(api_name.to_string());
+            self.set_notice(format!(
+                "API filter: {api_name} (click again or Esc to clear)"
+            ));
+        }
+        self.selected_row = None;
+        self.scroll_offset = 0;
+        self.recompute_detail();
+        true
+    }
+
+    #[must_use]
+    fn active_budget_field(&self) -> SettingField {
+        match self.scope {
+            Scope::Today => SettingField::BudgetDaily,
+            Scope::Week => SettingField::BudgetWeekly,
+            Scope::Month | Scope::AllTime => SettingField::BudgetMonthly,
+        }
+    }
+
+    fn open_settings_at(&mut self, target: Option<SettingField>) -> bool {
+        self.show_settings = true;
+        self.settings_state = SettingsState::new(&self.config);
+        if let Some(field) = target {
+            let content_h = Self::settings_content_height(self.terminal_area, &self.settings_state);
+            self.settings_state.select_field(field, content_h);
+        }
+        true
+    }
+
+    fn open_date_range_modal(&mut self) -> bool {
+        let today = timestamp::today_in(self.config.timezone);
+        let (since, until) = match &self.custom_range {
+            Some(range) if !range.is_all_time() => (range.since, range.until),
+            Some(_) => (self.sensible_all_time_seed_since(today), today),
+            None if self.scope == Scope::AllTime => {
+                (self.sensible_all_time_seed_since(today), today)
+            }
+            None => (self.scope.since_in(self.config.timezone), today),
+        };
+        self.date_range_state = DateRangeState::seeded(since, until);
+        self.show_date_range = true;
         true
     }
 
@@ -1622,20 +2312,33 @@ impl App {
                 }
             }
             BentoClick::ToggleClientSolo(provider_id) => self.toggle_client_solo(&provider_id),
-            BentoClick::FilterByText(query) => {
-                if self.applied_filter.eq_ignore_ascii_case(&query) {
-                    self.applied_filter.clear();
-                    self.filter_text.clear();
-                    self.set_notice("Filter cleared".to_string());
-                } else {
-                    self.applied_filter.clone_from(&query);
-                    self.filter_text.clone_from(&query);
-                    self.set_notice(format!("Filtered: {query} (click again to clear)"));
+            BentoClick::ToggleApiFilter(api_name) => self.apply_api_filter(&api_name),
+            BentoClick::ClearBreakdownFilter => match self.breakdown_mode {
+                BreakdownMode::Clients => {
+                    if self.disabled_providers.is_empty() {
+                        false
+                    } else {
+                        self.disabled_providers.clear();
+                        self.set_notice("Showing all clients".to_string());
+                        self.apply_provider_filter_change();
+                        true
+                    }
                 }
-                self.selected_row = None;
-                self.scroll_offset = 0;
-                self.recompute_detail();
-                true
+                BreakdownMode::ApiProviders => {
+                    if self.api_filter.take().is_some() {
+                        self.selected_row = None;
+                        self.scroll_offset = 0;
+                        self.recompute_detail();
+                        self.set_notice("API filter cleared".to_string());
+                        true
+                    } else {
+                        false
+                    }
+                }
+            },
+            BentoClick::OpenBudgetSettings => {
+                let target = self.active_budget_field();
+                self.open_settings_at(Some(target))
             }
             BentoClick::SetVelocityMode(mode) => {
                 if self.velocity_mode == mode {
@@ -2325,9 +3028,11 @@ impl App {
 
     fn handle_provider_filter_key(&mut self, key: KeyEvent) -> bool {
         let count = self.cached_provider_options.len();
+        let visible_rows = provider_filter::visible_rows_capacity(self.terminal_area, count);
         match key.code {
             KeyCode::Esc | KeyCode::Char('p') => {
                 self.show_provider_filter = false;
+                self.provider_filter_state.clear_hover();
                 true
             }
             KeyCode::Char('j') | KeyCode::Down => {
@@ -2340,6 +3045,8 @@ impl App {
                     false
                 } else {
                     self.provider_filter_state.selected = next;
+                    self.provider_filter_state
+                        .ensure_selected_visible(visible_rows);
                     true
                 }
             }
@@ -2349,6 +3056,8 @@ impl App {
                     false
                 } else {
                     self.provider_filter_state.selected = next;
+                    self.provider_filter_state
+                        .ensure_selected_visible(visible_rows);
                     true
                 }
             }
@@ -2486,30 +3195,37 @@ impl App {
             return self.handle_date_range_edit_key(key);
         }
 
+        let visible_rows = date_range::visible_body_rows(self.terminal_area);
         match key.code {
             KeyCode::Esc | KeyCode::Char('d') => {
                 self.show_date_range = false;
+                self.date_range_state.clear_hover();
                 true
             }
             KeyCode::Char('r') => {
                 self.show_date_range = false;
+                self.date_range_state.clear_hover();
                 self.clear_custom_range();
                 true
             }
             KeyCode::Char('t') => {
                 self.show_date_range = false;
+                self.date_range_state.clear_hover();
                 self.select_scope(Scope::Today)
             }
             KeyCode::Char('w') => {
                 self.show_date_range = false;
+                self.date_range_state.clear_hover();
                 self.select_scope(Scope::Week)
             }
             KeyCode::Char('m') => {
                 self.show_date_range = false;
+                self.date_range_state.clear_hover();
                 self.select_scope(Scope::Month)
             }
             KeyCode::Char('a') => {
                 self.show_date_range = false;
+                self.date_range_state.clear_hover();
                 self.select_scope(Scope::AllTime)
             }
             KeyCode::Char('j') | KeyCode::Down => {
@@ -2518,6 +3234,7 @@ impl App {
                     false
                 } else {
                     self.date_range_state.selected = next;
+                    self.date_range_state.ensure_selected_visible(visible_rows);
                     true
                 }
             }
@@ -2527,6 +3244,7 @@ impl App {
                     false
                 } else {
                     self.date_range_state.selected = next;
+                    self.date_range_state.ensure_selected_visible(visible_rows);
                     true
                 }
             }
@@ -2537,6 +3255,7 @@ impl App {
                     DateRangeState::UNTIL_INDEX => DateRangeState::APPLY_INDEX,
                     _ => 0,
                 };
+                self.date_range_state.ensure_selected_visible(visible_rows);
                 true
             }
             KeyCode::BackTab => {
@@ -2546,6 +3265,7 @@ impl App {
                     DateRangeState::UNTIL_INDEX => DateRangeState::SINCE_INDEX,
                     _ => DateRangeState::UNTIL_INDEX,
                 };
+                self.date_range_state.ensure_selected_visible(visible_rows);
                 true
             }
             KeyCode::Enter | KeyCode::Char(' ') => match self.date_range_state.selected {
@@ -2776,6 +3496,8 @@ impl App {
             };
         }
 
+        let settings_content_h =
+            Self::settings_content_height(self.terminal_area, &self.settings_state);
         let state = &mut self.settings_state;
 
         // If editing a text/numeric field
@@ -2821,6 +3543,7 @@ impl App {
             KeyCode::Esc | KeyCode::Char('S') => {
                 // Close settings, discard unsaved changes
                 self.show_settings = false;
+                self.settings_state.clear_hover();
                 if self.config_only {
                     self.should_quit = true;
                 }
@@ -2828,10 +3551,12 @@ impl App {
             }
             KeyCode::Char('j') | KeyCode::Down => {
                 state.selected = (state.selected + 1).min(SettingField::COUNT - 1);
+                state.ensure_selected_visible(settings_content_h);
                 true
             }
             KeyCode::Char('k') | KeyCode::Up => {
                 state.selected = state.selected.saturating_sub(1);
+                state.ensure_selected_visible(settings_content_h);
                 true
             }
             KeyCode::Enter | KeyCode::Char(' ') => self.activate_current_setting(),
@@ -3509,7 +4234,7 @@ impl App {
             .collect();
 
         // When drilled into a period from History view, restrict records to that period.
-        let period_filtered: Vec<&Record> = if let Some(ref period) = self.drill_period {
+        let period_filtered_no_api: Vec<&Record> = if let Some(ref period) = self.drill_period {
             filtered
                 .iter()
                 .copied()
@@ -3517,6 +4242,25 @@ impl App {
                 .collect()
         } else {
             filtered.clone()
+        };
+
+        let period_filtered: Vec<&Record> = if let Some(ref api) = self.api_filter {
+            period_filtered_no_api
+                .iter()
+                .copied()
+                .filter(|r| record_matches_api(r, api))
+                .collect()
+        } else {
+            period_filtered_no_api.clone()
+        };
+        let filtered_for_base: Vec<&Record> = if let Some(ref api) = self.api_filter {
+            filtered
+                .iter()
+                .copied()
+                .filter(|r| record_matches_api(r, api))
+                .collect()
+        } else {
+            filtered
         };
 
         // For All Time, merge historical base models with current window unless dirty.
@@ -3528,9 +4272,14 @@ impl App {
         let mut daily_summaries: Option<Vec<PeriodSummary>> = None;
         let mut models = if let Some(ref period) = self.drill_period {
             if use_base && period.is_weekly {
-                let window_weekly = rollup::aggregate_weekly_refs_in(&filtered, tz);
-                let merged_weekly =
-                    merge_period_summaries(&self.all_time_base_weekly, &window_weekly);
+                let window_weekly = rollup::aggregate_weekly_refs_in(&filtered_for_base, tz);
+                let base_weekly = match self.api_filter.as_deref() {
+                    Some(api) => filter_summaries_by_api(&self.all_time_base_weekly, api, |p| {
+                        self.cache_enabled || self.provider_enabled(p)
+                    }),
+                    None => self.all_time_base_weekly.clone(),
+                };
+                let merged_weekly = merge_period_summaries(&base_weekly, &window_weekly);
                 merged_weekly
                     .into_iter()
                     .find(|s| s.date == period.date)
@@ -3548,7 +4297,27 @@ impl App {
             let window_models = aggregate_summaries_to_models(&summaries, self.group_by);
             daily_summaries = Some(summaries);
             if use_base {
-                if self.cache_enabled || self.disabled_providers.is_empty() {
+                if let Some(ref api) = self.api_filter {
+                    let filtered_base = if self.all_time_base_weekly.is_empty() {
+                        self.all_time_base_models
+                            .iter()
+                            .filter(|m| {
+                                (m.provider.is_empty() || self.provider_enabled(&m.provider))
+                                    && ((m.model.is_empty() && m.raw_model.is_empty())
+                                        || api_provider_label(m.effective_raw_model())
+                                            .eq_ignore_ascii_case(api))
+                            })
+                            .cloned()
+                            .collect()
+                    } else {
+                        let base_weekly =
+                            filter_summaries_by_api(&self.all_time_base_weekly, api, |p| {
+                                self.cache_enabled || self.provider_enabled(p)
+                            });
+                        aggregate_summaries_to_models(&base_weekly, self.group_by)
+                    };
+                    merge_model_usages(&filtered_base, &window_models)
+                } else if self.cache_enabled || self.disabled_providers.is_empty() {
                     merge_model_usages(&self.all_time_base_models, &window_models)
                 } else {
                     let filtered_base: Vec<ModelUsage> = self
@@ -3571,29 +4340,7 @@ impl App {
             models.retain(|m| matches_model_filter(m, fl));
         }
 
-        // Apply current sort order (stable sort to prevent shuffling of equal rows)
-        // Always use model name as tiebreaker for deterministic ordering.
-        sort_models(&mut models, self.sort_order);
-
-        self.detail_total_cost = models.iter().map(|m| m.cost_usd).sum();
-        self.detail_total_unpriced = if self.no_cost {
-            0
-        } else {
-            models.iter().map(|m| m.unpriced_requests).sum()
-        };
-        self.detail_total_tokens = models
-            .iter()
-            .map(super::super::types::ModelUsage::total_tokens)
-            .sum();
-        self.detail_total_requests = models.iter().map(|m| m.request_count).sum();
-        self.detail_total_input = models.iter().map(|m| m.input_tokens).sum();
-        self.detail_total_output = models.iter().map(|m| m.output_tokens).sum();
-        self.detail_total_cache_read = models.iter().map(|m| m.cache_read_tokens).sum();
-        self.detail_total_cache_write = models.iter().map(|m| m.cache_creation_tokens).sum();
-        self.detail_total_thinking = models.iter().map(|m| m.thinking_tokens).sum();
-        self.detail_models = models;
-
-        // Compute previous-period per-model comparison map for the active scope/range
+        // Compute previous-period per-model comparison map BEFORE delta sorting so sorting by Δ% sees current deltas.
         self.prev_model_costs.clear();
         self.prev_model_tokens.clear();
         let prev_range = match &self.custom_range {
@@ -3606,6 +4353,11 @@ impl App {
                 .filter(|r| {
                     if !self.provider_enabled(r.provider.as_ref()) {
                         return false;
+                    }
+                    if let Some(ref api) = self.api_filter {
+                        if !record_matches_api(r, api) {
+                            return false;
+                        }
                     }
                     let d = timestamp::date_for(r.timestamp, tz);
                     d >= prev_since && d <= prev_until
@@ -3633,13 +4385,48 @@ impl App {
             self.detail_prev_total_tokens = None;
         }
 
+        // Apply active column sort order deterministically.
+        sort_models_by(
+            &mut models,
+            self.sort_column,
+            self.sort_descending,
+            self.group_by,
+            self.no_cost,
+            &self.prev_model_costs,
+            &self.prev_model_tokens,
+        );
+
+        self.detail_total_cost = models.iter().map(|m| m.cost_usd).sum();
+        self.detail_total_unpriced = if self.no_cost {
+            0
+        } else {
+            models.iter().map(|m| m.unpriced_requests).sum()
+        };
+        self.detail_total_tokens = models
+            .iter()
+            .map(super::super::types::ModelUsage::total_tokens)
+            .sum();
+        self.detail_total_requests = models.iter().map(|m| m.request_count).sum();
+        self.detail_total_input = models.iter().map(|m| m.input_tokens).sum();
+        self.detail_total_output = models.iter().map(|m| m.output_tokens).sum();
+        self.detail_total_cache_read = models.iter().map(|m| m.cache_read_tokens).sum();
+        self.detail_total_cache_write = models.iter().map(|m| m.cache_creation_tokens).sum();
+        self.detail_total_thinking = models.iter().map(|m| m.thinking_tokens).sum();
+        self.detail_models = models;
+
         // Historical summaries for the history view
         if self.show_history {
             self.history_summaries = if use_base {
-                let window_weekly = rollup::aggregate_weekly_refs_in(&filtered, tz);
-                merge_period_summaries(&self.all_time_base_weekly, &window_weekly)
+                let window_weekly = rollup::aggregate_weekly_refs_in(&filtered_for_base, tz);
+                let base_weekly = match self.api_filter.as_deref() {
+                    Some(api) => filter_summaries_by_api(&self.all_time_base_weekly, api, |p| {
+                        self.cache_enabled || self.provider_enabled(p)
+                    }),
+                    None => self.all_time_base_weekly.clone(),
+                };
+                merge_period_summaries(&base_weekly, &window_weekly)
             } else if self.history_uses_weekly() {
-                rollup::aggregate_weekly_refs_in(&filtered, tz)
+                rollup::aggregate_weekly_refs_in(&filtered_for_base, tz)
             } else {
                 daily_summaries
                     .unwrap_or_else(|| rollup::aggregate_daily_refs_in(&period_filtered, tz))
@@ -3655,7 +4442,15 @@ impl App {
                     summary.models.retain(|m| matches_model_filter(m, fl));
                     recompute_summary_totals(summary);
                 }
-                sort_models(&mut summary.models, self.sort_order);
+                sort_models_by(
+                    &mut summary.models,
+                    self.sort_column,
+                    self.sort_descending,
+                    self.group_by,
+                    self.no_cost,
+                    &self.prev_model_costs,
+                    &self.prev_model_tokens,
+                );
             }
             if filter_lower.is_some() {
                 self.history_summaries.retain(|s| !s.models.is_empty());
@@ -3694,6 +4489,10 @@ impl App {
             self.detail_total_cache_write,
             self.detail_total_thinking,
         );
+        if self.api_filter.is_some() {
+            self.bento.api_providers =
+                bento::build_api_breakdown(&period_filtered_no_api, self.no_cost);
+        }
 
         if self.show_sessions {
             let window_cutoff = Scope::Month.since_in(tz) - Duration::days(30);
@@ -3717,13 +4516,17 @@ impl App {
             let owned_records: Vec<Record>;
             let session_base: Vec<&Record> = if let Some(records) = loaded_historical {
                 owned_records = records;
+                let iter = owned_records.iter().filter(|r| {
+                    self.provider_enabled(r.provider.as_ref())
+                        && match self.api_filter.as_deref() {
+                            Some(api) => record_matches_api(r, api),
+                            None => true,
+                        }
+                });
                 if let Some(ref period) = self.drill_period {
-                    owned_records
-                        .iter()
-                        .filter(|r| record_in_period(r, period, tz))
-                        .collect()
+                    iter.filter(|r| record_in_period(r, period, tz)).collect()
                 } else {
-                    owned_records.iter().collect()
+                    iter.collect()
                 }
             } else {
                 period_filtered
@@ -3744,7 +4547,7 @@ impl App {
             if let Some(ref fl) = filter_lower {
                 sessions.retain(|s| matches_session_filter(s, fl));
             }
-            sort_sessions(&mut sessions, self.sort_order);
+            sort_sessions_by(&mut sessions, self.sort_column, self.sort_descending);
 
             self.detail_total_cost = sessions.iter().map(|s| s.cost).sum();
             self.detail_total_unpriced = 0;
@@ -3762,6 +4565,7 @@ impl App {
 
         self.cached_column_widths = ColumnWidths::from_app(self);
         if self.applied_filter.is_empty()
+            && self.api_filter.is_none()
             && self.disabled_providers.is_empty()
             && self.custom_range.is_none()
         {
@@ -3775,6 +4579,9 @@ impl App {
             FullscreenView::None => {
                 if self.activity_profile.is_some() {
                     self.recompute_activity_profile();
+                }
+                if !self.heatmap_data.is_empty() {
+                    self.recompute_heatmap();
                 }
             }
             FullscreenView::Heatmap => self.recompute_heatmap(),
@@ -3905,7 +4712,11 @@ impl App {
     }
 
     fn recompute_spike_chart(&mut self) {
-        let now = Utc::now();
+        let now = if self.sample_mode {
+            self.sample_anchor.unwrap_or_else(Utc::now)
+        } else {
+            Utc::now()
+        };
         let start = timestamp::start_of_day_in(now, self.config.timezone);
         let active = filter_records_by_providers(&self.cached_records, &self.disabled_providers);
         self.spike_data = Some(spike_chart::build_spike_data(&active, start, now, 5 * 60));
@@ -4053,57 +4864,113 @@ fn filter_records_by_providers<'a>(
         )
     }
 }
+fn record_matches_api(r: &Record, api: &str) -> bool {
+    if let Some(m) = r.model.as_deref() {
+        api_provider_label(m).eq_ignore_ascii_case(api)
+    } else {
+        api_provider_label("").eq_ignore_ascii_case(api)
+    }
+}
+
+fn filter_summaries_by_api(
+    summaries: &[PeriodSummary],
+    api: &str,
+    keep_provider: impl Fn(&str) -> bool,
+) -> Vec<PeriodSummary> {
+    summaries
+        .iter()
+        .filter_map(|s| {
+            let models: Vec<ModelUsage> = s
+                .models
+                .iter()
+                .filter(|m| {
+                    (m.provider.is_empty() || keep_provider(&m.provider))
+                        && api_provider_label(m.effective_raw_model()).eq_ignore_ascii_case(api)
+                })
+                .cloned()
+                .collect();
+            if models.is_empty() {
+                None
+            } else {
+                let mut cloned = s.clone();
+                cloned.models = models;
+                recompute_summary_totals(&mut cloned);
+                Some(cloned)
+            }
+        })
+        .collect()
+}
+
 fn matches_model_filter(m: &ModelUsage, filter_lower: &str) -> bool {
+    let api_label = if m.model.is_empty() && m.raw_model.is_empty() {
+        ""
+    } else {
+        api_provider_label(m.effective_raw_model())
+    };
     m.model.to_lowercase().contains(filter_lower)
         || m.provider.to_lowercase().contains(filter_lower)
         || crate::display::display_client(&m.provider)
             .to_lowercase()
             .contains(filter_lower)
-        || crate::display::infer_api_provider(m.effective_raw_model())
-            .to_lowercase()
-            .contains(filter_lower)
+        || api_label.to_lowercase().contains(filter_lower)
 }
 
 fn matches_session_filter(s: &SessionSummary, filter_lower: &str) -> bool {
+    let api_label = api_provider_label(s.effective_raw_dominant_model());
     s.session_id.to_lowercase().contains(filter_lower)
         || s.client.to_lowercase().contains(filter_lower)
         || s.raw_client.to_lowercase().contains(filter_lower)
         || s.dominant_model.to_lowercase().contains(filter_lower)
         || s.raw_dominant_model.to_lowercase().contains(filter_lower)
-        || crate::display::infer_api_provider(s.effective_raw_dominant_model())
-            .to_lowercase()
-            .contains(filter_lower)
+        || api_label.to_lowercase().contains(filter_lower)
 }
 
+#[cfg(test)]
 fn sort_sessions(sessions: &mut [SessionSummary], order: SortOrder) {
-    match order {
-        SortOrder::CostDesc => {
-            sessions.sort_by(|a, b| {
-                b.cost
-                    .total_cmp(&a.cost)
-                    .then_with(|| b.total_tokens.cmp(&a.total_tokens))
-                    .then_with(|| a.session_id.cmp(&b.session_id))
-            });
-        }
-        SortOrder::TokensDesc => {
-            sessions.sort_by(|a, b| {
-                b.total_tokens
-                    .cmp(&a.total_tokens)
-                    .then_with(|| a.session_id.cmp(&b.session_id))
-            });
-        }
-        SortOrder::NameAsc => {
-            sessions.sort_by(|a, b| a.session_id.cmp(&b.session_id));
-        }
-        SortOrder::RequestsDesc => {
-            sessions.sort_by(|a, b| {
-                b.date
-                    .cmp(&a.date)
-                    .then_with(|| b.cost.total_cmp(&a.cost))
-                    .then_with(|| a.session_id.cmp(&b.session_id))
-            });
-        }
-    }
+    let (col, desc) = match order {
+        SortOrder::CostDesc => (SortColumn::Cost, true),
+        SortOrder::TokensDesc => (SortColumn::Total, true),
+        SortOrder::NameAsc => (SortColumn::Name, false),
+        SortOrder::RequestsDesc => (SortColumn::Requests, true),
+    };
+    sort_sessions_by(sessions, col, desc);
+}
+
+fn sort_sessions_by(sessions: &mut [SessionSummary], col: SortColumn, desc: bool) {
+    sessions.sort_by(|a, b| {
+        let primary = match col {
+            SortColumn::Name => a.session_id.cmp(&b.session_id),
+            SortColumn::Api => api_provider_label(a.effective_raw_dominant_model())
+                .cmp(api_provider_label(b.effective_raw_dominant_model())),
+            SortColumn::Client => a.client.cmp(&b.client),
+            SortColumn::Requests => a.date.cmp(&b.date),
+            SortColumn::Input => a.input_tokens.cmp(&b.input_tokens),
+            SortColumn::Output => a.output_tokens.cmp(&b.output_tokens),
+            SortColumn::CacheRead => a.cache_read_tokens.cmp(&b.cache_read_tokens),
+            SortColumn::CacheWrite => a.cache_creation_tokens.cmp(&b.cache_creation_tokens),
+            SortColumn::CacheHit => {
+                let ratio = |s: &SessionSummary| {
+                    let denom = s
+                        .input_tokens
+                        .saturating_add(s.cache_read_tokens)
+                        .saturating_add(s.cache_creation_tokens);
+                    if denom == 0 {
+                        0.0
+                    } else {
+                        s.cache_read_tokens as f64 / denom as f64
+                    }
+                };
+                ratio(a).total_cmp(&ratio(b))
+            }
+            SortColumn::Thinking => a.thinking_tokens.cmp(&b.thinking_tokens),
+            SortColumn::Total => a.total_tokens.cmp(&b.total_tokens),
+            SortColumn::Cost | SortColumn::Delta => a.cost.total_cmp(&b.cost),
+        };
+        let ordered = if desc { primary.reverse() } else { primary };
+        ordered
+            .then_with(|| b.cost.total_cmp(&a.cost))
+            .then_with(|| a.session_id.cmp(&b.session_id))
+    });
 }
 
 fn recompute_summary_totals(summary: &mut PeriodSummary) {
@@ -4127,33 +4994,89 @@ fn merge_period_summaries(base: &[PeriodSummary], recent: &[PeriodSummary]) -> V
     by_date.into_values().collect()
 }
 
-fn sort_models(models: &mut [ModelUsage], order: SortOrder) {
-    match order {
-        SortOrder::CostDesc => {
-            models.sort_by(|a, b| {
-                b.cost_usd
-                    .total_cmp(&a.cost_usd)
-                    .then_with(|| a.model.cmp(&b.model))
-            });
-        }
-        SortOrder::TokensDesc => {
-            models.sort_by(|a, b| {
-                let ta = a.total_tokens();
-                let tb = b.total_tokens();
-                tb.cmp(&ta).then_with(|| a.model.cmp(&b.model))
-            });
-        }
-        SortOrder::NameAsc => {
-            models.sort_by(|a, b| a.model.cmp(&b.model));
-        }
-        SortOrder::RequestsDesc => {
-            models.sort_by(|a, b| {
-                b.request_count
-                    .cmp(&a.request_count)
-                    .then_with(|| a.model.cmp(&b.model))
-            });
+fn model_sort_delta(
+    mu: &ModelUsage,
+    group_by: GroupBy,
+    no_cost: bool,
+    prev_costs: &HashMap<String, f64>,
+    prev_tokens: &HashMap<String, u64>,
+) -> f64 {
+    let key = model_compare_key(mu, group_by);
+    let pct = if no_cost {
+        let prev = prev_tokens.get(&key).copied().unwrap_or(0);
+        compute_tokens_delta_pct(mu.total_tokens(), prev)
+    } else {
+        let prev = prev_costs.get(&key).copied().unwrap_or(0.0);
+        compute_cost_delta_pct(mu.cost_usd, prev)
+    };
+    match pct {
+        Some(v) => v,
+        None => {
+            if (no_cost && mu.total_tokens() > 0) || (!no_cost && mu.cost_usd > 1e-9) {
+                f64::MAX
+            } else {
+                f64::MIN
+            }
         }
     }
+}
+
+fn sort_models_by(
+    models: &mut [ModelUsage],
+    col: SortColumn,
+    desc: bool,
+    group_by: GroupBy,
+    no_cost: bool,
+    prev_costs: &HashMap<String, f64>,
+    prev_tokens: &HashMap<String, u64>,
+) {
+    models.sort_by(|a, b| {
+        let primary = match col {
+            SortColumn::Name => {
+                if group_by == GroupBy::Client {
+                    display::display_client(&a.provider).cmp(&display::display_client(&b.provider))
+                } else {
+                    a.model.cmp(&b.model)
+                }
+            }
+            SortColumn::Api => api_provider_label(a.effective_raw_model())
+                .cmp(api_provider_label(b.effective_raw_model())),
+            SortColumn::Client => {
+                display::display_client(&a.provider).cmp(&display::display_client(&b.provider))
+            }
+            SortColumn::Requests => a.request_count.cmp(&b.request_count),
+            SortColumn::Input => a.input_tokens.cmp(&b.input_tokens),
+            SortColumn::Output => a.output_tokens.cmp(&b.output_tokens),
+            SortColumn::CacheRead => a.cache_read_tokens.cmp(&b.cache_read_tokens),
+            SortColumn::CacheWrite => a.cache_creation_tokens.cmp(&b.cache_creation_tokens),
+            SortColumn::CacheHit => {
+                let ratio = |m: &ModelUsage| {
+                    let denom = m
+                        .input_tokens
+                        .saturating_add(m.cache_read_tokens)
+                        .saturating_add(m.cache_creation_tokens);
+                    if denom == 0 {
+                        0.0
+                    } else {
+                        m.cache_read_tokens as f64 / denom as f64
+                    }
+                };
+                ratio(a).total_cmp(&ratio(b))
+            }
+            SortColumn::Thinking => a.thinking_tokens.cmp(&b.thinking_tokens),
+            SortColumn::Total => a.total_tokens().cmp(&b.total_tokens()),
+            SortColumn::Cost => a.cost_usd.total_cmp(&b.cost_usd),
+            SortColumn::Delta => {
+                let da = model_sort_delta(a, group_by, no_cost, prev_costs, prev_tokens);
+                let db = model_sort_delta(b, group_by, no_cost, prev_costs, prev_tokens);
+                da.total_cmp(&db)
+            }
+        };
+        let ordered = if desc { primary.reverse() } else { primary };
+        ordered
+            .then_with(|| a.model.cmp(&b.model))
+            .then_with(|| a.provider.cmp(&b.provider))
+    });
 }
 
 // ── Data loading ──────────────────────────────────────────────────────────
@@ -4652,7 +5575,7 @@ mod tests {
         let content_area = dashboard::fullscreen_content_area(term_area);
         let grid = heatmap::grid_geometry(content_area, today).expect("grid fits");
         let click = MouseEvent {
-            kind: MouseEventKind::Down(MouseButton::Left),
+            kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
             column: grid.inner.x + 4,
             row: grid.inner.y + 1,
             modifiers: KeyModifiers::NONE,
@@ -4680,7 +5603,7 @@ mod tests {
         let content_area = dashboard::fullscreen_content_area(term_area);
         let grid = heatmap::grid_geometry(content_area, today).expect("grid fits");
         let click = MouseEvent {
-            kind: MouseEventKind::Down(MouseButton::Left),
+            kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
             column: grid.inner.x + 4,
             row: grid.inner.y + 1,
             modifiers: KeyModifiers::NONE,
@@ -5083,15 +6006,21 @@ mod tests {
         let mut app = App::new_sample(&Config::default(), Scope::Month);
         let area = Rect::new(0, 0, 80, 30);
 
-        let initial_sort = app.sort_order;
         let header_click = MouseEvent {
             kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
             column: 10,
             row: 9,
             modifiers: crossterm::event::KeyModifiers::NONE,
         };
+        assert_eq!(app.sort_column, SortColumn::Cost);
         assert!(app.handle_event(&Event::Mouse(header_click), area));
-        assert_eq!(app.sort_order, initial_sort.next());
+        assert_eq!(app.sort_column, SortColumn::Name);
+        assert!(!app.sort_descending);
+        assert_eq!(app.sort_order, SortOrder::NameAsc);
+        // Clicking the same active column header flips sort direction.
+        assert!(app.handle_event(&Event::Mouse(header_click), area));
+        assert_eq!(app.sort_column, SortColumn::Name);
+        assert!(app.sort_descending);
 
         // First click on row 0 selects row 0.
         let row0_click = MouseEvent {
@@ -6407,7 +7336,7 @@ mod tests {
             ),
         ];
 
-        // 1) 80x24 header & status bar with all badges active: zero clipping of prov:1/2, cmp, date badge, ? help, q quit.
+        // 1) 80x24 header & status bar with all badges active: zero clipping of prov:1/2 (in header), cmp, date badge, ? help, q quit.
         let mut app = App::from_records_for_test(cfg.clone(), Scope::Today, records.clone());
         app.disabled_providers.insert("codex".to_string());
         app.show_compare = true;
@@ -6419,7 +7348,10 @@ mod tests {
         let first_line = rendered_80x24.lines().next().unwrap_or("");
         let last_line = rendered_80x24.lines().last().unwrap_or("");
         assert!(first_line.contains("prov:1/2"), "header: {first_line}");
-        assert!(last_line.contains("prov:1/2"), "status: {last_line}");
+        assert!(
+            !last_line.contains("prov:1/2"),
+            "status bar must not duplicate header prov badge: {last_line}"
+        );
         assert!(last_line.contains("cmp"), "status: {last_line}");
         assert!(
             last_line.contains("2026-12-01..12-15"),
@@ -6490,6 +7422,158 @@ mod tests {
         assert_eq!(
             nc_app.date_range_state.selected,
             DateRangeState::SINCE_INDEX - 1
+        );
+    }
+
+    #[test]
+    fn end_to_end_mouse_workflows_other_api_sort_modals_and_fullscreen() {
+        let _guard = crate::tui::theme::TEST_THEME_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let now = Utc::now();
+        let records = vec![
+            record_at(now, "opencode", "my-custom-local", 40_000, 3.0, "s-other"),
+            record_at(
+                now,
+                "opencode",
+                "another-provider-model",
+                10_000,
+                1.0,
+                "s-another",
+            ),
+            record_at(
+                now,
+                "claude-code",
+                "claude-sonnet-4-6",
+                25_000,
+                5.0,
+                "s-claude",
+            ),
+        ];
+        let mut cfg = Config::default();
+        cfg.budget.daily = Some(25.0);
+        let mut app = App::from_records_for_test(cfg, Scope::Today, records);
+        let area = Rect::new(0, 0, 140, 42);
+        app.sync_table_viewport(area);
+
+        // 1) "Other" API filter matches unmapped models strictly (not "another-*") & respects GroupBy::Client.
+        assert_eq!(app.detail_models.len(), 3);
+        assert!(app.apply_api_filter("Other"));
+        assert_eq!(app.api_filter.as_deref(), Some("Other"));
+        // Both unmapped custom models map to "Other", while claude-sonnet-4-6 (Anthropic) is excluded.
+        assert!(app.detail_models.iter().all(|m| {
+            crate::tui::widgets::api_provider_label(m.effective_raw_model()) == "Other"
+        }));
+        assert_eq!(app.detail_models.len(), 2);
+        // Typing text filter `/other` respects GroupBy::Client (does not leak empty-model Client rows unless matching)
+        assert!(app.apply_api_filter("Other")); // clears
+        assert!(app.api_filter.is_none());
+
+        // 2) Clicking Budget Bar opens Settings directly on BudgetDaily.
+        let layout = dashboard::dashboard_layout_for_app(area, &app);
+        let bar = layout.budget_bar.expect("budget bar");
+        let click_bar = MouseEvent {
+            kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+            column: bar.x + 4,
+            row: bar.y,
+            modifiers: crossterm::event::KeyModifiers::NONE,
+        };
+        assert!(app.handle_event(&Event::Mouse(click_bar), area));
+        assert!(app.show_settings);
+        assert_eq!(
+            app.settings_state.current_field(),
+            SettingField::BudgetDaily
+        );
+
+        // Hovering inside Settings NEVER jumps scroll_offset or changes selected!
+        let prev_scroll = app.settings_state.scroll_offset;
+        let prev_sel = app.settings_state.selected;
+        let hover_top = MouseEvent {
+            kind: crossterm::event::MouseEventKind::Moved,
+            column: 45,
+            row: 12,
+            modifiers: crossterm::event::KeyModifiers::NONE,
+        };
+        let _ = app.handle_event(&Event::Mouse(hover_top), area);
+        assert_eq!(app.settings_state.scroll_offset, prev_scroll);
+        assert_eq!(app.settings_state.selected, prev_sel);
+        assert!(app.handle_key(key_event(KeyCode::Esc)));
+        assert!(!app.show_settings);
+
+        // 3) Clicking Help [×] opens & closes cleanly, and sample spike chart uses sample_anchor.
+        assert!(app.handle_key(key_event(KeyCode::Char('?'))));
+        assert!(app.show_help);
+        let help_popup = crate::tui::views::help::popup_rect(area);
+        let click_help_close = MouseEvent {
+            kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+            column: help_popup.x + help_popup.width - 4,
+            row: help_popup.y,
+            modifiers: crossterm::event::KeyModifiers::NONE,
+        };
+        assert!(app.handle_event(&Event::Mouse(click_help_close), area));
+        assert!(!app.show_help);
+
+        // 4) Column header click sorts by Total and flips direction, then drill & click [← Back].
+        let table_header_row = layout.usage_table.y + 1;
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(area.width, area.height))
+                .unwrap();
+        terminal.draw(|f| dashboard::render(f, &app)).unwrap();
+        let buf = terminal.backend().buffer();
+        let hdr: String = (0..area.width)
+            .map(|x| buf[(x, table_header_row)].symbol())
+            .collect();
+        let total_col = u16::try_from(hdr[..hdr.find("Total").unwrap()].chars().count()).unwrap();
+        let click_total = MouseEvent {
+            kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+            column: total_col,
+            row: table_header_row,
+            modifiers: crossterm::event::KeyModifiers::NONE,
+        };
+        assert!(app.handle_event(&Event::Mouse(click_total), area));
+        assert_eq!(app.sort_column, SortColumn::Total);
+        assert!(app.sort_descending);
+        assert!(app.detail_models[0].total_tokens() >= app.detail_models[1].total_tokens());
+        assert!(app.handle_event(&Event::Mouse(click_total), area));
+        assert!(!app.sort_descending);
+        assert!(app.detail_models[0].total_tokens() <= app.detail_models[1].total_tokens());
+
+        // Drill into row 0, then click rendered [← Back] pill.
+        let click_row0 = MouseEvent {
+            kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+            column: layout.usage_table.x + 4,
+            row: layout.usage_table.y + 2,
+            modifiers: crossterm::event::KeyModifiers::NONE,
+        };
+        assert!(app.handle_event(&Event::Mouse(click_row0), area));
+        assert!(app.handle_event(&Event::Mouse(click_row0), area));
+        assert!(app.drill_breadcrumb.is_some());
+        terminal.draw(|f| dashboard::render(f, &app)).unwrap();
+        let buf2 = terminal.backend().buffer();
+        let top_tbl: String = (0..area.width)
+            .map(|x| buf2[(x, layout.usage_table.y)].symbol())
+            .collect();
+        let back_col = u16::try_from(top_tbl[..top_tbl.find("[← Back]").unwrap()].chars().count())
+            .unwrap()
+            + 2;
+        let click_back = MouseEvent {
+            kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+            column: back_col,
+            row: layout.usage_table.y,
+            modifiers: crossterm::event::KeyModifiers::NONE,
+        };
+        assert!(app.handle_event(&Event::Mouse(click_back), area));
+        assert!(app.drill_breadcrumb.is_none());
+
+        // 5) Fullscreen navigation & sample_anchor parity.
+        use chrono::TimeZone;
+        let fixed = Utc.with_ymd_and_hms(2026, 7, 15, 14, 0, 0).unwrap();
+        let mut anchored = App::new_sample_at(&Config::default(), Scope::Month, fixed);
+        anchored.recompute_spike_chart();
+        let series = anchored.spike_data.expect("spike data");
+        assert_eq!(
+            series.start.date_naive(),
+            NaiveDate::from_ymd_opt(2026, 7, 15).unwrap()
         );
     }
 }

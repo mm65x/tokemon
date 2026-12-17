@@ -8,6 +8,7 @@ use chrono::{DateTime, Utc};
 use serde_json::Value;
 
 use super::sqlite;
+use crate::csv_util::{CsvError, CsvReader};
 use crate::error::{Result, TokemonError};
 use crate::paths;
 use crate::timestamp;
@@ -658,78 +659,75 @@ fn looks_like_usage_line(line: &str) -> bool {
     .any(|kw| line.contains(kw))
 }
 
-fn split_csv_row(line: &str) -> Vec<String> {
-    let mut fields = Vec::new();
-    let mut cur = String::new();
-    let mut in_quotes = false;
-    let mut chars = line.chars().peekable();
-    while let Some(c) = chars.next() {
-        if in_quotes {
-            if c == '"' {
-                if chars.peek() == Some(&'"') {
-                    cur.push('"');
-                    chars.next();
-                } else {
-                    in_quotes = false;
-                }
-            } else {
-                cur.push(c);
-            }
-        } else if c == '"' {
-            in_quotes = true;
-        } else if c == ',' {
-            fields.push(cur.trim().to_string());
-            cur.clear();
-        } else {
-            cur.push(c);
-        }
-    }
-    fields.push(cur.trim().to_string());
-    fields
-}
-
 fn parse_csv_file(path: &Path) -> Result<Vec<Record>> {
     let file = File::open(path).map_err(TokemonError::Io)?;
     let reader = BufReader::with_capacity(64 * 1024, file);
+    let mut csv = CsvReader::new(reader);
 
-    let entries = reader
-        .lines()
-        .skip(1) // Skip header row
-        .filter_map(std::result::Result::ok)
-        .filter_map(|line| {
-            let fields = split_csv_row(&line);
-            if fields.len() < 5 {
-                return None;
+    // Skip header row
+    match csv.next_record() {
+        Ok(Some(_)) => {}
+        Ok(None) => return Ok(Vec::new()),
+        Err(CsvError::Io(err)) => return Err(TokemonError::Io(err)),
+        Err(CsvError::UnclosedQuote { row }) => {
+            eprintln!(
+                "[tokemon] Warning: malformed CSV header in {} at row {row}",
+                path.display()
+            );
+            return Ok(Vec::new());
+        }
+    }
+
+    let mut entries = Vec::new();
+    loop {
+        let fields = match csv.next_record() {
+            Ok(Some(row)) => row,
+            Ok(None) => break,
+            Err(CsvError::Io(err)) => return Err(TokemonError::Io(err)),
+            Err(CsvError::UnclosedQuote { row }) => {
+                eprintln!(
+                    "[tokemon] Warning: malformed CSV in {} at row {row}",
+                    path.display()
+                );
+                break;
             }
+        };
+        if fields.len() < 5 {
+            continue;
+        }
 
-            let timestamp = timestamp::parse_timestamp(fields[0].as_str())?;
-            let model = fields[1].as_str();
-            let cost_usd = fields[4]
-                .parse::<f64>()
-                .ok()
-                .filter(|c| c.is_finite() && *c >= 0.0);
+        let Some(timestamp) = timestamp::parse_timestamp(fields[0].trim()) else {
+            continue;
+        };
+        let model = fields[1].trim();
+        let input_tokens = fields[2].trim().parse().unwrap_or(0);
+        let output_tokens = fields[3].trim().parse().unwrap_or(0);
+        let cost_usd = fields[4]
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|c| c.is_finite() && *c >= 0.0);
 
-            Some(Record {
-                timestamp,
-                provider: Cow::Borrowed("cursor"),
-                model: if model.is_empty() {
-                    None
-                } else {
-                    Some(model.to_string())
-                },
-                input_tokens: fields[2].parse().unwrap_or(0),
-                output_tokens: fields[3].parse().unwrap_or(0),
-                cache_read_tokens: 0,
-                cache_creation_tokens: 0,
-                cache_creation_1h_tokens: 0,
-                thinking_tokens: 0,
-                cost_usd,
-                message_id: None,
-                request_id: None,
-                session_id: None,
-            })
-        })
-        .collect();
+        entries.push(Record {
+            timestamp,
+            provider: Cow::Borrowed("cursor"),
+            model: if model.is_empty() {
+                None
+            } else {
+                Some(model.to_string())
+            },
+            input_tokens,
+            output_tokens,
+            cache_read_tokens: 0,
+            cache_creation_tokens: 0,
+            cache_creation_1h_tokens: 0,
+            thinking_tokens: 0,
+            cost_usd,
+            message_id: None,
+            request_id: None,
+            session_id: None,
+        });
+    }
 
     Ok(entries)
 }

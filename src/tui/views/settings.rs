@@ -642,13 +642,16 @@ mod tests {
         let mut app = App::from_records_for_test(Config::default(), Scope::Today, Vec::new());
         app.show_settings = true;
         let layout = settings_layout(area, &app.settings_state);
-        let bottom_row = layout.content.y + layout.content.height - 1;
+        let bottom_row = (layout.content.y..layout.content.y + layout.content.height)
+            .rev()
+            .find(|&row| field_at(layout, layout.content.x + 5, row).is_some())
+            .expect("visible field row near bottom of settings viewport");
         let hover_event = mouse(MouseEventKind::Moved, layout.content.x + 5, bottom_row);
         let before_sel = app.settings_state.selected;
         let before_scroll = app.settings_state.scroll_offset;
 
         let action = mouse_action(area, &app, hover_event);
-        assert!(matches!(action, Some(MouseAction::HoverField(_))));
+        assert!(matches!(action, Some(MouseAction::HoverField(Some(_)))));
         assert!(app.handle_event(&crate::tui::event::Event::Mouse(hover_event), area));
         assert_eq!(app.settings_state.selected, before_sel);
         assert_eq!(app.settings_state.scroll_offset, before_scroll);

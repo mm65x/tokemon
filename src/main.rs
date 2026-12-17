@@ -22,14 +22,17 @@ mod cache;
 mod cli;
 mod config;
 mod cost;
+mod csv_util;
 mod dedup;
 mod display;
 mod doctor;
 mod error;
+mod estimate;
 mod mcp;
 mod pacemaker;
 mod paths;
 mod pipeline;
+mod reconcile;
 mod render;
 mod rollup;
 mod source;
@@ -40,7 +43,10 @@ mod types;
 mod update;
 
 use cache::Cache;
-use cli::{Cli, Commands, ConfigCommands, Frequency, McpCommands, OutputFormat, SourceCommands};
+use cli::{
+    Cli, CliOutputFormat, Commands, ConfigCommands, EstimateArgs, Frequency, McpCommands,
+    OutputFormat, ReconcileArgs, SourceCommands,
+};
 use config::{Config, TimezoneMode};
 use pipeline::load_and_price;
 use source::{Source, SourceSet};
@@ -138,6 +144,8 @@ fn main() -> anyhow::Result<()> {
             tui::run(&effective_config, view, tick, offline, *sample)
         }
         cmd @ Commands::Tray { .. } => cmd_tray(&cli, &config, cmd),
+        Commands::Estimate(args) => cmd_estimate(&cli, &config, args),
+        Commands::Reconcile(args) => cmd_reconcile(&cli, &config, args),
     }
 }
 
@@ -1307,6 +1315,150 @@ fn cmd_completions(shell: clap_complete::Shell) {
     let mut cmd = Cli::command();
     clap_complete::generate(shell, &mut cmd, "tokemon", &mut std::io::stdout());
     let _ = std::io::stdout().flush();
+}
+
+#[must_use]
+fn resolve_cli_output_format(
+    cli: &Cli,
+    config: &Config,
+    explicit: Option<CliOutputFormat>,
+) -> OutputFormat {
+    match explicit {
+        Some(CliOutputFormat::Table) => OutputFormat::Table,
+        Some(CliOutputFormat::Json) => OutputFormat::Json,
+        Some(CliOutputFormat::Markdown) => OutputFormat::Markdown,
+        None => {
+            if cli.json || config.default_format.eq_ignore_ascii_case("json") {
+                OutputFormat::Json
+            } else {
+                OutputFormat::Table
+            }
+        }
+    }
+}
+
+fn cmd_estimate(cli: &Cli, config: &Config, args: &EstimateArgs) -> anyhow::Result<()> {
+    use std::io::{IsTerminal as _, Read as _};
+
+    let wants_stdin_via_path = args
+        .paths
+        .iter()
+        .any(|p| p.as_os_str() == "-" && !p.exists());
+    let wants_stdin_via_prompt = args.prompt.as_deref() == Some("-");
+    let has_non_dash_paths = args
+        .paths
+        .iter()
+        .any(|p| p.as_os_str() != "-" || p.exists());
+    let wants_piped_stdin =
+        !has_non_dash_paths && args.prompt.is_none() && !std::io::stdin().is_terminal();
+
+    let stdin_text = if wants_stdin_via_path || wants_stdin_via_prompt || wants_piped_stdin {
+        let mut buf = String::new();
+        std::io::stdin().read_to_string(&mut buf)?;
+        if wants_stdin_via_path || wants_stdin_via_prompt || !buf.is_empty() {
+            Some(buf)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let opts = estimate::EstimateOptions {
+        paths: args.paths.clone(),
+        prompt: args.prompt.clone(),
+        stdin_text,
+        model: args.model.clone(),
+        turns: args.turns,
+        output_tokens: args.output_tokens,
+        cached_ratio: args.cached_ratio,
+        no_instructions: args.no_instructions,
+        no_cost: cli.no_cost || config.no_cost,
+        offline: cli.offline || config.offline,
+    };
+    let report = estimate::build_estimate(&opts)?;
+    let format = resolve_cli_output_format(cli, config, args.format);
+    estimate::print_estimate(&report, format);
+    Ok(())
+}
+
+fn resolve_reconcile_providers(
+    explicit_schema: Option<reconcile::CsvProvider>,
+    cli_providers: &[String],
+    explicit_clients: &[String],
+    config_providers: &[String],
+) -> anyhow::Result<(reconcile::CsvProvider, Vec<String>)> {
+    let mut local_providers = explicit_clients.to_vec();
+    if let Some(schema) = explicit_schema {
+        local_providers.extend(cli_providers.iter().cloned());
+        if local_providers.is_empty() {
+            local_providers.extend(config_providers.iter().cloned());
+        }
+        return Ok((schema, local_providers));
+    }
+
+    let mut detected_schema: Option<reconcile::CsvProvider> = None;
+    for raw in cli_providers {
+        if let Some(kind) = reconcile::CsvProvider::from_keyword(raw) {
+            if let Some(prev) = detected_schema {
+                if prev != kind {
+                    anyhow::bail!(
+                        "conflicting CSV provider formats specified: '{prev}' and '{kind}'"
+                    );
+                }
+            }
+            detected_schema = Some(kind);
+            if kind == reconcile::CsvProvider::Cursor
+                && !local_providers.iter().any(|p| p == "cursor")
+            {
+                local_providers.push("cursor".to_string());
+            }
+        } else {
+            local_providers.push(raw.clone());
+        }
+    }
+
+    if local_providers.is_empty() && detected_schema.is_none() {
+        local_providers.extend(config_providers.iter().cloned());
+    }
+
+    Ok((
+        detected_schema.unwrap_or(reconcile::CsvProvider::Auto),
+        local_providers,
+    ))
+}
+
+fn cmd_reconcile(cli: &Cli, config: &Config, args: &ReconcileArgs) -> anyhow::Result<()> {
+    let csv_path = args
+        .csv_path
+        .as_ref()
+        .or(args.file.as_ref())
+        .ok_or_else(|| {
+            anyhow::anyhow!("missing billing CSV path: pass <CSV_PATH> or --file <PATH>")
+        })?;
+    let (csv_provider, local_providers) = resolve_reconcile_providers(
+        args.schema,
+        &cli.providers,
+        &args.clients,
+        &config.providers,
+    )?;
+
+    let opts = reconcile::ReconcileOptions {
+        csv_path: csv_path.clone(),
+        provider: csv_provider,
+        local_providers,
+        since: cli.since,
+        until: cli.until,
+        no_cost: cli.no_cost || config.no_cost,
+        offline: cli.offline || config.offline,
+        refresh: cli.refresh || config.refresh,
+        reparse: cli.reparse || config.reparse,
+        timezone: config.timezone,
+    };
+    let report = reconcile::run_reconcile(&opts)?;
+    let format = resolve_cli_output_format(cli, config, args.format);
+    reconcile::print_reconcile(&report, format);
+    Ok(())
 }
 
 // --- Formatting helpers ---

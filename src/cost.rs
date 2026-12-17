@@ -16,7 +16,14 @@ const CACHE_TTL_SECS: u64 = 3600; // 1 hour
 const COMPACT_PRICING_FILENAME: &str = "pricing_compact.json";
 const COMPACT_FORMAT_VERSION: u32 = 2;
 const PRICING_OVERRIDE_FILENAME: &str = "pricing_override.json";
-const LONG_CONTEXT_THRESHOLD_TOKENS: u64 = 200_000;
+pub(crate) const LONG_CONTEXT_THRESHOLD_TOKENS: u64 = 200_000;
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct TierRates {
+    pub input: f64,
+    pub output: f64,
+    pub cache_read: f64,
+}
 
 /// Generic model/router tokens that must never fuzzy/prefix-match catalog entries.
 const FUZZY_BLOCKLIST: &[&str] = &[
@@ -793,6 +800,44 @@ fn calculate_entry_cost(entry: &Record, p: &ModelPricing) -> f64 {
 }
 
 impl ModelPricing {
+    #[must_use]
+    pub(crate) fn has_above_200k_tier(&self) -> bool {
+        self.input_cost_per_token_above_200k.is_some()
+            || self.output_cost_per_token_above_200k.is_some()
+            || self.cache_read_cost_above_200k.is_some()
+            || self.cache_creation_cost_above_200k.is_some()
+            || self.cache_creation_1h_cost_above_200k.is_some()
+    }
+
+    #[must_use]
+    pub(crate) fn tier_rates(&self, above_200k: bool) -> TierRates {
+        let input = if above_200k {
+            self.input_cost_per_token_above_200k
+                .or(self.input_cost_per_token)
+        } else {
+            self.input_cost_per_token
+        }
+        .unwrap_or(0.0);
+        let output = if above_200k {
+            self.output_cost_per_token_above_200k
+                .or(self.output_cost_per_token)
+        } else {
+            self.output_cost_per_token
+        }
+        .unwrap_or(0.0);
+        let cache_read = if above_200k {
+            self.cache_read_cost_above_200k.or(self.cache_read_cost)
+        } else {
+            self.cache_read_cost
+        }
+        .unwrap_or(input);
+        TierRates {
+            input,
+            output,
+            cache_read,
+        }
+    }
+
     #[must_use]
     pub fn has_any_rate(&self) -> bool {
         self.input_cost_per_token.is_some()

@@ -345,11 +345,20 @@ pub fn render_in(
     selected_date: Option<NaiveDate>,
     no_cost: bool,
 ) {
-    render_interactive(frame, area, data, today, selected_date, no_cost, None);
+    render_interactive(
+        frame,
+        area,
+        data,
+        today,
+        selected_date,
+        no_cost,
+        false,
+        None,
+    );
 }
 
 /// Render the contribution heatmap with fullscreen navigation controls and hover feedback.
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 pub(crate) fn render_interactive(
     frame: &mut Frame,
     area: Rect,
@@ -357,6 +366,7 @@ pub(crate) fn render_interactive(
     today: NaiveDate,
     selected_date: Option<NaiveDate>,
     no_cost: bool,
+    is_already_filtered: bool,
     hovered: Option<HeatmapHover>,
 ) {
     let hovered_ctrl = match hovered {
@@ -451,25 +461,32 @@ pub(crate) fn render_interactive(
         );
     }
 
+    let preview = hovered_cell
+        .filter(|&d| d != active_cursor)
+        .map(|d| (d, day_map.get(&d).copied()));
     render_footer(
         frame,
         grid.inner,
         active_cursor,
         day_map.get(&active_cursor).copied(),
+        preview,
         &summarize_heatmap(data, today),
         no_cost,
+        is_already_filtered,
         filter_hovered,
     );
 }
 
 /// Resolve a pointer click inside the fullscreen contribution heatmap.
 #[must_use]
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn hit_test(
     area: Rect,
     data: &[HeatmapDay],
     today: NaiveDate,
     selected_date: Option<NaiveDate>,
     no_cost: bool,
+    is_already_filtered: bool,
     col: u16,
     row: u16,
 ) -> Option<HeatmapClick> {
@@ -498,7 +515,9 @@ pub(crate) fn hit_test(
         grid.inner,
         active_cursor,
         day_map.get(&active_cursor).copied(),
+        None,
         no_cost,
+        is_already_filtered,
     ) {
         if builder
             .hit_at(line_area, Alignment::Left, col, row)
@@ -512,12 +531,14 @@ pub(crate) fn hit_test(
 
 /// Resolve pointer hover inside the fullscreen contribution heatmap.
 #[must_use]
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn hover_at(
     area: Rect,
     data: &[HeatmapDay],
     today: NaiveDate,
     selected_date: Option<NaiveDate>,
     no_cost: bool,
+    is_already_filtered: bool,
     col: u16,
     row: u16,
 ) -> Option<HeatmapHover> {
@@ -546,7 +567,9 @@ pub(crate) fn hover_at(
         grid.inner,
         active_cursor,
         day_map.get(&active_cursor).copied(),
+        None,
         no_cost,
+        is_already_filtered,
     ) {
         if builder
             .hit_at(line_area, Alignment::Left, col, row)
@@ -576,13 +599,18 @@ pub(crate) fn render_cell_span_interactive(
     if let Some(day) = day.filter(|d| d.total_tokens > 0) {
         if is_selected {
             let glyph = if cell_width == 1 { "▣" } else { "▣ " };
-            Span::styled(
-                glyph,
+            let style = if hovered {
+                Style::default()
+                    .fg(theme::selection_fg())
+                    .bg(theme::accent())
+                    .add_modifier(Modifier::BOLD)
+            } else {
                 Style::default()
                     .fg(theme::bg())
                     .bg(theme::fg_bright())
-                    .add_modifier(Modifier::BOLD),
-            )
+                    .add_modifier(Modifier::BOLD)
+            };
+            Span::styled(glyph, style)
         } else {
             let level = intensity_level(day.total_tokens, max_tokens);
             let color = intensity_color(theme::provider_color(&day.dominant_provider), level);
@@ -597,13 +625,18 @@ pub(crate) fn render_cell_span_interactive(
         }
     } else if is_selected {
         let glyph = if cell_width == 1 { "□" } else { "□ " };
-        Span::styled(
-            glyph,
+        let style = if hovered {
+            Style::default()
+                .fg(theme::selection_fg())
+                .bg(theme::surface_hover())
+                .add_modifier(Modifier::BOLD)
+        } else {
             Style::default()
                 .fg(theme::fg_bright())
                 .bg(theme::accent())
-                .add_modifier(Modifier::BOLD),
-        )
+                .add_modifier(Modifier::BOLD)
+        };
+        Span::styled(glyph, style)
     } else {
         let empty = if cell_width == 1 { "·" } else { "· " };
         let empty_color = theme::empty_cell_color();
@@ -618,11 +651,14 @@ pub(crate) fn render_cell_span_interactive(
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn footer_selected_line_builder(
     inner: Rect,
     selected_date: NaiveDate,
     selected_day: Option<&HeatmapDay>,
+    preview: Option<(NaiveDate, Option<&HeatmapDay>)>,
     no_cost: bool,
+    is_already_filtered: bool,
 ) -> Option<(Rect, LineBuilder<()>)> {
     let footer_rows = inner.height.saturating_sub(8);
     if footer_rows == 0 {
@@ -637,16 +673,62 @@ fn footer_selected_line_builder(
 
     let compact = inner.width < 88;
     let sep = if compact { " · " } else { "  ·  " };
-    let date_label = selected_date.format("%Y-%m-%d (%a)").to_string();
+    let sep_w = sep.chars().count();
+    let (display_date, display_day, is_preview) = match preview {
+        Some((d, day)) => (d, day, true),
+        None => (selected_date, selected_day, false),
+    };
+
+    let pill = if is_already_filtered {
+        if compact {
+            "[Clear]"
+        } else {
+            "[Clear filter]"
+        }
+    } else if compact {
+        "[Filter →]"
+    } else {
+        "[Filter day →]"
+    };
+    let pill_w = pill.chars().count();
+    let show_pill = usize::from(inner.width) >= pill_w.saturating_add(4);
+    let detail_budget = if show_pill {
+        usize::from(inner.width).saturating_sub(pill_w + sep_w)
+    } else {
+        usize::from(inner.width)
+    };
 
     let mut b = LineBuilder::new();
-    if !compact {
-        b.push_raw("Selected ", theme::text_dim());
+    let prefix = if is_preview { "Hover " } else { "Selected " };
+    let date_label = if compact {
+        display_date.format("%m-%d (%a)").to_string()
+    } else {
+        display_date.format("%Y-%m-%d (%a)").to_string()
+    };
+    if !compact && prefix.chars().count() + date_label.chars().count() <= detail_budget {
+        b.push_raw(prefix, theme::text_dim());
     }
-    b.push_raw(date_label, theme::text_bold());
-    b.push_raw(sep, theme::text_dim());
+    let full_date_label = display_date.format("%Y-%m-%d (%a)").to_string();
+    let chosen_date = if b.width() + full_date_label.chars().count() <= detail_budget {
+        full_date_label
+    } else {
+        date_label
+    };
+    if b.width() + chosen_date.chars().count() <= detail_budget {
+        b.push_raw(chosen_date, theme::text_bold());
+    }
 
-    if let Some(day) = selected_day {
+    let push_seg = |builder: &mut LineBuilder<()>, text: String, style: Style| {
+        let need = if builder.width() > 0 { sep_w } else { 0 } + text.chars().count();
+        if builder.width() + need <= detail_budget {
+            if builder.width() > 0 {
+                builder.push_raw(sep, theme::text_dim());
+            }
+            builder.push_raw(text, style);
+        }
+    };
+
+    if let Some(day) = display_day {
         let tok_label = if compact {
             format!("{} tok", format_tokens_short(day.total_tokens))
         } else {
@@ -657,15 +739,13 @@ fn footer_selected_line_builder(
         } else {
             format!("{} reqs", day.request_count)
         };
-        b.push_raw(tok_label, theme::text());
+        push_seg(&mut b, tok_label, theme::text());
         if !no_cost {
-            b.push_raw(sep, theme::text_dim());
-            b.push_raw(format_cost(day.total_cost), theme::text_bold());
+            push_seg(&mut b, format_cost(day.total_cost), theme::text_bold());
         }
-        b.push_raw(sep, theme::text_dim());
-        b.push_raw(req_label, theme::text());
-        b.push_raw(sep, theme::text_dim());
-        b.push_raw(
+        push_seg(&mut b, req_label, theme::text());
+        push_seg(
+            &mut b,
             day.dominant_provider.clone(),
             Style::default()
                 .fg(theme::provider_color(&day.dominant_provider))
@@ -673,17 +753,13 @@ fn footer_selected_line_builder(
                 .add_modifier(Modifier::BOLD),
         );
     } else {
-        b.push_raw("No activity", theme::text_dim());
+        push_seg(&mut b, "No activity".to_string(), theme::text_dim());
     }
 
-    let pill = if compact {
-        "[Scope →]"
-    } else {
-        "[Filter day →]"
-    };
-    let used = b.width();
-    if used + sep.chars().count() + pill.chars().count() <= usize::from(inner.width) {
-        b.push_raw(sep, theme::text_dim());
+    if show_pill {
+        if b.width() > 0 {
+            b.push_raw(sep, theme::text_dim());
+        }
         let pill_style = Style::default()
             .fg(theme::accent())
             .bg(theme::bg())
@@ -694,19 +770,26 @@ fn footer_selected_line_builder(
     Some((Rect::new(inner.x, start_y, inner.width, 1), b))
 }
 
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 fn render_footer(
     frame: &mut Frame,
     inner: Rect,
     selected_date: NaiveDate,
     selected_day: Option<&HeatmapDay>,
+    preview: Option<(NaiveDate, Option<&HeatmapDay>)>,
     summary: &HeatmapSummary,
     no_cost: bool,
+    is_already_filtered: bool,
     filter_hovered: bool,
 ) {
-    let Some((selected_area, builder)) =
-        footer_selected_line_builder(inner, selected_date, selected_day, no_cost)
-    else {
+    let Some((selected_area, builder)) = footer_selected_line_builder(
+        inner,
+        selected_date,
+        selected_day,
+        preview,
+        no_cost,
+        is_already_filtered,
+    ) else {
         return;
     };
     let hovered = filter_hovered.then_some(());
@@ -1211,6 +1294,7 @@ mod tests {
                     today,
                     Some(target),
                     false,
+                    false,
                     Some(HeatmapHover::FilterPill),
                 );
             })
@@ -1224,13 +1308,13 @@ mod tests {
         let spikes_x = col_of(&top_row, "Spikes") + 1;
         let esc_x = col_of(&top_row, "[← Esc]") + 2;
         assert_eq!(
-            hit_test(area, &data, today, Some(target), false, spikes_x, 0),
+            hit_test(area, &data, today, Some(target), false, false, spikes_x, 0),
             Some(HeatmapClick::Control(super::FullscreenControl::Switch(
                 crate::tui::app::FullscreenView::SpikeChart
             )))
         );
         assert_eq!(
-            hit_test(area, &data, today, Some(target), false, esc_x, 0),
+            hit_test(area, &data, today, Some(target), false, false, esc_x, 0),
             Some(HeatmapClick::Control(super::FullscreenControl::Close))
         );
 
@@ -1239,8 +1323,112 @@ mod tests {
         let row_str: String = (0..100).map(|x| buf[(x, filter_row)].symbol()).collect();
         let pill_x = col_of(&row_str, "[Filter day →]") + 2;
         assert_eq!(
-            hit_test(area, &data, today, Some(target), false, pill_x, filter_row),
+            hit_test(
+                area,
+                &data,
+                today,
+                Some(target),
+                false,
+                false,
+                pill_x,
+                filter_row
+            ),
             Some(HeatmapClick::FilterDashboard(target))
         );
+    }
+
+    #[test]
+    fn heatmap_hover_preview_clear_filter_and_narrow_pill_work() {
+        let _guard = theme::TEST_THEME_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let today = NaiveDate::from_ymd_opt(2026, 7, 15).unwrap();
+        let target = NaiveDate::from_ymd_opt(2026, 7, 14).unwrap();
+        let data = [
+            day(2026, 7, 14, 2_500, 1.25, 4),
+            day(2026, 7, 15, 5_000, 2.50, 8),
+        ];
+
+        // 1. Hovering another cell previews its stats in footer & filtered mode shows [Clear filter].
+        let area_wide = Rect::new(0, 0, 100, 15);
+        let mut term = Terminal::new(TestBackend::new(100, 15)).unwrap();
+        term.draw(|frame| {
+            render_interactive(
+                frame,
+                area_wide,
+                &data,
+                today,
+                Some(target),
+                false,
+                true,
+                Some(HeatmapHover::Cell(today)),
+            );
+        })
+        .unwrap();
+        let buf = term.backend().buffer();
+        let grid = grid_geometry(area_wide, today).unwrap();
+        let filter_row = grid.inner.y + 9;
+        let row_str: String = (0..100).map(|x| buf[(x, filter_row)].symbol()).collect();
+        assert!(row_str.contains("Hover 2026-07-15"), "{row_str}");
+        assert!(row_str.contains("[Clear filter]"), "{row_str}");
+
+        // 2. Narrow 40-col width still fits and hit-tests the action pill cleanly.
+        let area_narrow = Rect::new(0, 0, 40, 14);
+        let mut narrow_term = Terminal::new(TestBackend::new(40, 14)).unwrap();
+        narrow_term
+            .draw(|frame| {
+                render_interactive(
+                    frame,
+                    area_narrow,
+                    &data,
+                    today,
+                    Some(target),
+                    false,
+                    false,
+                    None,
+                );
+            })
+            .unwrap();
+        let n_buf = narrow_term.backend().buffer();
+        let n_grid = grid_geometry(area_narrow, today).unwrap();
+        let n_row = n_grid.inner.y + 9;
+        let n_str: String = (0..40).map(|x| n_buf[(x, n_row)].symbol()).collect();
+        assert!(n_str.contains("[Filter →]"), "{n_str}");
+        let idx = n_str.find("[Filter →]").unwrap();
+        let n_pill_x = u16::try_from(n_str[..idx].chars().count()).unwrap() + 1;
+        assert_eq!(
+            hit_test(
+                area_narrow,
+                &data,
+                today,
+                Some(target),
+                false,
+                false,
+                n_pill_x,
+                n_row
+            ),
+            Some(HeatmapClick::FilterDashboard(target))
+        );
+
+        // 3. Hovered selected cell uses distinct styling compared to plain selected cell.
+        let plain = render_cell_span_interactive(
+            target,
+            today,
+            Some(target),
+            false,
+            Some(&data[0]),
+            5_000,
+            2,
+        );
+        let hov_sel = render_cell_span_interactive(
+            target,
+            today,
+            Some(target),
+            true,
+            Some(&data[0]),
+            5_000,
+            2,
+        );
+        assert_ne!(plain.style.bg, hov_sel.style.bg);
     }
 }

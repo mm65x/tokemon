@@ -5,7 +5,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 use ratatui::Frame;
 
-use crate::tui::hit::{block_top_title_area, rect_contains, surface_pill_hover_style, LineBuilder};
+use crate::tui::hit::{block_top_title_area, surface_pill_hover_style, LineBuilder};
 use crate::tui::theme;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -146,12 +146,7 @@ pub(crate) fn mouse_action(area: Rect, event: MouseEvent) -> Option<MouseAction>
     }
     match event.kind {
         MouseEventKind::Moved => Some(MouseAction::HoverClose(false)),
-        MouseEventKind::Down(MouseButton::Left)
-            if rect_contains(popup_area, event.column, event.row) =>
-        {
-            Some(MouseAction::Close)
-        }
-        MouseEventKind::Down(MouseButton::Left) => Some(MouseAction::Close),
+        MouseEventKind::Down(MouseButton::Left | MouseButton::Right) => Some(MouseAction::Close),
         _ => None,
     }
 }

@@ -329,6 +329,28 @@ impl SettingField {
         }
     }
 
+    /// Cycle an enum field to its previous value. No-op for non-enum fields.
+    pub fn cycle_enum_prev(self, config: &mut Config) {
+        match self {
+            Self::Theme => {
+                config.theme = config.theme.prev();
+            }
+            Self::DisplayCurrency => {
+                config.display_currency =
+                    crate::currency::prev_builtin_code(&config.display_currency).to_string();
+                config.fx_rate = None;
+            }
+            Self::DefaultCommand => {
+                config.default_command = config.default_command.prev();
+            }
+            Self::DefaultFormat | Self::SortOrder | Self::SparklineMetric => {
+                // Two-variant enums cycle symmetrically.
+                self.cycle_enum(config);
+            }
+            _ => {}
+        }
+    }
+
     /// Apply a string value from the edit buffer to the config.
     /// Returns an error when the value is outside the accepted range.
     pub fn apply_value(self, config: &mut Config, value: &str) -> Result<(), &'static str> {

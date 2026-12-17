@@ -645,10 +645,21 @@ pub fn render(frame: &mut Frame, app: &App) {
     frame.render_widget(Paragraph::new(footer), layout.footer);
 }
 
+const fn dismiss_action(state: &DateRangeState) -> MouseAction {
+    if state.editing {
+        MouseAction::EditDone
+    } else {
+        MouseAction::Close
+    }
+}
+
 /// Translate a pointer event into a date range modal action.
 #[must_use]
 pub(crate) fn mouse_action(area: Rect, app: &App, event: MouseEvent) -> Option<MouseAction> {
     let state = &app.date_range_state;
+    if matches!(event.kind, MouseEventKind::Down(MouseButton::Right)) {
+        return Some(dismiss_action(state));
+    }
     let layout = modal_layout(area, state);
 
     if layout.popup.width >= 20
@@ -707,6 +718,12 @@ pub(crate) fn mouse_action(area: Rect, app: &App, event: MouseEvent) -> Option<M
                 _ => None,
             };
         }
+    }
+
+    if matches!(event.kind, MouseEventKind::Down(MouseButton::Left))
+        && !rect_contains(layout.popup, event.column, event.row)
+    {
+        return Some(dismiss_action(state));
     }
 
     match event.kind {
@@ -1035,6 +1052,34 @@ mod tests {
         assert_eq!(
             mouse_action(area, &app, clk(layout.body.x + 3, layout.body.y + 1)),
             Some(MouseAction::SelectPreset(0))
+        );
+    }
+
+    #[test]
+    fn outside_left_click_and_right_click_close_date_range() {
+        let mut app = App::new_sample(&Config::default(), Scope::Today);
+        app.show_date_range = true;
+        let area = Rect::new(0, 0, 100, 30);
+        let layout = modal_layout(area, &app.date_range_state);
+        let left_outside = crossterm::event::MouseEvent {
+            kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+            column: 0,
+            row: 0,
+            modifiers: crossterm::event::KeyModifiers::NONE,
+        };
+        let right_inside = crossterm::event::MouseEvent {
+            kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Right),
+            column: layout.popup.x + 2,
+            row: layout.popup.y + 2,
+            modifiers: crossterm::event::KeyModifiers::NONE,
+        };
+        assert_eq!(
+            mouse_action(area, &app, left_outside),
+            Some(MouseAction::Close)
+        );
+        assert_eq!(
+            mouse_action(area, &app, right_inside),
+            Some(MouseAction::Close)
         );
     }
 }

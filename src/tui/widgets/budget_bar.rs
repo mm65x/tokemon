@@ -91,6 +91,15 @@ pub fn has_active_budget(app: &App) -> bool {
     active_budget(app).is_some()
 }
 
+/// Resolve the underlying budget period scope used by [`active_budget`], if any.
+#[must_use]
+pub fn active_budget_scope(app: &App) -> Option<Scope> {
+    if app.config.no_cost {
+        return None;
+    }
+    resolve_budget_for_scope(&app.config.budget, app.scope).map(|(scope, _, _)| scope)
+}
+
 /// Resolve the active budget label, current spend, and limit for `app`.
 ///
 /// Returns `None` when `--no-cost` is enabled or no positive finite budget is configured.
@@ -153,10 +162,13 @@ pub fn render_interactive(frame: &mut Frame, area: Rect, budget: ActiveBudget, h
         format_cost(budget.spent),
         format_cost(budget.limit)
     );
-    let edit_hint = if hovered && area.width >= 56 {
+    let reserve_edit = area.width >= 56;
+    let edit_hint = if !reserve_edit {
+        " "
+    } else if hovered {
         " [Edit] "
     } else {
-        " "
+        "        "
     };
     let suffix_len = 2
         + Span::raw(&pct_str).width()
@@ -190,7 +202,7 @@ pub fn render_interactive(frame: &mut Frame, area: Rect, budget: ActiveBudget, h
                 Style::default().fg(theme::fg()).bg(bg),
             ),
         ];
-        if edit_hint.len() > 1 {
+        if reserve_edit && hovered {
             spans.push(Span::styled(
                 edit_hint,
                 Style::default()
@@ -409,9 +421,40 @@ mod tests {
         let row: String = (0..60).map(|x| buf[(x, 0)].symbol()).collect();
         assert!(row.contains("€9.00 / €18.00"), "{row}");
         assert!(row.contains('█') && row.contains('░'), "{row}");
-        // Exact display width fill leaves no trailing unrendered gap after the amount.
-        assert_eq!(buf[(59, 0)].symbol(), " ");
-        assert_eq!(buf[(58, 0)].symbol(), "0");
+        // Exact display width fill reserves the trailing 8-col `[Edit]` slot cleanly.
+        assert_eq!(buf[(51, 0)].symbol(), "0");
+        assert!((52..60).all(|x| buf[(x, 0)].symbol() == " "), "{row}");
+        let unhovered_bar_cols = row.chars().filter(|&c| c == '█' || c == '░').count();
+
+        terminal
+            .draw(|f| render_interactive(f, area, budget, true))
+            .unwrap();
+        let hovered_buf = terminal.backend().buffer();
+        let hovered_row: String = (0..60).map(|x| hovered_buf[(x, 0)].symbol()).collect();
+        let hovered_tail: String = (52..60).map(|x| hovered_buf[(x, 0)].symbol()).collect();
+        assert_eq!(hovered_buf[(51, 0)].symbol(), "0");
+        assert_eq!(hovered_tail, " [Edit] ");
+        assert_eq!(
+            hovered_row
+                .chars()
+                .filter(|&c| c == '█' || c == '░')
+                .count(),
+            unhovered_bar_cols
+        );
         crate::currency::reset_to_usd();
+    }
+
+    #[test]
+    fn active_budget_scope_falls_back_cleanly() {
+        let mut cfg = crate::config::Config::default();
+        cfg.budget.daily = Some(15.0);
+        cfg.budget.weekly = None;
+        cfg.budget.monthly = None;
+        let daily_only = App::from_records_for_test(cfg.clone(), Scope::AllTime, Vec::new());
+        assert_eq!(active_budget_scope(&daily_only), Some(Scope::Today));
+
+        cfg.budget.daily = None;
+        let empty = App::from_records_for_test(cfg, Scope::AllTime, Vec::new());
+        assert_eq!(active_budget_scope(&empty), None);
     }
 }

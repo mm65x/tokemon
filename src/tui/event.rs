@@ -166,7 +166,7 @@ fn map_crossterm_event(event: &CrosstermEvent) -> Option<Event> {
         CrosstermEvent::Mouse(mouse)
             if matches!(
                 mouse.kind,
-                MouseEventKind::Down(MouseButton::Left)
+                MouseEventKind::Down(MouseButton::Left | MouseButton::Right)
                     | MouseEventKind::ScrollUp
                     | MouseEventKind::ScrollDown
                     | MouseEventKind::Moved
@@ -205,6 +205,15 @@ mod tests {
         let mapped = map_crossterm_event(&CrosstermEvent::Mouse(mouse));
 
         assert!(matches!(mapped, Some(Event::Mouse(event)) if event == mouse));
+
+        let right = MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Right),
+            column: 8,
+            row: 2,
+            modifiers: KeyModifiers::NONE,
+        };
+        let mapped_right = map_crossterm_event(&CrosstermEvent::Mouse(right));
+        assert!(matches!(mapped_right, Some(Event::Mouse(event)) if event == right));
     }
 
     #[test]

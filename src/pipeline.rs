@@ -356,7 +356,7 @@ fn parse_with_cache_inner(
     Ok((entries, dedup_dropped))
 }
 
-fn resolve_source_refs<'a>(
+pub(crate) fn resolve_source_refs<'a>(
     registry: &'a SourceSet,
     filter: &[String],
 ) -> crate::error::Result<Vec<&'a dyn source::Source>> {

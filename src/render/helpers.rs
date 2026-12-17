@@ -28,26 +28,17 @@ pub fn format_tokens_styled(n: u64, color: bool) -> String {
     }
 }
 
-/// Format a USD cost value for display.
+/// Format a USD cost value for display in the active display currency.
 ///
 /// Rounds to 4 decimal places first (avoids float jitter in live TUI),
-/// then selects precision based on magnitude:
+/// then selects precision based on magnitude and currency decimals:
 /// - `$0.00` for zero
-/// - `$0.0012` (4dp) for values under 1 cent
-/// - `$123` (0dp) for values >= $100
+/// - `$0.0012` (4dp) for values under 1 minor unit
+/// - `$123` (0dp) for values >= 100
 /// - `$1.23` (2dp) for everything else
 #[must_use]
 pub fn format_cost(cost: f64) -> String {
-    let rounded = (cost * 10_000.0).round() / 10_000.0;
-    if rounded == 0.0 {
-        "$0.00".to_string()
-    } else if rounded < 0.01 {
-        format!("${rounded:.4}")
-    } else if rounded >= 100.0 {
-        format!("${rounded:.0}")
-    } else {
-        format!("${rounded:.2}")
-    }
+    crate::currency::format_cost_active(cost)
 }
 
 #[must_use]
@@ -228,6 +219,30 @@ pub fn display_width(s: &str) -> usize {
     w
 }
 
+/// Left-pad `s` with spaces so its visible [`display_width`] is at least `target_width`.
+/// Safe for multi-byte UTF-8 currency symbols (`€`, `£`, `¥`, `₹`) and ANSI sequences.
+#[must_use]
+pub fn pad_left_width(s: &str, target_width: usize) -> String {
+    let w = display_width(s);
+    if w >= target_width {
+        s.to_string()
+    } else {
+        format!("{}{s}", " ".repeat(target_width - w))
+    }
+}
+
+/// Right-pad `s` with spaces so its visible [`display_width`] is at least `target_width`.
+/// Safe for multi-byte UTF-8 currency symbols (`€`, `£`, `¥`, `₹`) and ANSI sequences.
+#[must_use]
+pub fn pad_right_width(s: &str, target_width: usize) -> String {
+    let w = display_width(s);
+    if w >= target_width {
+        s.to_string()
+    } else {
+        format!("{s}{}", " ".repeat(target_width - w))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -291,5 +306,35 @@ mod tests {
         assert_eq!(format_cache_hit(100, 900, 0), "90.0%");
         assert_eq!(format_cache_hit(100, 300, 100), "60.0%");
         assert_eq!(format_cache_hit_styled(100, 900, 0, false), "90.0%");
+    }
+
+    #[test]
+    fn multibyte_currency_display_width_and_padding_never_slice_bytes() {
+        use crate::currency::{CurrencySpec, TestCurrencyGuard};
+
+        let _guard = TestCurrencyGuard::set(CurrencySpec {
+            code: "EUR".into(),
+            symbol: "€".into(),
+            decimals: 2,
+            rate_per_usd: 0.9,
+        });
+        let formatted = format_cost(10.0);
+        assert_eq!(formatted, "€9.00");
+        assert_eq!(formatted.len(), 7); // '€' is 3 UTF-8 bytes
+        assert_eq!(display_width(&formatted), 5);
+        assert_eq!(pad_left_width(&formatted, 8), "   €9.00");
+        assert_eq!(pad_right_width(&formatted, 8), "€9.00   ");
+
+        let styled = format_cost_styled_for(10.0, CostScale::Daily { budget: None }, true);
+        assert_eq!(display_width(&styled), 5);
+
+        let _jpy = TestCurrencyGuard::set(CurrencySpec {
+            code: "INR".into(),
+            symbol: "₹".into(),
+            decimals: 2,
+            rate_per_usd: 84.0,
+        });
+        assert_eq!(format_cost(1.0), "₹84.00");
+        assert_eq!(display_width(&format_cost(1.0)), 6);
     }
 }

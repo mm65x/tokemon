@@ -22,6 +22,7 @@ mod cache;
 mod cli;
 mod config;
 mod cost;
+mod currency;
 mod dedup;
 mod display;
 mod doctor;
@@ -33,6 +34,7 @@ mod pipeline;
 mod render;
 mod rollup;
 mod source;
+mod tail;
 mod timestamp;
 mod tray;
 mod tui;
@@ -63,6 +65,7 @@ fn main() -> anyhow::Result<()> {
         _ => {}
     }
     let mut config = Config::load();
+    init_display_currency(&cli, &config)?;
 
     match &cli.command {
         Commands::Report {
@@ -138,6 +141,7 @@ fn main() -> anyhow::Result<()> {
             tui::run(&effective_config, view, tick, offline, *sample)
         }
         cmd @ Commands::Tray { .. } => cmd_tray(&cli, &config, cmd),
+        Commands::Tail(args) => tail::run(&cli, &config, args),
     }
 }
 
@@ -275,6 +279,46 @@ fn frequency_since(freq: Frequency, tz: TimezoneMode) -> NaiveDate {
     }
 }
 
+fn init_display_currency(cli: &Cli, config: &Config) -> anyhow::Result<()> {
+    if let Some(ref raw_currency) = cli.currency {
+        currency::parse_currency_code(raw_currency)?;
+    }
+    if let Some(rate) = cli.fx_rate {
+        if !rate.is_finite() || rate <= 0.0 {
+            anyhow::bail!("invalid --fx-rate '{rate}': expected a positive finite number");
+        }
+    }
+    if !matches!(cli.command, Commands::Mcp { .. }) {
+        let (active_code, active_rate) = resolve_effective_currency(cli, config);
+        currency::set_active_from_config(
+            Some(active_code),
+            active_rate,
+            cli.offline || config.offline,
+        );
+    }
+    Ok(())
+}
+
+/// Resolve effective display currency code and manual FX rate override from CLI + config.
+#[must_use]
+fn resolve_effective_currency<'a>(cli: &'a Cli, config: &'a Config) -> (&'a str, Option<f64>) {
+    let code = match cli.currency.as_deref() {
+        Some(c) if !c.trim().is_empty() => c.trim(),
+        _ => config.display_currency.as_str(),
+    };
+    let rate = match cli.currency.as_deref() {
+        Some(c)
+            if cli.fx_rate.is_none()
+                && !c.trim().is_empty()
+                && !c.trim().eq_ignore_ascii_case(&config.display_currency) =>
+        {
+            None
+        }
+        _ => cli.fx_rate.or(config.fx_rate),
+    };
+    (code, rate)
+}
+
 /// Resolve effective TUI config, tick interval, and offline mode from CLI + config.
 #[must_use]
 fn resolve_top_config(
@@ -284,6 +328,11 @@ fn resolve_top_config(
     sample: bool,
 ) -> (Config, u64, bool) {
     let mut effective_config = config.clone();
+    let (eff_currency, eff_rate) = resolve_effective_currency(cli, config);
+    if let Some(norm) = currency::normalized_code(eff_currency) {
+        effective_config.display_currency = norm;
+    }
+    effective_config.fx_rate = eff_rate;
     if !cli.providers.is_empty() {
         effective_config.providers.clone_from(&cli.providers);
     } else if sample {
@@ -1318,7 +1367,7 @@ fn format_budget_short(spent: f64, limit: f64) -> String {
         0.0
     };
     if limit > 0.0 && spent >= limit {
-        format!("OVER ${limit:.0} limit")
+        format!("OVER {} limit", currency::format_whole_active(limit))
     } else {
         format!("{pct:.0}%")
     }
@@ -1669,6 +1718,15 @@ mod tests {
         // Budget >= 100% boundary consistency
         assert_eq!(format_budget_short(50.0, 50.0), "OVER $50 limit");
         assert_eq!(format_budget_short(49.5, 50.0), "99%");
+        {
+            let _eur = currency::TestCurrencyGuard::set(currency::CurrencySpec {
+                code: "EUR".into(),
+                symbol: "€".into(),
+                decimals: 2,
+                rate_per_usd: 0.9,
+            });
+            assert_eq!(format_budget_short(50.0, 50.0), "OVER €45 limit");
+        }
 
         // Status load bounds widen since to cover budget window and clear until
         let today = NaiveDate::from_ymd_opt(2026, 6, 17).unwrap();
@@ -1739,5 +1797,33 @@ mod tests {
             .expect("parse sample with -p");
         let (effective_p, _, _) = resolve_top_config(&cli_with_p, &config, 0, true);
         assert_eq!(effective_p.providers, ["claude-code"]);
+    }
+
+    #[test]
+    fn resolve_effective_currency_prevents_config_fx_rate_leak_on_cli_override() {
+        let config = Config {
+            display_currency: "EUR".to_string(),
+            fx_rate: Some(0.9),
+            ..Config::default()
+        };
+
+        // No CLI flags -> inherits config EUR + 0.9
+        let cli_none = Cli::try_parse_from(["tokemon", "report"]).unwrap();
+        assert_eq!(
+            resolve_effective_currency(&cli_none, &config),
+            ("EUR", Some(0.9))
+        );
+
+        // CLI overrides currency to JPY without --fx-rate -> drops EUR's 0.9 rate
+        let cli_jpy = Cli::try_parse_from(["tokemon", "--currency", "JPY", "report"]).unwrap();
+        assert_eq!(resolve_effective_currency(&cli_jpy, &config), ("JPY", None));
+
+        // CLI overrides both currency and rate -> uses CLI values
+        let cli_both =
+            Cli::try_parse_from(["tokemon", "--currency", "JPY", "--fx-rate", "155", "top"])
+                .unwrap();
+        let (effective_top, _, _) = resolve_top_config(&cli_both, &config, 0, false);
+        assert_eq!(effective_top.display_currency, "JPY");
+        assert_eq!(effective_top.fx_rate, Some(155.0));
     }
 }

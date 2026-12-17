@@ -2250,3 +2250,457 @@ fn test_cli_completions_config_and_archive_roundtrip_in_sandbox() {
     assert_eq!(dry_after_val["imported"], 0);
     assert_eq!(dry_after_val["skipped_duplicates"], 1);
 }
+
+fn run_in_sandbox(home: &std::path::Path, args: &[&str]) -> std::process::Output {
+    std::process::Command::new(env!("CARGO_BIN_EXE_tokemon"))
+        .args(args)
+        .env("TOKEMON_HOME", home)
+        .env_remove("TOKEMON_CACHE_DIR")
+        .env_remove("TOKEMON_CONFIG_DIR")
+        .env_remove("CLAUDE_CONFIG_DIR")
+        .env_remove("CODEX_HOME")
+        .output()
+        .expect("run tokemon")
+}
+
+fn assert_machine_outputs_stay_usd(home: &std::path::Path) {
+    let report_json = run_in_sandbox(
+        home,
+        &[
+            "report",
+            "--offline",
+            "--json",
+            "--currency",
+            "EUR",
+            "--fx-rate",
+            "0.9",
+        ],
+    );
+    assert!(report_json.status.success());
+    assert!(!String::from_utf8_lossy(&report_json.stdout).contains('€'));
+    let report_val: serde_json::Value =
+        serde_json::from_slice(&report_json.stdout).expect("report JSON");
+    assert_eq!(report_val["total_cost"], serde_json::json!(10.0));
+
+    let status_json = run_in_sandbox(
+        home,
+        &[
+            "status",
+            "--offline",
+            "--json",
+            "--currency",
+            "EUR",
+            "--fx-rate",
+            "0.9",
+        ],
+    );
+    assert!(status_json.status.success());
+    let status_val: serde_json::Value =
+        serde_json::from_slice(&status_json.stdout).expect("status JSON");
+    assert_eq!(status_val["schema_version"], serde_json::json!(1));
+    assert_eq!(status_val["total_cost"], serde_json::json!(10.0));
+
+    let report_csv = run_in_sandbox(
+        home,
+        &[
+            "report",
+            "--offline",
+            "--csv",
+            "--currency",
+            "EUR",
+            "--fx-rate",
+            "0.9",
+        ],
+    );
+    assert!(report_csv.status.success());
+    let csv_str = String::from_utf8_lossy(&report_csv.stdout);
+    assert!(csv_str.contains(",10.00"), "{csv_str}");
+    assert!(!csv_str.contains('€'));
+
+    let report_toon = run_in_sandbox(
+        home,
+        &[
+            "report",
+            "--offline",
+            "--toon",
+            "--currency",
+            "EUR",
+            "--fx-rate",
+            "0.9",
+        ],
+    );
+    assert!(report_toon.status.success());
+    let toon_str = String::from_utf8_lossy(&report_toon.stdout);
+    assert!(toon_str.contains("total_cost: 10.0000"), "{toon_str}");
+    assert!(!toon_str.contains('€'));
+}
+
+#[test]
+fn test_cli_currency_display_and_usd_canonical_machine_outputs() {
+    use chrono::Utc;
+    use std::fs;
+
+    let sandbox = tempfile::tempdir().expect("create temp sandbox");
+    let home = sandbox.path();
+    let cfg_dir = home.join(".config/tokemon");
+    fs::create_dir_all(&cfg_dir).expect("create config dir");
+    fs::write(
+        cfg_dir.join("pricing_override.json"),
+        r#"{"claude-opus-4-6": {"input_cost_per_token": 0.01, "output_cost_per_token": 0.01}}"#,
+    )
+    .expect("write pricing override");
+    fs::write(cfg_dir.join("config.toml"), "[budget]\ndaily = 10.0\n").expect("write config.toml");
+
+    let claude_dir = home.join(".claude/projects/demo");
+    fs::create_dir_all(&claude_dir).expect("create claude dir");
+    let ts = (Utc::now() - chrono::Duration::minutes(2)).to_rfc3339();
+    fs::write(
+        claude_dir.join("today.jsonl"),
+        format!(
+            r#"{{"type":"assistant","timestamp":"{ts}","requestId":"r1","sessionId":"s1","message":{{"id":"m1","model":"claude-opus-4-6","usage":{{"input_tokens":600,"output_tokens":400}}}}}}"#
+        ) + "\n",
+    )
+    .expect("write usage");
+
+    let report_eur = run_in_sandbox(
+        home,
+        &[
+            "report",
+            "--offline",
+            "--currency",
+            "EUR",
+            "--fx-rate",
+            "0.9",
+        ],
+    );
+    assert!(
+        report_eur.status.success(),
+        "report EUR stderr: {}",
+        String::from_utf8_lossy(&report_eur.stderr)
+    );
+    let report_eur_str = String::from_utf8_lossy(&report_eur.stdout);
+    assert!(report_eur_str.contains("€9.00"), "{report_eur_str}");
+    assert!(!report_eur_str.contains('$'), "{report_eur_str}");
+
+    let status_eur = run_in_sandbox(
+        home,
+        &[
+            "status",
+            "--offline",
+            "--currency",
+            "EUR",
+            "--fx-rate",
+            "0.9",
+            "--burn-rate",
+            "--format",
+            "{cost}|{budget}|{burn}",
+        ],
+    );
+    assert!(status_eur.status.success());
+    let status_eur_str = String::from_utf8_lossy(&status_eur.stdout);
+    assert!(
+        status_eur_str.contains("€9.00|OVER €9 limit|"),
+        "{status_eur_str}"
+    );
+    assert!(status_eur_str.contains("€108.00/hr"), "{status_eur_str}");
+    assert!(!status_eur_str.contains('$'), "{status_eur_str}");
+
+    let budget_jpy = run_in_sandbox(
+        home,
+        &[
+            "budget",
+            "--offline",
+            "--currency",
+            "JPY",
+            "--fx-rate",
+            "150",
+        ],
+    );
+    assert!(budget_jpy.status.success());
+    assert!(String::from_utf8_lossy(&budget_jpy.stdout).contains("¥1500"));
+
+    assert_machine_outputs_stay_usd(home);
+
+    assert!(
+        run_in_sandbox(home, &["config", "set", "display_currency", "EUR"])
+            .status
+            .success()
+    );
+    assert!(run_in_sandbox(home, &["config", "set", "fx_rate", "0.85"])
+        .status
+        .success());
+    let from_cfg = run_in_sandbox(home, &["report", "--offline"]);
+    assert!(from_cfg.status.success());
+    assert!(String::from_utf8_lossy(&from_cfg.stdout).contains("€8.50"));
+
+    assert_mcp_stays_usd(home);
+}
+
+fn assert_mcp_stays_usd(home: &std::path::Path) {
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::{Command, Stdio};
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_tokemon"))
+        .args([
+            "mcp",
+            "--no-watch",
+            "--offline",
+            "--currency",
+            "EUR",
+            "--fx-rate",
+            "0.85",
+        ])
+        .env("TOKEMON_HOME", home)
+        .env_remove("TOKEMON_CACHE_DIR")
+        .env_remove("TOKEMON_CONFIG_DIR")
+        .env_remove("CLAUDE_CONFIG_DIR")
+        .env_remove("CODEX_HOME")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn tokemon mcp");
+
+    let mut stdin = child.stdin.take().expect("mcp stdin");
+    let mut reader = BufReader::new(child.stdout.take().expect("mcp stdout"));
+    let reqs = concat!(
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"1.0"}}}"#,
+        "\n",
+        r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+        "\n",
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"get_burn_rate","arguments":{"window_minutes":60}}}"#,
+        "\n"
+    );
+    stdin.write_all(reqs.as_bytes()).unwrap();
+    drop(stdin);
+
+    let mut line = String::new();
+    let mut found_burn = false;
+    while reader.read_line(&mut line).unwrap_or(0) > 0 {
+        if let Ok(resp) = serde_json::from_str::<serde_json::Value>(&line) {
+            if resp.get("id") == Some(&serde_json::json!(2)) {
+                let text = resp["result"]["content"][0]["text"].as_str().unwrap_or("");
+                let parsed: serde_json::Value = serde_json::from_str(text).unwrap();
+                let formatted = parsed["formatted"].as_str().unwrap_or("");
+                assert!(
+                    formatted.contains('$'),
+                    "MCP burn rate must stay USD: {formatted}"
+                );
+                assert!(
+                    !formatted.contains('€'),
+                    "MCP burn rate leaked EUR: {formatted}"
+                );
+                found_burn = true;
+            }
+        }
+        line.clear();
+    }
+    let _ = child.wait();
+    assert!(found_burn, "missing MCP get_burn_rate response");
+}
+
+fn seed_tail_sandbox(home: &std::path::Path) -> std::path::PathBuf {
+    use std::fs;
+
+    let cfg_dir = home.join(".config/tokemon");
+    fs::create_dir_all(&cfg_dir).expect("create config dir");
+    fs::write(
+        cfg_dir.join("pricing_override.json"),
+        concat!(
+            r#"{"claude-opus-4-6": {"input_cost_per_token": 0.01, "output_cost_per_token": 0.01},"#,
+            r#""claude-sonnet-4-6": {"input_cost_per_token": 0.001, "output_cost_per_token": 0.001},"#,
+            r#""gpt-5-codex": {"input_cost_per_token": 0.002, "output_cost_per_token": 0.002}}"#
+        ),
+    )
+    .expect("write pricing override");
+
+    let claude_dir = home.join(".claude/projects/demo");
+    fs::create_dir_all(&claude_dir).expect("create claude dir");
+    let claude_log = claude_dir.join("sess-alpha.jsonl");
+    fs::write(
+        &claude_log,
+        concat!(
+            r#"{"type":"assistant","timestamp":"2026-04-01T10:00:00Z","requestId":"r1","sessionId":"sess-alpha","message":{"id":"m1","model":"claude-opus-4-6","usage":{"input_tokens":100,"output_tokens":50}}}"#,
+            "\n",
+            r#"{"type":"assistant","timestamp":"2026-04-01T10:05:00Z","requestId":"r2","sessionId":"sess-alpha","message":{"id":"m2","model":"claude-sonnet-4-6","usage":{"input_tokens":200,"output_tokens":100}}}"#,
+            "\n"
+        ),
+    )
+    .expect("write claude log");
+
+    let codex_dir = home.join(".codex/sessions/2026/04/01");
+    fs::create_dir_all(&codex_dir).expect("create codex dir");
+    fs::write(
+        codex_dir.join("rollout-1.jsonl"),
+        concat!(
+            r#"{"type":"turn_context","timestamp":"2026-04-01T10:10:00Z","payload":{"model":"gpt-5-codex"}}"#,
+            "\n",
+            r#"{"type":"event_msg","timestamp":"2026-04-01T10:10:01Z","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":500,"output_tokens":250,"cached_input_tokens":0}}}}"#,
+            "\n"
+        ),
+    )
+    .expect("write codex log");
+
+    claude_log
+}
+
+#[test]
+fn test_cli_tail_once_formats_and_filters() {
+    let sandbox = tempfile::tempdir().expect("create temp sandbox");
+    let home = sandbox.path();
+    let _claude_log = seed_tail_sandbox(home);
+
+    let pretty = run_in_sandbox(
+        home,
+        &[
+            "tail",
+            "--once",
+            "--offline",
+            "--last",
+            "2",
+            "--currency",
+            "EUR",
+            "--fx-rate",
+            "0.9",
+        ],
+    );
+    assert!(
+        pretty.status.success(),
+        "tail pretty stderr: {}",
+        String::from_utf8_lossy(&pretty.stderr)
+    );
+    let pretty_str = String::from_utf8_lossy(&pretty.stdout);
+    let pretty_lines: Vec<&str> = pretty_str.lines().collect();
+    assert_eq!(pretty_lines.len(), 2, "{pretty_str}");
+    assert!(pretty_lines[0].contains("Claude Code"), "{pretty_str}");
+    assert!(pretty_lines[0].contains("€0.27"), "{pretty_str}");
+    assert!(pretty_lines[1].contains("Codex CLI"), "{pretty_str}");
+    assert!(pretty_lines[1].contains("€1.35"), "{pretty_str}");
+
+    let filtered = run_in_sandbox(
+        home,
+        &[
+            "tail",
+            "--once",
+            "--offline",
+            "-p",
+            "claude-code",
+            "--model",
+            "opus",
+            "--format",
+            "compact",
+            "--no-cost",
+        ],
+    );
+    assert!(filtered.status.success());
+    let filtered_str = String::from_utf8_lossy(&filtered.stdout);
+    let filtered_lines: Vec<&str> = filtered_str.lines().collect();
+    assert_eq!(filtered_lines.len(), 1, "{filtered_str}");
+    assert!(filtered_lines[0].contains("opus-4-6"), "{filtered_str}");
+    assert!(!filtered_lines[0].contains('$'), "{filtered_str}");
+    assert!(!filtered_lines[0].contains('€'), "{filtered_str}");
+
+    let json_once = run_in_sandbox(
+        home,
+        &[
+            "tail",
+            "--once",
+            "--offline",
+            "--format",
+            "json",
+            "--currency",
+            "EUR",
+            "--fx-rate",
+            "0.9",
+        ],
+    );
+    assert!(json_once.status.success());
+    let json_val: serde_json::Value = serde_json::from_slice(&json_once.stdout).expect("tail json");
+    assert_eq!(json_val["count"], serde_json::json!(3));
+    assert_eq!(json_val["turns"][0]["cost_usd"], serde_json::json!(1.5));
+    assert!(!String::from_utf8_lossy(&json_once.stdout).contains('€'));
+
+    let empty_once = run_in_sandbox(home, &["tail", "--once", "--offline", "--no-backlog"]);
+    assert!(empty_once.status.success());
+    assert!(empty_once.stdout.is_empty());
+}
+
+#[test]
+fn test_cli_tail_live_stream_emits_new_turn_and_delta() {
+    use std::fs;
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::{Command, Stdio};
+
+    let sandbox = tempfile::tempdir().expect("create temp sandbox");
+    let home = sandbox.path();
+    let claude_log = seed_tail_sandbox(home);
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_tokemon"))
+        .args([
+            "tail",
+            "--offline",
+            "--no-backlog",
+            "--interval",
+            "100",
+            "--format",
+            "ndjson",
+            "-p",
+            "claude-code",
+        ])
+        .env("TOKEMON_HOME", home)
+        .env_remove("TOKEMON_CACHE_DIR")
+        .env_remove("TOKEMON_CONFIG_DIR")
+        .env_remove("CLAUDE_CONFIG_DIR")
+        .env_remove("CODEX_HOME")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn live tokemon tail");
+
+    let stdout = child.stdout.take().expect("tail child stdout");
+    let (line_tx, line_rx) = std::sync::mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            if line_tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+
+    std::thread::sleep(std::time::Duration::from_millis(250));
+
+    let mut file = fs::OpenOptions::new()
+        .append(true)
+        .open(&claude_log)
+        .expect("open claude log for append");
+    writeln!(
+        file,
+        r#"{{"type":"assistant","timestamp":"2026-04-01T10:15:00Z","requestId":"r3","sessionId":"sess-alpha","message":{{"id":"m3","model":"claude-opus-4-6","usage":{{"input_tokens":100,"output_tokens":20}}}}}}"#
+    )
+    .expect("append initial live chunk");
+    file.flush().unwrap();
+
+    let first_line = line_rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("receive live turn event");
+    let ev1: serde_json::Value = serde_json::from_str(&first_line).expect("parse turn ndjson");
+    assert_eq!(ev1["event"], "turn");
+    assert_eq!(ev1["output_tokens"], 20);
+
+    writeln!(
+        file,
+        r#"{{"type":"assistant","timestamp":"2026-04-01T10:15:02Z","requestId":"r3","sessionId":"sess-alpha","message":{{"id":"m3","model":"claude-opus-4-6","usage":{{"input_tokens":100,"output_tokens":95}}}}}}"#
+    )
+    .expect("append streaming delta chunk");
+    file.flush().unwrap();
+
+    let second_line = line_rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("receive live delta event");
+    let ev2: serde_json::Value = serde_json::from_str(&second_line).expect("parse delta ndjson");
+    assert_eq!(ev2["event"], "delta");
+    assert_eq!(ev2["output_tokens"], 95);
+    assert_eq!(ev2["delta_output_tokens"], 75);
+
+    let _ = child.kill();
+    let _ = child.wait();
+}

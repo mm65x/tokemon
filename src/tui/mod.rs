@@ -1,4 +1,5 @@
 mod app;
+pub(crate) mod command;
 pub(crate) mod diff;
 mod event;
 pub(crate) mod hit;
@@ -12,12 +13,16 @@ mod views;
 mod watcher;
 mod widgets;
 
+use std::io::{self, BufRead as _, Write as _};
+use std::process::Stdio;
 use std::time::Duration;
 
 use ratatui::layout::Rect;
 
 use crate::config::Config;
+use crate::update::UpdateOutcome;
 use app::{App, Scope};
+use command::ExternalAction;
 use event::{Event, EventHandler};
 
 /// Default data poll interval (seconds).
@@ -119,6 +124,11 @@ async fn run_async(
         watcher::start(event_tx, Duration::from_secs(tick_secs));
     }
 
+    // Check for a newer release in the background using the 6h disk cache.
+    if !sample && !config_only && !offline && !config.offline && config.check_updates {
+        spawn_update_check(events.sender(), false, false);
+    }
+
     // Render initial state immediately before waiting on events.
     terminal.draw(|frame| {
         let area = frame.area();
@@ -147,30 +157,28 @@ async fn run_async(
             }
         };
 
-        if let Some(mut event) = next {
-            loop {
-                if let Event::Resize(width, height) = &event {
-                    terminal_area = Rect::new(0, 0, *width, *height);
-                }
-                app.handle_event(&event, terminal_area);
-
-                if app.should_quit {
-                    break;
-                }
-
-                match events.try_next() {
-                    Ok(next_event) => {
-                        event = next_event;
-                    }
-                    Err(_) => {
-                        break;
-                    }
-                }
-            }
+        if let Some(first) = next {
+            drain_pending_events(&mut events, &mut app, &mut terminal_area, first);
         }
 
         if app.should_quit {
             break;
+        }
+
+        if app.take_pending_update_check() {
+            spawn_update_check(events.sender(), offline || app.config.offline, true);
+        }
+
+        if let Some(action) = app.take_pending_external_action() {
+            if handle_external_action(
+                &mut app,
+                &mut terminal,
+                &mut events,
+                &mut terminal_area,
+                action,
+            )? {
+                return restart_current_binary();
+            }
         }
 
         let is_animating = app.has_active_highlights();
@@ -192,7 +200,187 @@ async fn run_async(
         }
     }
 
+    events.stop();
     Ok(terminal.finish()?)
+}
+
+enum SuspendedUpdateAction {
+    Restart,
+    Updated { from: String, to: String },
+    UpToDate(String),
+    Failed(String),
+}
+
+fn drain_pending_events(
+    events: &mut EventHandler,
+    app: &mut App,
+    terminal_area: &mut Rect,
+    initial: Event,
+) {
+    let mut event = initial;
+    loop {
+        if let Event::Resize(width, height) = &event {
+            *terminal_area = Rect::new(0, 0, *width, *height);
+        }
+        app.handle_event(&event, *terminal_area);
+
+        if app.should_quit {
+            break;
+        }
+
+        match events.try_next() {
+            Ok(next_event) => event = next_event,
+            Err(_) => break,
+        }
+    }
+}
+
+fn handle_external_action(
+    app: &mut App,
+    terminal: &mut terminal::TerminalSession,
+    events: &mut EventHandler,
+    terminal_area: &mut Rect,
+    action: ExternalAction,
+) -> anyhow::Result<bool> {
+    match action {
+        ExternalAction::Restart => {
+            events.stop();
+            terminal.suspend()?;
+            Ok(true)
+        }
+        ExternalAction::RunUpdate(opts) => {
+            events.stop();
+            terminal.suspend()?;
+            let outcome = run_suspended_update(&opts);
+            if matches!(outcome, SuspendedUpdateAction::Restart) {
+                return Ok(true);
+            }
+            terminal.resume()?;
+            *terminal_area = Rect::from(terminal.size()?);
+            app.terminal_area = *terminal_area;
+            app.sync_table_viewport(*terminal_area);
+            match outcome {
+                SuspendedUpdateAction::Updated { from, to } => {
+                    app.handle_update_applied(&from, &to);
+                }
+                SuspendedUpdateAction::UpToDate(ver) => {
+                    app.handle_update_up_to_date(&ver);
+                }
+                SuspendedUpdateAction::Failed(err) => {
+                    app.handle_update_failed(&err);
+                }
+                SuspendedUpdateAction::Restart => {}
+            }
+            events.start();
+            Ok(false)
+        }
+        ExternalAction::RunCliSubcommand(args) => {
+            events.stop();
+            terminal.suspend()?;
+            let res = run_suspended_cli_subcommand(&args);
+            terminal.resume()?;
+            *terminal_area = Rect::from(terminal.size()?);
+            app.terminal_area = *terminal_area;
+            app.sync_table_viewport(*terminal_area);
+            match res {
+                Ok(sub) => app.mark_cli_subcommand_finished(&sub),
+                Err(err) => app.handle_update_failed(&err.to_string()),
+            }
+            events.start();
+            Ok(false)
+        }
+    }
+}
+
+fn spawn_update_check(
+    tx: tokio::sync::mpsc::UnboundedSender<Event>,
+    offline: bool,
+    explicit: bool,
+) {
+    std::thread::spawn(move || {
+        let result =
+            crate::update::check_for_update_cached(offline, explicit).map_err(|e| e.to_string());
+        let _ = tx.send(Event::UpdateCheckFinished { result, explicit });
+    });
+}
+
+fn wait_for_cooked_line(prompt: &str) -> String {
+    println!();
+    print!("{prompt}");
+    let _ = io::stdout().flush();
+    let mut line = String::new();
+    let _ = io::stdin().lock().read_line(&mut line);
+    line
+}
+
+fn run_suspended_update(opts: &crate::update::UpdateOptions) -> SuspendedUpdateAction {
+    match crate::update::run_for_tui(opts) {
+        Ok(UpdateOutcome::Updated { from, to, .. }) => {
+            let reply = wait_for_cooked_line(&format!(
+                "Updated tokemon v{from} -> v{to}. Press [r] + Enter to restart now, or Enter to return: "
+            ));
+            if reply.trim().eq_ignore_ascii_case("r") {
+                SuspendedUpdateAction::Restart
+            } else {
+                SuspendedUpdateAction::Updated { from, to }
+            }
+        }
+        Ok(UpdateOutcome::UpToDate { version }) => {
+            let _ = wait_for_cooked_line("Press Enter to return to tokemon...");
+            SuspendedUpdateAction::UpToDate(version)
+        }
+        Err(err) => {
+            let msg = format!("{err:#}");
+            eprintln!("\nUpdate failed: {msg}");
+            let _ = wait_for_cooked_line("Press Enter to return to tokemon...");
+            SuspendedUpdateAction::Failed(err.to_string())
+        }
+    }
+}
+
+fn run_suspended_cli_subcommand(args: &[String]) -> anyhow::Result<String> {
+    let exe = std::env::current_exe()?;
+    let label = match args.first() {
+        Some(first) => first.clone(),
+        None => "command".to_string(),
+    };
+    let status = std::process::Command::new(&exe)
+        .args(args)
+        .stdin(Stdio::inherit())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit())
+        .status()?;
+    let _ = wait_for_cooked_line("Press Enter to return to tokemon...");
+    if status.success() {
+        Ok(label)
+    } else {
+        anyhow::bail!("`tokemon {label}` exited with {status}");
+    }
+}
+
+fn restart_current_binary() -> anyhow::Result<()> {
+    let exe = std::env::current_exe()?;
+    let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        let err = std::process::Command::new(&exe).args(&args).exec();
+        Err(err.into())
+    }
+    #[cfg(not(unix))]
+    {
+        let status = std::process::Command::new(&exe)
+            .args(&args)
+            .stdin(Stdio::inherit())
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::inherit())
+            .status()?;
+        let code = match status.code() {
+            Some(c) => c,
+            None => 0,
+        };
+        std::process::exit(code);
+    }
 }
 
 fn parse_scope(initial_view: &str) -> Scope {

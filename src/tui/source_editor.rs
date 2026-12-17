@@ -112,7 +112,11 @@ impl State {
         match event {
             Event::Key(key) => self.handle_key(*key),
             Event::Mouse(mouse) => self.handle_mouse(*mouse, area),
-            Event::Tick | Event::Resize(_, _) | Event::DataChanged | Event::Warning(_) => {}
+            Event::Tick
+            | Event::Resize(_, _)
+            | Event::DataChanged
+            | Event::Warning(_)
+            | Event::UpdateCheckFinished { .. } => {}
         }
     }
 

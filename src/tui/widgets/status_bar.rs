@@ -23,6 +23,7 @@ pub(crate) enum StatusBarAction {
     ToggleSessions,
     CycleSortOrder,
     StartFilter,
+    StartCommand,
     OpenProviderFilter,
     ToggleProfile,
     OpenSettings,
@@ -134,6 +135,7 @@ fn fullscreen_bindings(view: FullscreenView, theme_label: &str) -> Option<Vec<Bi
                 StatusBarAction::OpenFullscreen(FullscreenView::ActivityProfile),
             ),
             spec("Esc", "back", StatusBarAction::BackOrClear),
+            spec(":", "cmd", StatusBarAction::StartCommand),
             spec("P", theme_label, StatusBarAction::CycleTheme),
         ]),
         FullscreenView::SpikeChart => Some(vec![
@@ -148,6 +150,7 @@ fn fullscreen_bindings(view: FullscreenView, theme_label: &str) -> Option<Vec<Bi
                 StatusBarAction::OpenFullscreen(FullscreenView::ActivityProfile),
             ),
             spec("Esc", "back", StatusBarAction::BackOrClear),
+            spec(":", "cmd", StatusBarAction::StartCommand),
             spec("P", theme_label, StatusBarAction::CycleTheme),
         ]),
         FullscreenView::ActivityProfile => Some(vec![
@@ -162,6 +165,7 @@ fn fullscreen_bindings(view: FullscreenView, theme_label: &str) -> Option<Vec<Bi
                 StatusBarAction::OpenFullscreen(FullscreenView::SpikeChart),
             ),
             spec("Esc", "back", StatusBarAction::BackOrClear),
+            spec(":", "cmd", StatusBarAction::StartCommand),
             spec("P", theme_label, StatusBarAction::CycleTheme),
         ]),
         FullscreenView::None => None,
@@ -185,7 +189,7 @@ fn collect_optional_bindings<'a>(
     }
     items.push(spec("t/w/m/a", "scope", StatusBarAction::CycleScope));
     if !app.show_sessions {
-        items.push(spec("Enter", "drill", StatusBarAction::DrillSelected));
+        items.push(spec("↵", "drill", StatusBarAction::DrillSelected));
     }
     items.extend([
         spec("d", "dates", StatusBarAction::OpenDateRange),
@@ -198,6 +202,7 @@ fn collect_optional_bindings<'a>(
         spec("i", "profile", StatusBarAction::ToggleProfile),
         spec("S", "settings", StatusBarAction::OpenSettings),
         spec("x", "export", StatusBarAction::ExportView),
+        spec(":", "cmd", StatusBarAction::StartCommand),
         spec(
             "z",
             if app.bento_enabled { "zen" } else { "tiles" },
@@ -368,6 +373,11 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
     let bg = ratatui::widgets::Block::default().style(theme::status_bar());
     frame.render_widget(bg, area);
 
+    if app.command_active {
+        render_command_bar(frame, area, app);
+        return;
+    }
+
     if app.filter_active {
         let filter_input_style = Style::default()
             .fg(theme::fg_bright())
@@ -433,10 +443,106 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
     frame.render_widget(line, area);
 }
 
+/// Render the interactive `:` command bar with ghost autocomplete and contextual hints.
+fn render_command_bar(frame: &mut Frame, area: Rect, app: &App) {
+    let surface_bg = theme::surface();
+    let base_fill = ratatui::widgets::Block::default().style(theme::card());
+    frame.render_widget(base_fill, area);
+
+    let cmd_input_style = Style::default()
+        .fg(theme::fg_bright())
+        .bg(surface_bg)
+        .add_modifier(Modifier::BOLD);
+    let prompt_style = Style::default()
+        .fg(theme::accent())
+        .bg(surface_bg)
+        .add_modifier(Modifier::BOLD);
+    let cursor_style = Style::default()
+        .fg(theme::accent())
+        .bg(surface_bg)
+        .add_modifier(Modifier::BOLD);
+    let ghost_style = Style::default()
+        .fg(theme::dim())
+        .bg(surface_bg)
+        .add_modifier(Modifier::ITALIC);
+    let hint_style = Style::default().fg(theme::dim()).bg(surface_bg);
+
+    let mut spans = vec![
+        Span::styled(":", prompt_style),
+        Span::styled(&app.command_text, cmd_input_style),
+        Span::styled("█", cursor_style),
+    ];
+
+    let max_width = usize::from(area.width);
+    let mut used = Span::raw(":").width()
+        + Span::raw(app.command_text.as_str()).width()
+        + Span::raw("█").width();
+
+    let (ghost_suffix, base_desc) = match crate::tui::command::autocomplete_hint(&app.command_text)
+    {
+        Some((g, d)) => (g, d),
+        None => (String::new(), "Enter run · Tab complete · Esc cancel"),
+    };
+
+    if !ghost_suffix.is_empty() {
+        let gw = Span::raw(ghost_suffix.as_str()).width();
+        if used + gw <= max_width {
+            used += gw;
+            spans.push(Span::styled(ghost_suffix, ghost_style));
+        }
+    }
+
+    let trimmed = app.command_text.trim();
+    let dynamic_desc: String =
+        if matches!(trimmed.to_ascii_lowercase().as_str(), "update" | "upgrade") {
+            match app.available_update.as_ref().filter(|u| u.update_available) {
+                Some(info) => format!(
+                    "Enter to update v{} → v{} ({}) · or check / dismiss · Esc cancel",
+                    info.current_version,
+                    info.latest_version,
+                    info.install_method.as_str()
+                ),
+                None => base_desc.to_string(),
+            }
+        } else {
+            base_desc.to_string()
+        };
+
+    let prefix_hint = "  — ";
+    let prefix_w = Span::raw(prefix_hint).width();
+    if used + prefix_w + 6 <= max_width {
+        let avail = max_width - used - prefix_w;
+        let fitted = truncate_hint(&dynamic_desc, avail);
+        spans.push(Span::styled(prefix_hint, hint_style));
+        spans.push(Span::styled(fitted, hint_style));
+    }
+
+    frame.render_widget(Line::from(spans), area);
+}
+
+#[must_use]
+fn truncate_hint(text: &str, max_width: usize) -> String {
+    if Span::raw(text).width() <= max_width {
+        return text.to_string();
+    }
+    if max_width <= 1 {
+        return "…".to_string();
+    }
+    let mut out = String::new();
+    for ch in text.chars() {
+        out.push(ch);
+        if Span::raw(out.as_str()).width() >= max_width - 1 {
+            break;
+        }
+    }
+    out.push('…');
+    out
+}
+
 /// Resolve a left click on a status bar badge, binding hint, or toast.
 #[must_use]
 pub(crate) fn hit_test(area: Rect, app: &App, col: u16, row: u16) -> Option<StatusBarAction> {
-    if !rect_contains(area, col, row) || app.filter_active {
+    if !rect_contains(area, col, row) || app.filter_active || app.command_active {
         return None;
     }
     if app.active_warning().is_some() {
@@ -596,5 +702,40 @@ mod tests {
             );
         }
         theme::set_theme(crate::config::TuiTheme::Dark);
+    }
+
+    #[test]
+    fn command_bar_renders_ghost_autocomplete_update_context_and_hint_click() {
+        let _guard = theme::TEST_THEME_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut app = App::new_sample(&Config::default(), Scope::Today);
+
+        let (line_160, _) = render_bar(&app, 160);
+        let cmd_pos = line_160.find(": cmd").expect("`: cmd` hint visible");
+        let cmd_x = line_160[..cmd_pos].chars().count() as u16 + 1;
+        assert_eq!(
+            hit_test(Rect::new(0, 0, 160, 1), &app, cmd_x, 0),
+            Some(StatusBarAction::StartCommand)
+        );
+
+        app.command_active = true;
+        app.command_text = "up".to_string();
+        let (ghost_line, _) = render_bar(&app, 100);
+        assert!(ghost_line.contains(":up"), "{ghost_line}");
+        assert!(ghost_line.contains("date"), "{ghost_line}");
+        assert!(hit_test(Rect::new(0, 0, 100, 1), &app, 5, 0).is_none());
+
+        app.command_text = "update".to_string();
+        app.available_update = Some(crate::update::UpdateCheckInfo {
+            current_version: "0.10.0".to_string(),
+            latest_version: "0.11.0".to_string(),
+            update_available: true,
+            install_method: crate::update::InstallMethod::Cargo,
+            release_url: "https://example.invalid/v0.11.0".to_string(),
+        });
+        let (ctx_line, _) = render_bar(&app, 120);
+        assert!(ctx_line.contains("v0.10.0 → v0.11.0"), "{ctx_line}");
+        assert!(ctx_line.contains("cargo"), "{ctx_line}");
     }
 }

@@ -10,6 +10,7 @@ use crate::tui::theme;
 /// Interactive action triggered by clicking a badge or indicator in the top header bar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum HeaderAction {
+    OpenUpdate,
     OpenSpikes,
     OpenSessions,
     OpenProviderFilter,
@@ -36,6 +37,13 @@ fn build_left_builder(left_width: usize, app: &App) -> LineBuilder<HeaderAction>
     b.push_raw(version_str, theme::text_dim());
     if app.sample_mode {
         b.push_raw(" [sample]", theme::header());
+    }
+    if let Some(update) = app
+        .available_update
+        .as_ref()
+        .filter(|u| u.update_available && !app.update_dismissed)
+    {
+        push_update_badge(&mut b, update, left_width);
     }
     let base_prefix_len = b.width();
 
@@ -206,6 +214,40 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
     out
 }
 
+fn push_update_badge(
+    b: &mut LineBuilder<HeaderAction>,
+    update: &crate::update::UpdateCheckInfo,
+    left_width: usize,
+) {
+    let chosen = if left_width >= 104 {
+        Some(format!("[↑ v{} update]", update.latest_version))
+    } else if left_width >= 66 {
+        Some(format!("[↑ v{}]", update.latest_version))
+    } else if left_width >= 44 {
+        Some("[↑]".to_string())
+    } else {
+        None
+    };
+    let Some(label) = chosen else {
+        return;
+    };
+    let label_width = ratatui::text::Span::raw(label.as_str()).width();
+    if b.width() + 2 + label_width > left_width {
+        return;
+    }
+    b.push_raw("  ", theme::text_dim());
+    let badge_style = Style::default()
+        .fg(theme::cyan())
+        .bg(theme::bg())
+        .add_modifier(Modifier::BOLD);
+    b.push_action(
+        label,
+        badge_style,
+        default_hover_style(badge_style),
+        HeaderAction::OpenUpdate,
+    );
+}
+
 fn push_cache_warmth_badge(
     b: &mut LineBuilder<HeaderAction>,
     warmth: &crate::pacemaker::CacheWarmth,
@@ -302,5 +344,48 @@ mod tests {
                 Some(HeaderAction::OpenDateRange)
             );
         }
+    }
+
+    #[test]
+    fn header_update_badge_adapts_to_width_and_aligns_hit_test() {
+        let _guard = theme::TEST_THEME_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut app = App::new_sample(&Config::default(), Scope::Today);
+        app.available_update = Some(crate::update::UpdateCheckInfo {
+            current_version: "0.10.0".to_string(),
+            latest_version: "0.11.0".to_string(),
+            update_available: true,
+            install_method: crate::update::InstallMethod::Cargo,
+            release_url: "https://example.invalid/releases/tag/v0.11.0".to_string(),
+        });
+
+        for (width, expected_text) in [
+            (130_u16, "[↑ v0.11.0 update]"),
+            (84_u16, "[↑ v0.11.0]"),
+            (60_u16, "[↑]"),
+        ] {
+            let area = Rect::new(0, 0, width, 1);
+            let mut terminal = Terminal::new(TestBackend::new(width, 1)).unwrap();
+            terminal.draw(|f| render(f, area, &app)).unwrap();
+            let buf = terminal.backend().buffer();
+            let row: String = (0..width).map(|x| buf[(x, 0)].symbol()).collect();
+            let pos = row
+                .find(expected_text)
+                .unwrap_or_else(|| panic!("expected `{expected_text}` at width {width}: `{row}`"));
+            let click_x = row[..pos].chars().count() as u16 + 1;
+            assert_eq!(
+                hit_test(area, &app, click_x, 0),
+                Some(HeaderAction::OpenUpdate)
+            );
+        }
+
+        // Narrow terminal (< 44 left cols) hides badge without truncating version.
+        let narrow_area = Rect::new(0, 0, 50, 1);
+        let mut narrow_term = Terminal::new(TestBackend::new(50, 1)).unwrap();
+        narrow_term.draw(|f| render(f, narrow_area, &app)).unwrap();
+        let buf = narrow_term.backend().buffer();
+        let narrow_row: String = (0..50).map(|x| buf[(x, 0)].symbol()).collect();
+        assert!(!narrow_row.contains("[↑"), "{narrow_row}");
     }
 }

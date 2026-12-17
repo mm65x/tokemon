@@ -5,7 +5,7 @@ use std::time::{Duration as StdDuration, Instant};
 
 use crate::timestamp;
 use chrono::{DateTime, Datelike, Duration, Local, NaiveDate, Utc};
-use crossterm::event::{KeyCode, KeyEvent, MouseEvent};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent};
 use ratatui::layout::Rect;
 use rayon::prelude::*;
 use serde::Serialize;
@@ -15,8 +15,10 @@ use crate::display;
 use crate::render::{self, format_tokens_short};
 use crate::source::SourceSet;
 use crate::types::{GroupBy, ModelUsage, PeriodSummary, Record, SessionSummary};
+use crate::update::{UpdateCheckInfo, UpdateOptions};
 use crate::{cache, cost, dedup, pacemaker, rollup};
 
+use super::command::{self, ExternalAction, ParsedCommand, ViewTarget};
 use super::diff::{self, RowKey};
 use super::event::Event;
 use super::settings_state::{SettingField, SettingsState};
@@ -575,6 +577,22 @@ pub struct App {
     pub filter_text: String,
     /// Applied filter (empty = no filter).
     pub applied_filter: String,
+    /// Whether the in-app `:` command bar is active.
+    pub command_active: bool,
+    /// Current `:` command input text (without leading `:`).
+    pub command_text: String,
+    /// Recent submitted `:` commands for Up/Down history recall.
+    command_history: Vec<String>,
+    /// Current index into `command_history` while navigating with Up/Down.
+    command_history_idx: Option<usize>,
+    /// Latest background or explicit release check result for the header badge.
+    pub(crate) available_update: Option<UpdateCheckInfo>,
+    /// Whether the user dismissed the update header badge via `:update dismiss`.
+    pub(crate) update_dismissed: bool,
+    /// Queued explicit background update check triggered by `:update check`.
+    pending_update_check: bool,
+    /// Queued external action requiring TUI suspend or binary restart.
+    pending_external_action: Option<ExternalAction>,
     /// Optional API provider filter set via Breakdown APIs or Profile Provider Share.
     pub api_filter: Option<String>,
     /// Current sort order.
@@ -770,6 +788,14 @@ impl App {
             filter_active: false,
             filter_text: String::new(),
             applied_filter: String::new(),
+            command_active: false,
+            command_text: String::new(),
+            command_history: Vec::new(),
+            command_history_idx: None,
+            available_update: None,
+            update_dismissed: false,
+            pending_update_check: false,
+            pending_external_action: None,
             api_filter: None,
             sort_order: SortOrder::CostDesc,
             sort_column: SortColumn::Cost,
@@ -1017,6 +1043,9 @@ impl App {
                 self.dirty = true;
                 true
             }
+            Event::UpdateCheckFinished { result, explicit } => {
+                self.handle_update_check_finished(result, *explicit)
+            }
             Event::Resize(_, _) => {
                 self.scroll_offset = self.scroll_offset.min(self.max_scroll_offset());
                 self.ensure_selected_visible();
@@ -1118,7 +1147,7 @@ impl App {
         if self.show_help {
             return self.handle_help_mouse(mouse, terminal_area);
         }
-        if self.filter_active {
+        if self.filter_active || self.command_active {
             return self.set_hover(None);
         }
 
@@ -1532,6 +1561,7 @@ impl App {
 
     fn handle_header_action(&mut self, act: HeaderAction) -> bool {
         match act {
+            HeaderAction::OpenUpdate => self.open_command_bar(Some("update")),
             HeaderAction::OpenSpikes => {
                 self.recompute_spike_chart();
                 self.fullscreen = FullscreenView::SpikeChart;
@@ -1548,21 +1578,7 @@ impl App {
                 true
             }
             HeaderAction::OpenDateRange => self.open_date_range_modal(),
-            HeaderAction::Refresh => {
-                if self.sample_mode {
-                    self.set_notice("Sample data refreshed".to_string());
-                    return true;
-                }
-                match self.poll_sources() {
-                    Ok(()) => {
-                        let _ = self.reload_from_cache();
-                        self.refresh_active_visual();
-                        self.set_notice("Refreshed usage data".to_string());
-                    }
-                    Err(err) => self.set_warning(format!("Refresh failed: {err}")),
-                }
-                true
-            }
+            HeaderAction::Refresh => self.refresh_from_sources(false),
         }
     }
 
@@ -1574,6 +1590,16 @@ impl App {
             FullscreenView::None => {}
         }
         self.fullscreen = view;
+    }
+
+    fn cycle_scope_forward(&mut self) -> bool {
+        let next = match self.scope {
+            Scope::Today => Scope::Week,
+            Scope::Week => Scope::Month,
+            Scope::Month => Scope::AllTime,
+            Scope::AllTime => Scope::Today,
+        };
+        self.select_scope(next)
     }
 
     fn clear_top_filter_or_drill(&mut self) -> bool {
@@ -1633,15 +1659,7 @@ impl App {
             }
             StatusBarAction::OpenDateRange => self.open_date_range_modal(),
             StatusBarAction::BackOrClear => self.clear_top_filter_or_drill(),
-            StatusBarAction::CycleScope => {
-                let next = match self.scope {
-                    Scope::Today => Scope::Week,
-                    Scope::Week => Scope::Month,
-                    Scope::Month => Scope::AllTime,
-                    Scope::AllTime => Scope::Today,
-                };
-                self.select_scope(next)
-            }
+            StatusBarAction::CycleScope => self.cycle_scope_forward(),
             StatusBarAction::DrillSelected => self.drill_selected(),
             StatusBarAction::ToggleHistory => self.switch_table_tab(if self.show_history {
                 TableTab::Models
@@ -1659,6 +1677,7 @@ impl App {
                 self.filter_text = self.applied_filter.clone();
                 true
             }
+            StatusBarAction::StartCommand => self.open_command_bar(None),
             StatusBarAction::OpenProviderFilter => {
                 self.show_provider_filter = true;
                 self.provider_filter_state.selected = 0;
@@ -1826,6 +1845,11 @@ impl App {
             return self.handle_filter_key(key);
         }
 
+        // Command bar input mode (raw characters, no hotkey normalization)
+        if self.command_active {
+            return self.handle_command_key(key);
+        }
+
         let normalized_code = match key.code {
             KeyCode::Char(c) => KeyCode::Char(normalize_hotkey(c)),
             other => other,
@@ -1837,6 +1861,7 @@ impl App {
                     self.fullscreen = FullscreenView::None;
                     true
                 }
+                KeyCode::Char(':') => self.open_command_bar(None),
                 KeyCode::Char('q') => {
                     self.should_quit = true;
                     false
@@ -1948,6 +1973,7 @@ impl App {
                 self.filter_text = self.applied_filter.clone();
                 true
             }
+            KeyCode::Char(':') => self.open_command_bar(None),
             KeyCode::Char('t') => self.select_scope(Scope::Today),
             KeyCode::Char('w') => self.select_scope(Scope::Week),
             KeyCode::Char('m') => self.select_scope(Scope::Month),
@@ -2409,7 +2435,12 @@ impl App {
     }
 
     fn cycle_theme(&mut self) -> bool {
-        self.config.theme = self.config.theme.cycle();
+        let next = self.config.theme.cycle();
+        self.apply_theme_preset(next)
+    }
+
+    fn apply_theme_preset(&mut self, next: crate::config::TuiTheme) -> bool {
+        self.config.theme = next;
         self.settings_state.draft.theme = self.config.theme;
         super::theme::set_theme(self.config.theme);
 
@@ -3489,6 +3520,419 @@ impl App {
         }
     }
 
+    fn open_command_bar(&mut self, prefill: Option<&str>) -> bool {
+        self.command_active = true;
+        self.command_text = prefill.unwrap_or("").to_string();
+        self.command_history_idx = None;
+        true
+    }
+
+    pub(crate) fn take_pending_update_check(&mut self) -> bool {
+        std::mem::replace(&mut self.pending_update_check, false)
+    }
+
+    pub(crate) fn take_pending_external_action(&mut self) -> Option<ExternalAction> {
+        self.pending_external_action.take()
+    }
+
+    pub(crate) fn handle_update_applied(&mut self, from: &str, to: &str) {
+        self.available_update = None;
+        self.update_dismissed = false;
+        self.set_notice(format!("Updated v{from} -> v{to} · run :restart to load"));
+        self.dirty = true;
+    }
+
+    pub(crate) fn handle_update_up_to_date(&mut self, version: &str) {
+        self.available_update = None;
+        self.update_dismissed = false;
+        self.set_notice(format!("tokemon v{version} is already up to date"));
+        self.dirty = true;
+    }
+
+    pub(crate) fn handle_update_failed(&mut self, message: &str) {
+        self.set_warning(format!("Command failed: {message}"));
+        self.dirty = true;
+    }
+
+    pub(crate) fn mark_cli_subcommand_finished(&mut self, subcommand: &str) {
+        self.set_notice(format!("Returned from `{subcommand}`"));
+        self.dirty = true;
+    }
+
+    fn handle_update_check_finished(
+        &mut self,
+        result: &Result<UpdateCheckInfo, String>,
+        explicit: bool,
+    ) -> bool {
+        match result {
+            Ok(info) => {
+                if info.update_available {
+                    if explicit {
+                        self.update_dismissed = false;
+                        self.set_notice(format!(
+                            "Update available: v{} -> v{} (run :update)",
+                            info.current_version, info.latest_version
+                        ));
+                    }
+                    self.available_update = Some(info.clone());
+                } else {
+                    self.available_update = None;
+                    if explicit {
+                        self.set_notice(format!("tokemon v{} is up to date", info.current_version));
+                    }
+                }
+                self.dirty = true;
+                true
+            }
+            Err(err) => {
+                if explicit {
+                    self.set_warning(format!("Update check failed: {err}"));
+                    true
+                } else {
+                    false
+                }
+            }
+        }
+    }
+
+    fn handle_command_key(&mut self, key: KeyEvent) -> bool {
+        match key.code {
+            KeyCode::Enter => {
+                let raw = self.command_text.clone();
+                self.command_active = false;
+                self.command_text.clear();
+                self.command_history_idx = None;
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    return true;
+                }
+                if self.command_history.last().map(String::as_str) != Some(trimmed) {
+                    self.command_history.push(trimmed.to_string());
+                    if self.command_history.len() > 50 {
+                        self.command_history.remove(0);
+                    }
+                }
+                match command::parse_command(trimmed) {
+                    Ok(cmd) => self.execute_command(cmd),
+                    Err(err) => {
+                        self.set_warning(err);
+                        true
+                    }
+                }
+            }
+            KeyCode::Esc => {
+                self.command_active = false;
+                self.command_text.clear();
+                self.command_history_idx = None;
+                true
+            }
+            KeyCode::Tab => {
+                if let Some(completed) = command::complete_input(&self.command_text) {
+                    self.command_text = completed;
+                }
+                true
+            }
+            KeyCode::Up => self.navigate_command_history(true),
+            KeyCode::Down => self.navigate_command_history(false),
+            KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.command_text.push(c);
+                self.command_history_idx = None;
+                true
+            }
+            KeyCode::Backspace => {
+                self.command_text.pop();
+                self.command_history_idx = None;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn navigate_command_history(&mut self, up: bool) -> bool {
+        if self.command_history.is_empty() {
+            return false;
+        }
+        let next_idx = if up {
+            match self.command_history_idx {
+                Some(idx) => Some(idx.saturating_sub(1)),
+                None => Some(self.command_history.len() - 1),
+            }
+        } else {
+            match self.command_history_idx {
+                Some(idx) if idx + 1 < self.command_history.len() => Some(idx + 1),
+                Some(_) => {
+                    self.command_history_idx = None;
+                    self.command_text.clear();
+                    return true;
+                }
+                None => return false,
+            }
+        };
+        if let Some(idx) = next_idx {
+            self.command_history_idx = Some(idx);
+            self.command_text = self.command_history[idx].clone();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn execute_command(&mut self, cmd: ParsedCommand) -> bool {
+        match cmd {
+            ParsedCommand::UpdateApply {
+                version,
+                prerelease,
+                force,
+            } => self.execute_update_command(version, prerelease, force),
+            ParsedCommand::UpdateCheck => {
+                if self.config.offline {
+                    self.set_warning(
+                        "Offline mode is enabled; disable `offline` to check updates".to_string(),
+                    );
+                    return true;
+                }
+                self.pending_update_check = true;
+                self.set_notice("Checking GitHub Releases for updates…".to_string());
+                true
+            }
+            ParsedCommand::UpdateDismiss => {
+                self.update_dismissed = true;
+                self.set_notice("Update badge dismissed for this session".to_string());
+                true
+            }
+            ParsedCommand::Restart => {
+                self.pending_external_action = Some(ExternalAction::Restart);
+                false
+            }
+            ParsedCommand::Refresh => self.refresh_from_sources(false),
+            ParsedCommand::Reparse => self.refresh_from_sources(true),
+            ParsedCommand::Currency { code, fx_rate } => {
+                self.apply_currency_command(&code, fx_rate)
+            }
+            ParsedCommand::Theme(None) => self.cycle_theme(),
+            ParsedCommand::Theme(Some(theme)) => self.apply_theme_preset(theme),
+            ParsedCommand::Scope(scope) => {
+                let _ = self.select_scope(scope);
+                self.set_notice(format!("Scope: {}", scope.label()));
+                true
+            }
+            ParsedCommand::View(target) => self.execute_view_command(target),
+            ParsedCommand::Provider(filters) => self.apply_provider_command_filter(&filters),
+            ParsedCommand::Export => self.export_current_view(),
+            ParsedCommand::Doctor => self.queue_cli_subcommand("doctor"),
+            ParsedCommand::Discover => self.queue_cli_subcommand("discover"),
+            ParsedCommand::Budget => self.queue_cli_subcommand("budget"),
+            ParsedCommand::Settings => self.open_settings_at(None),
+            ParsedCommand::Help(None) => {
+                self.show_help = true;
+                self.help_close_hovered = false;
+                true
+            }
+            ParsedCommand::Help(Some(topic)) => {
+                if let Some(spec) = command::find_spec(&topic) {
+                    self.set_notice(format!("{} — {}", spec.usage, spec.summary));
+                } else {
+                    self.set_warning(format!("Unknown command ':{topic}' (try :help)"));
+                }
+                true
+            }
+            ParsedCommand::Quit => {
+                self.should_quit = true;
+                false
+            }
+        }
+    }
+
+    fn execute_update_command(
+        &mut self,
+        version: Option<String>,
+        prerelease: bool,
+        force: bool,
+    ) -> bool {
+        if self.config.offline {
+            self.set_warning(
+                "Offline mode is enabled; disable `offline` to run :update".to_string(),
+            );
+            return true;
+        }
+        self.pending_external_action = Some(ExternalAction::RunUpdate(UpdateOptions {
+            check: false,
+            version,
+            prerelease,
+            force,
+            allow_unverified: false,
+            json: false,
+            offline: false,
+        }));
+        true
+    }
+
+    fn execute_view_command(&mut self, target: ViewTarget) -> bool {
+        match target {
+            ViewTarget::Models | ViewTarget::History | ViewTarget::Sessions => {
+                let was_fs = self.fullscreen != FullscreenView::None;
+                self.fullscreen = FullscreenView::None;
+                let tab = match target {
+                    ViewTarget::Models => TableTab::Models,
+                    ViewTarget::History => TableTab::History,
+                    ViewTarget::Sessions => TableTab::Sessions,
+                    _ => unreachable!(),
+                };
+                self.switch_table_tab(tab) || was_fs
+            }
+            ViewTarget::Heatmap => {
+                self.open_fullscreen_view(FullscreenView::Heatmap);
+                true
+            }
+            ViewTarget::Spikes => {
+                self.open_fullscreen_view(FullscreenView::SpikeChart);
+                true
+            }
+            ViewTarget::Profile => {
+                self.open_fullscreen_view(FullscreenView::ActivityProfile);
+                true
+            }
+        }
+    }
+
+    fn queue_cli_subcommand(&mut self, subcommand: &str) -> bool {
+        self.pending_external_action = Some(ExternalAction::RunCliSubcommand(
+            self.build_cli_subcommand_args(subcommand),
+        ));
+        true
+    }
+
+    fn refresh_from_sources(&mut self, force_reparse: bool) -> bool {
+        if self.sample_mode {
+            self.rebuild_sample_records();
+            self.invalidate_visual_bases();
+            self.recompute_cards();
+            self.recompute_detail();
+            self.refresh_active_visual();
+            self.set_notice("Sample data refreshed".to_string());
+            return true;
+        }
+        match self.poll_sources_with_reparse(force_reparse) {
+            Ok(()) => {
+                if force_reparse {
+                    self.invalidate_visual_bases();
+                    self.custom_range_loaded_bounds = None;
+                }
+                let _ = self.reload_from_cache();
+                self.refresh_active_visual();
+                self.set_notice(if force_reparse {
+                    "Reparsed all sources".to_string()
+                } else {
+                    "Refreshed usage data".to_string()
+                });
+            }
+            Err(err) => self.set_warning(format!("Refresh failed: {err}")),
+        }
+        true
+    }
+
+    fn apply_currency_command(&mut self, code: &str, fx_rate: Option<f64>) -> bool {
+        self.config.display_currency = code.to_string();
+        self.config.fx_rate = fx_rate;
+        self.settings_state.draft.display_currency = code.to_string();
+        self.settings_state.draft.fx_rate = fx_rate;
+        crate::currency::set_active_from_config(
+            Some(self.config.display_currency.as_str()),
+            self.config.fx_rate,
+            self.config.offline || self.sample_mode,
+        );
+        self.dirty = true;
+        if self.persist_config {
+            if let Err(err) = self.config.set_key("display_currency", code) {
+                self.set_warning(format!("Currency set to {code} (save failed: {err})"));
+                return true;
+            }
+            let rate_str = match fx_rate {
+                Some(r) => r.to_string(),
+                None => "unset".to_string(),
+            };
+            if let Err(err) = self.config.set_key("fx_rate", &rate_str) {
+                self.set_warning(format!("Currency {code} saved, FX save failed: {err}"));
+                return true;
+            }
+        }
+        let symbol = crate::currency::active_symbol();
+        if let Some(r) = fx_rate {
+            self.set_notice(format!("Currency: {code} ({symbol}, fx {r})"));
+        } else {
+            self.set_notice(format!("Currency: {code} ({symbol})"));
+        }
+        true
+    }
+
+    fn apply_provider_command_filter(&mut self, filters: &[String]) -> bool {
+        if filters.is_empty() {
+            self.disabled_providers.clear();
+            self.apply_provider_filter_change();
+            self.set_notice("Showing all providers".to_string());
+            return true;
+        }
+
+        let mut all_ids: Vec<String> = self
+            .cached_provider_options
+            .iter()
+            .map(|p| p.id.clone())
+            .collect();
+        if all_ids.is_empty() {
+            for src in self.registry.all() {
+                all_ids.push(src.name().to_string());
+            }
+        }
+
+        let matched: HashSet<String> = all_ids
+            .iter()
+            .filter(|id| {
+                let label = display::display_client(id);
+                let id_l = id.to_ascii_lowercase();
+                let label_l = label.to_ascii_lowercase();
+                filters.iter().any(|q| {
+                    let q_l = q.to_ascii_lowercase();
+                    id_l == q_l || label_l == q_l || id_l.contains(&q_l) || label_l.contains(&q_l)
+                })
+            })
+            .cloned()
+            .collect();
+
+        if matched.is_empty() {
+            self.set_warning(format!("No matching provider for '{}'", filters.join(", ")));
+            return true;
+        }
+
+        self.disabled_providers = all_ids
+            .into_iter()
+            .filter(|id| !matched.contains(id))
+            .collect();
+        self.apply_provider_filter_change();
+        let active_labels: Vec<String> = matched
+            .iter()
+            .map(|id| display::display_client(id).into_owned())
+            .collect();
+        self.set_notice(format!("Provider filter: {}", active_labels.join(", ")));
+        true
+    }
+
+    #[must_use]
+    fn build_cli_subcommand_args(&self, subcommand: &str) -> Vec<String> {
+        let mut args = vec![subcommand.to_string()];
+        if self.config.offline {
+            args.push("--offline".to_string());
+        }
+        if !self.config.display_currency.eq_ignore_ascii_case("USD") {
+            args.push("--currency".to_string());
+            args.push(self.config.display_currency.clone());
+            if let Some(rate) = self.config.fx_rate {
+                args.push("--fx-rate".to_string());
+                args.push(rate.to_string());
+            }
+        }
+        args
+    }
+
     #[allow(clippy::too_many_lines)]
     fn handle_settings_key(&mut self, key: KeyEvent) -> bool {
         if self.settings_state.confirming_save {
@@ -3825,11 +4269,16 @@ impl App {
     /// Called at startup in `App::new` so a fresh cache includes old records
     /// on the first render; ongoing polling happens off-thread in `watcher`.
     fn poll_sources(&mut self) -> crate::error::Result<()> {
+        let force_reparse = self.config.reparse && !self.initial_load_done;
+        self.poll_sources_with_reparse(force_reparse)
+    }
+
+    fn poll_sources_with_reparse(&mut self, force_reparse: bool) -> crate::error::Result<()> {
         let mut cache = cache::Cache::open_with_busy_timeout(TUI_CACHE_BUSY_TIMEOUT)?;
         for provider in self.registry.all() {
             let _ = cache.sync_parser_version(provider.name(), provider.parser_version());
         }
-        let cached_mtimes = if self.config.reparse && !self.initial_load_done {
+        let cached_mtimes = if force_reparse {
             HashMap::new()
         } else {
             cache.cached_file_mtimes()?
@@ -7615,5 +8064,140 @@ mod tests {
         assert!(app.dirty);
 
         crate::currency::reset_to_usd();
+    }
+
+    #[test]
+    fn command_bar_handles_typing_completion_history_and_commands() {
+        let _guard = super::super::theme::TEST_THEME_LOCK.lock().unwrap();
+        let mut app = App::new_sample(&Config::default(), Scope::Today);
+        let area = Rect::new(0, 0, 120, 32);
+
+        // `:` opens raw command bar without hotkey normalization, Tab completes.
+        assert!(app.handle_key(KeyEvent::from(KeyCode::Char(':'))));
+        assert!(app.command_active);
+        for ch in "them".chars() {
+            assert!(app.handle_key(KeyEvent::from(KeyCode::Char(ch))));
+        }
+        assert!(app.handle_key(KeyEvent::from(KeyCode::Tab)));
+        assert_eq!(app.command_text, "theme");
+        assert!(app.handle_key(KeyEvent::from(KeyCode::Tab)));
+        assert_eq!(app.command_text, "theme dark");
+        assert!(app.handle_key(KeyEvent::from(KeyCode::Tab)));
+        assert_eq!(app.command_text, "theme light");
+        assert!(app.handle_key(KeyEvent::from(KeyCode::Enter)));
+        assert!(!app.command_active);
+        assert_eq!(app.config.theme, crate::config::TuiTheme::Light);
+
+        // History recall via Up/Down inside `:` mode.
+        assert!(app.handle_key(KeyEvent::from(KeyCode::Char(':'))));
+        assert!(app.handle_key(KeyEvent::from(KeyCode::Up)));
+        assert_eq!(app.command_text, "theme light");
+        assert!(app.handle_key(KeyEvent::from(KeyCode::Esc)));
+        assert!(!app.command_active);
+        assert!(app.command_text.is_empty());
+
+        // `:currency EUR 0.91` updates active display currency cleanly.
+        assert!(app.handle_key(KeyEvent::from(KeyCode::Char(':'))));
+        for ch in "currency EUR 0.91".chars() {
+            assert!(app.handle_key(KeyEvent::from(KeyCode::Char(ch))));
+        }
+        assert!(app.handle_key(KeyEvent::from(KeyCode::Enter)));
+        assert_eq!(crate::currency::active_code(), "EUR");
+        assert_eq!(crate::currency::format_cost_active(10.0), "€9.10");
+
+        // `:scope week`, `:view heatmap`, and `:` from fullscreen work smoothly.
+        app.execute_command(ParsedCommand::Scope(Scope::Week));
+        assert_eq!(app.scope, Scope::Week);
+        app.execute_command(ParsedCommand::View(ViewTarget::Heatmap));
+        assert_eq!(app.fullscreen, FullscreenView::Heatmap);
+        assert!(app.handle_key_in(KeyEvent::from(KeyCode::Char(':')), area));
+        assert!(app.command_active);
+        assert!(app.handle_key_in(KeyEvent::from(KeyCode::Esc), area));
+
+        // `:doctor` and `:restart` queue clean ExternalActions; `:q` quits.
+        app.execute_command(ParsedCommand::Doctor);
+        assert!(matches!(
+            app.take_pending_external_action(),
+            Some(ExternalAction::RunCliSubcommand(ref a)) if a.first().map(String::as_str) == Some("doctor")
+        ));
+        app.execute_command(ParsedCommand::Restart);
+        assert!(matches!(
+            app.take_pending_external_action(),
+            Some(ExternalAction::Restart)
+        ));
+        app.execute_command(ParsedCommand::Quit);
+        assert!(app.should_quit);
+
+        crate::currency::reset_to_usd();
+        super::super::theme::set_theme(crate::config::TuiTheme::Dark);
+    }
+
+    #[test]
+    fn update_check_events_header_click_and_update_commands_behave_cleanly() {
+        let _guard = super::super::theme::TEST_THEME_LOCK.lock().unwrap();
+        let mut app = App::new_sample(&Config::default(), Scope::Today);
+        let area = Rect::new(0, 0, 120, 32);
+
+        // Silent background failure must not emit warning toast.
+        assert!(!app.handle_event(
+            &Event::UpdateCheckFinished {
+                result: Err("timeout".to_string()),
+                explicit: false,
+            },
+            area
+        ));
+        assert!(app.active_warning().is_none());
+
+        // Background check with new release populates header badge without noisy toast.
+        let info = UpdateCheckInfo {
+            current_version: "0.10.0".to_string(),
+            latest_version: "0.11.0".to_string(),
+            update_available: true,
+            install_method: crate::update::InstallMethod::Cargo,
+            release_url: "https://example.invalid/v0.11.0".to_string(),
+        };
+        assert!(app.handle_event(
+            &Event::UpdateCheckFinished {
+                result: Ok(info.clone()),
+                explicit: false,
+            },
+            area
+        ));
+        assert_eq!(app.available_update, Some(info));
+        assert!(!app.update_dismissed);
+        assert!(app.active_notice().is_none());
+
+        // Clicking HeaderAction::OpenUpdate prefills `:update` cleanly.
+        assert!(app.handle_header_action(HeaderAction::OpenUpdate));
+        assert!(app.command_active);
+        assert_eq!(app.command_text, "update");
+        assert!(app.handle_key_in(KeyEvent::from(KeyCode::Esc), area));
+
+        // `:update check` queues explicit refresh; `:update dismiss` hides banner; `:update` queues RunUpdate.
+        app.execute_command(ParsedCommand::UpdateCheck);
+        assert!(app.take_pending_update_check());
+        app.execute_command(ParsedCommand::UpdateDismiss);
+        assert!(app.update_dismissed);
+        app.execute_command(ParsedCommand::UpdateApply {
+            version: None,
+            prerelease: false,
+            force: false,
+        });
+        assert!(matches!(
+            app.take_pending_external_action(),
+            Some(ExternalAction::RunUpdate(_))
+        ));
+
+        // Explicit check error surfaces warning toast cleanly.
+        assert!(app.handle_event(
+            &Event::UpdateCheckFinished {
+                result: Err("offline".to_string()),
+                explicit: true,
+            },
+            area
+        ));
+        assert!(app
+            .active_warning()
+            .is_some_and(|w| w.contains("Update check failed")));
     }
 }

@@ -886,7 +886,7 @@ fn poll_changes(
     }
 
     file_stamps.retain(|path, _| current_files.contains(path));
-    emitted.sort_by(|a, b| a.timestamp.cmp(&b.timestamp));
+    emitted.sort_by_key(|a| a.timestamp);
     emitted
 }
 

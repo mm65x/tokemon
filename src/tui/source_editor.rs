@@ -3,15 +3,16 @@
 use std::path::PathBuf;
 
 use crossterm::event::{KeyCode, KeyEvent, MouseButton, MouseEvent, MouseEventKind};
-use ratatui::layout::{Constraint, Direction, Layout, Rect};
+use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, List, ListItem, Paragraph, Wrap};
+use ratatui::widgets::{Block, Borders, Clear, List, ListItem, Paragraph};
 use ratatui::Frame;
 
 use crate::source::custom::{self, CustomSourceDefinition};
 use crate::source::Source;
 use crate::tui::event::Event;
+use crate::tui::hit::{block_top_title_area, surface_pill_hover_style, LineBuilder};
 use crate::tui::theme;
 
 const FIELD_COUNT: usize = 18;
@@ -69,6 +70,11 @@ pub struct State {
     entries: Vec<Entry>,
     selected_source: usize,
     selected_field: usize,
+    sources_scroll: usize,
+    fields_scroll: usize,
+    hovered_source: Option<usize>,
+    hovered_field: Option<usize>,
+    hovered_close: bool,
     editing: bool,
     buffer: String,
     status: Option<String>,
@@ -94,6 +100,11 @@ impl State {
             entries,
             selected_source: 0,
             selected_field: 0,
+            sources_scroll: 0,
+            fields_scroll: 0,
+            hovered_source: None,
+            hovered_field: None,
+            hovered_close: false,
             editing: false,
             buffer: String::new(),
             status: Some("Press n for a template, t to test, s to save".to_string()),
@@ -110,13 +121,58 @@ impl State {
     /// Handle one input or timer event.
     pub fn handle_event(&mut self, event: &Event, area: Rect) {
         match event {
-            Event::Key(key) => self.handle_key(*key),
+            Event::Key(key) => {
+                self.hovered_source = None;
+                self.hovered_field = None;
+                self.hovered_close = false;
+                self.handle_key(*key, area);
+            }
             Event::Mouse(mouse) => self.handle_mouse(*mouse, area),
-            Event::Tick | Event::Resize(_, _) | Event::DataChanged | Event::Warning(_) => {}
+            Event::Resize(_, _) => {
+                self.hovered_source = None;
+                self.hovered_field = None;
+                self.hovered_close = false;
+                self.clamp_scrolls(area);
+            }
+            Event::Tick
+            | Event::DataChanged
+            | Event::Warning(_)
+            | Event::UpdateCheckFinished { .. } => {}
         }
     }
 
-    fn handle_key(&mut self, key: KeyEvent) {
+    fn clamp_scrolls(&mut self, area: Rect) {
+        let layout = editor_layout(area);
+        let src_h = usize::from(layout.sources_inner.height).max(1);
+        let fld_h = usize::from(layout.fields_inner.height).max(1);
+        self.sources_scroll = self
+            .sources_scroll
+            .min(self.entries.len().saturating_sub(src_h));
+        self.fields_scroll = self.fields_scroll.min(FIELD_COUNT.saturating_sub(fld_h));
+    }
+
+    fn ensure_selection_visible(&mut self, area: Rect) {
+        let layout = editor_layout(area);
+        let src_h = usize::from(layout.sources_inner.height);
+        if src_h > 0 {
+            if self.selected_source < self.sources_scroll {
+                self.sources_scroll = self.selected_source;
+            } else if self.selected_source >= self.sources_scroll.saturating_add(src_h) {
+                self.sources_scroll = self.selected_source.saturating_add(1).saturating_sub(src_h);
+            }
+        }
+        let fld_h = usize::from(layout.fields_inner.height);
+        if fld_h > 0 {
+            if self.selected_field < self.fields_scroll {
+                self.fields_scroll = self.selected_field;
+            } else if self.selected_field >= self.fields_scroll.saturating_add(fld_h) {
+                self.fields_scroll = self.selected_field.saturating_add(1).saturating_sub(fld_h);
+            }
+        }
+        self.clamp_scrolls(area);
+    }
+
+    fn handle_key(&mut self, key: KeyEvent, area: Rect) {
         if self.editing {
             match key.code {
                 KeyCode::Enter => self.finish_edit(),
@@ -137,38 +193,157 @@ impl State {
             KeyCode::Esc | KeyCode::Char('q') => self.should_quit = true,
             KeyCode::Up | KeyCode::Char('k') => {
                 self.selected_field = self.selected_field.saturating_sub(1);
+                self.ensure_selection_visible(area);
             }
             KeyCode::Down | KeyCode::Char('j') => {
                 self.selected_field = (self.selected_field + 1).min(FIELD_COUNT - 1);
+                self.ensure_selection_visible(area);
             }
-            KeyCode::Tab => self.selected_field = (self.selected_field + 1) % FIELD_COUNT,
-            KeyCode::Left | KeyCode::Char('[') => self.select_previous_source(),
-            KeyCode::Right | KeyCode::Char(']') => self.select_next_source(),
+            KeyCode::Tab => {
+                self.selected_field = (self.selected_field + 1) % FIELD_COUNT;
+                self.ensure_selection_visible(area);
+            }
+            KeyCode::Left | KeyCode::Char('[') => {
+                self.select_previous_source();
+                self.ensure_selection_visible(area);
+            }
+            KeyCode::Right | KeyCode::Char(']') => {
+                self.select_next_source();
+                self.ensure_selection_visible(area);
+            }
             KeyCode::Enter => self.begin_edit(),
-            KeyCode::Char('n') => self.add_template(false),
-            KeyCode::Char('N') => self.add_template(true),
+            KeyCode::Char('n') => {
+                self.add_template(false);
+                self.ensure_selection_visible(area);
+            }
+            KeyCode::Char('N') => {
+                self.add_template(true);
+                self.ensure_selection_visible(area);
+            }
             KeyCode::Char('t') => self.test_current(),
             KeyCode::Char('s') => self.save_current(),
-            KeyCode::Char('d') => self.delete_current(),
+            KeyCode::Char('d') => {
+                self.delete_current();
+                self.ensure_selection_visible(area);
+            }
             _ => {}
         }
     }
 
     fn handle_mouse(&mut self, event: MouseEvent, area: Rect) {
-        if !matches!(event.kind, MouseEventKind::Down(MouseButton::Left)) {
+        let layout = editor_layout(area);
+        let close_hit = layout.popup.width >= 16
+            && event.row == layout.popup.y
+            && build_close_control()
+                .hit_at(
+                    block_top_title_area(layout.popup),
+                    Alignment::Right,
+                    event.column,
+                    event.row,
+                )
+                .is_some();
+
+        match event.kind {
+            MouseEventKind::Moved => {
+                self.handle_mouse_move(layout, event.column, event.row, close_hit);
+            }
+            MouseEventKind::Down(MouseButton::Right) => {
+                if self.editing {
+                    self.editing = false;
+                    self.buffer.clear();
+                } else {
+                    self.should_quit = true;
+                }
+            }
+            MouseEventKind::Down(MouseButton::Left) => {
+                self.handle_mouse_click(layout, event.column, event.row, close_hit, area);
+            }
+            MouseEventKind::ScrollUp => {
+                if contains(layout.sources_outer, event.column, event.row) {
+                    self.sources_scroll = self.sources_scroll.saturating_sub(1);
+                } else if contains(layout.fields_outer, event.column, event.row) {
+                    self.fields_scroll = self.fields_scroll.saturating_sub(1);
+                }
+            }
+            MouseEventKind::ScrollDown => {
+                if contains(layout.sources_outer, event.column, event.row) {
+                    let max = self
+                        .entries
+                        .len()
+                        .saturating_sub(usize::from(layout.sources_inner.height).max(1));
+                    self.sources_scroll = self.sources_scroll.saturating_add(1).min(max);
+                } else if contains(layout.fields_outer, event.column, event.row) {
+                    let max =
+                        FIELD_COUNT.saturating_sub(usize::from(layout.fields_inner.height).max(1));
+                    self.fields_scroll = self.fields_scroll.saturating_add(1).min(max);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_mouse_move(&mut self, layout: EditorLayout, col: u16, row: u16, close_hit: bool) {
+        self.hovered_close = close_hit;
+        self.hovered_source = if contains(layout.sources_inner, col, row) {
+            let idx = self
+                .sources_scroll
+                .saturating_add(usize::from(row - layout.sources_inner.y));
+            (idx < self.entries.len()).then_some(idx)
+        } else {
+            None
+        };
+        self.hovered_field = if contains(layout.fields_inner, col, row) {
+            let idx = self
+                .fields_scroll
+                .saturating_add(usize::from(row - layout.fields_inner.y));
+            (idx < FIELD_COUNT).then_some(idx)
+        } else {
+            None
+        };
+    }
+
+    fn handle_mouse_click(
+        &mut self,
+        layout: EditorLayout,
+        col: u16,
+        row: u16,
+        close_hit: bool,
+        area: Rect,
+    ) {
+        if close_hit || !contains(layout.popup, col, row) {
+            if self.editing && !close_hit {
+                self.editing = false;
+                self.buffer.clear();
+            } else {
+                self.editing = false;
+                self.buffer.clear();
+                self.should_quit = true;
+            }
             return;
         }
-        let (sources, fields) = editor_layout(area);
-        if contains(sources, event.column, event.row) {
-            let row = event.row.saturating_sub(sources.y) as usize;
-            if row < self.entries.len() {
-                self.selected_source = row;
+        if contains(layout.sources_inner, col, row) {
+            let idx = self
+                .sources_scroll
+                .saturating_add(usize::from(row - layout.sources_inner.y));
+            if idx < self.entries.len() {
+                if self.editing {
+                    self.editing = false;
+                    self.buffer.clear();
+                }
+                self.selected_source = idx;
                 self.selected_field = 0;
+                self.ensure_selection_visible(area);
             }
-        } else if contains(fields, event.column, event.row) {
-            let row = event.row.saturating_sub(fields.y) as usize;
-            if row < FIELD_COUNT {
-                self.selected_field = row;
+        } else if contains(layout.fields_inner, col, row) {
+            let idx = self
+                .fields_scroll
+                .saturating_add(usize::from(row - layout.fields_inner.y));
+            if idx < FIELD_COUNT {
+                if self.editing && idx != self.selected_field {
+                    self.finish_edit();
+                }
+                self.selected_field = idx;
+                self.ensure_selection_visible(area);
                 self.begin_edit();
             }
         }
@@ -317,92 +492,27 @@ async fn run_async() -> anyhow::Result<()> {
 /// Render the source editor.
 pub fn render(frame: &mut Frame, state: &State) {
     let area = frame.area();
-    let popup = centered_rect(area);
-    frame.render_widget(Clear, popup);
-    let block = Block::default()
-        .title(Span::styled(" Source configuration ", theme::header()))
+    let layout = editor_layout(area);
+    frame.render_widget(Clear, layout.popup);
+    let close_hovered = state.hovered_close.then_some(());
+    let mut block = Block::default()
+        .title(Span::styled(
+            " Source configuration ",
+            theme::surface_header(),
+        ))
         .borders(Borders::ALL)
+        .border_type(ratatui::widgets::BorderType::Rounded)
         .border_style(theme::border())
         .style(theme::card());
-    frame.render_widget(block, popup);
-
-    let inner = Rect::new(
-        popup.x.saturating_add(1),
-        popup.y.saturating_add(1),
-        popup.width.saturating_sub(2),
-        popup.height.saturating_sub(2),
-    );
-    let columns = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(30), Constraint::Percentage(70)])
-        .split(inner);
-    let source_items = state.entries.iter().enumerate().map(|(index, entry)| {
-        let style = if index == state.selected_source {
-            Style::default()
-                .fg(theme::fg_bright())
-                .bg(theme::accent_dim())
-        } else {
-            theme::text()
-        };
-        ListItem::new(Line::from(Span::styled(
-            format!(
-                " {}",
-                entry
-                    .definition
-                    .display_name
-                    .as_deref()
-                    .unwrap_or(&entry.definition.name)
-            ),
-            style,
-        )))
-    });
-    let sources = List::new(source_items).block(
-        Block::default()
-            .title(" Sources ")
-            .borders(Borders::ALL)
-            .border_style(theme::border()),
-    );
-    frame.render_widget(sources, columns[0]);
-
-    let entry = state.current();
-    let mut lines = Vec::with_capacity(FIELD_COUNT + 4);
-    for (index, (field, label)) in FIELDS.iter().enumerate() {
-        let value = if state.editing && index == state.selected_field {
-            format!("{}|", state.buffer)
-        } else {
-            field_value(&entry.definition, *field)
-        };
-        let style = if index == state.selected_field {
-            Style::default()
-                .fg(theme::fg_bright())
-                .bg(theme::accent_dim())
-        } else {
-            theme::text()
-        };
-        lines.push(Line::from(vec![
-            Span::styled(
-                format!(" {label}: "),
-                style.add_modifier(ratatui::style::Modifier::BOLD),
-            ),
-            Span::styled(value, style),
-        ]));
+    if layout.popup.width >= 16 {
+        block = block
+            .title_top(build_close_control().into_line(close_hovered.as_ref(), Alignment::Right));
     }
-    let fields = Paragraph::new(lines)
-        .block(
-            Block::default()
-                .title(" Definition ")
-                .borders(Borders::ALL)
-                .border_style(theme::border()),
-        )
-        .wrap(Wrap { trim: false });
-    frame.render_widget(fields, columns[1]);
+    frame.render_widget(block, layout.popup);
 
-    let footer = Rect::new(
-        inner.x,
-        inner.y + inner.height.saturating_sub(2),
-        inner.width,
-        2,
-    );
+    render_sources_pane(frame, layout, state);
+    render_fields_pane(frame, layout, state);
+
     let status = state.status.as_deref().unwrap_or("");
     frame.render_widget(
         Paragraph::new(vec![
@@ -412,8 +522,133 @@ pub fn render(frame: &mut Frame, state: &State) {
                 theme::status_key(),
             )),
         ]),
-        footer,
+        layout.footer,
     );
+}
+
+fn render_sources_pane(frame: &mut Frame, layout: EditorLayout, state: &State) {
+    let src_vis = usize::from(layout.sources_inner.height).max(1);
+    let src_scroll = state
+        .sources_scroll
+        .min(state.entries.len().saturating_sub(src_vis));
+    let source_items = state
+        .entries
+        .iter()
+        .enumerate()
+        .skip(src_scroll)
+        .take(src_vis)
+        .map(|(index, entry)| {
+            let style = if index == state.selected_source {
+                Style::default()
+                    .fg(theme::selection_fg())
+                    .bg(theme::accent_dim())
+            } else if state.hovered_source == Some(index) {
+                Style::default()
+                    .fg(theme::fg_bright())
+                    .bg(theme::surface_hover())
+            } else {
+                theme::text()
+            };
+            ListItem::new(Line::from(Span::styled(
+                format!(
+                    " {}",
+                    entry
+                        .definition
+                        .display_name
+                        .as_deref()
+                        .unwrap_or(&entry.definition.name)
+                ),
+                style,
+            )))
+        });
+    let sources = List::new(source_items).block(
+        Block::default()
+            .title(" Sources ")
+            .borders(Borders::ALL)
+            .border_type(ratatui::widgets::BorderType::Rounded)
+            .border_style(theme::border()),
+    );
+    frame.render_widget(sources, layout.sources_outer);
+}
+
+fn render_fields_pane(frame: &mut Frame, layout: EditorLayout, state: &State) {
+    let entry = state.current();
+    let fld_vis = usize::from(layout.fields_inner.height).max(1);
+    let fld_scroll = state.fields_scroll.min(FIELD_COUNT.saturating_sub(fld_vis));
+    let field_max_w = usize::from(layout.fields_inner.width);
+    let mut lines = Vec::with_capacity(fld_vis);
+    for (index, (field, label)) in FIELDS.iter().enumerate().skip(fld_scroll).take(fld_vis) {
+        let raw_value = if state.editing && index == state.selected_field {
+            format!("{}|", state.buffer)
+        } else {
+            field_value(&entry.definition, *field)
+        };
+        let style = if index == state.selected_field {
+            Style::default()
+                .fg(theme::selection_fg())
+                .bg(theme::accent_dim())
+        } else if state.hovered_field == Some(index) {
+            Style::default()
+                .fg(theme::fg_bright())
+                .bg(theme::surface_hover())
+        } else {
+            theme::text()
+        };
+        let (lbl, val) = clip_field_line(
+            label,
+            &raw_value,
+            state.editing && index == state.selected_field,
+            field_max_w,
+        );
+        lines.push(Line::from(vec![
+            Span::styled(lbl, style.add_modifier(ratatui::style::Modifier::BOLD)),
+            Span::styled(val, style),
+        ]));
+    }
+    let fields = Paragraph::new(lines).block(
+        Block::default()
+            .title(" Definition ")
+            .borders(Borders::ALL)
+            .border_type(ratatui::widgets::BorderType::Rounded)
+            .border_style(theme::border()),
+    );
+    frame.render_widget(fields, layout.fields_outer);
+}
+
+fn build_close_control() -> LineBuilder<()> {
+    let base = Style::default().fg(theme::dim()).bg(theme::surface());
+    let hover = surface_pill_hover_style(base);
+    let mut b = LineBuilder::new();
+    b.push_raw(" ", base);
+    b.push_action("[×]", base, hover, ());
+    b.push_raw(" ", base);
+    b
+}
+
+fn clip_field_line(label: &str, value: &str, editing: bool, max_w: usize) -> (String, String) {
+    let prefix = format!(" {label}: ");
+    let prefix_w = prefix.chars().count();
+    let val_budget = max_w.saturating_sub(prefix_w);
+    if val_budget == 0 {
+        return (prefix.chars().take(max_w).collect(), String::new());
+    }
+    let val_chars: Vec<char> = value.chars().collect();
+    if val_chars.len() <= val_budget {
+        return (prefix, value.to_string());
+    }
+    if val_budget == 1 {
+        return (prefix, "…".to_string());
+    }
+    let clipped = if editing {
+        let tail: String = val_chars[val_chars.len().saturating_sub(val_budget - 1)..]
+            .iter()
+            .collect();
+        format!("…{tail}")
+    } else {
+        let head: String = val_chars[..val_budget - 1].iter().collect();
+        format!("{head}…")
+    };
+    (prefix, clipped)
 }
 
 fn generic_entry() -> Entry {
@@ -494,7 +729,17 @@ fn set_field(
     Ok(())
 }
 
-fn editor_layout(area: Rect) -> (Rect, Rect) {
+#[derive(Clone, Copy)]
+struct EditorLayout {
+    popup: Rect,
+    sources_outer: Rect,
+    sources_inner: Rect,
+    fields_outer: Rect,
+    fields_inner: Rect,
+    footer: Rect,
+}
+
+fn editor_layout(area: Rect) -> EditorLayout {
     let popup = centered_rect(area);
     let inner = Rect::new(
         popup.x.saturating_add(1),
@@ -502,11 +747,24 @@ fn editor_layout(area: Rect) -> (Rect, Rect) {
         popup.width.saturating_sub(2),
         popup.height.saturating_sub(2),
     );
+    let vert = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Min(5), Constraint::Length(2)])
+        .split(inner);
     let columns = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([Constraint::Percentage(30), Constraint::Percentage(70)])
-        .split(inner);
-    (columns[0], columns[1])
+        .split(vert[0]);
+    let sources_inner = Block::default().borders(Borders::ALL).inner(columns[0]);
+    let fields_inner = Block::default().borders(Borders::ALL).inner(columns[1]);
+    EditorLayout {
+        popup,
+        sources_outer: columns[0],
+        sources_inner,
+        fields_outer: columns[1],
+        fields_inner,
+        footer: vert[1],
+    }
 }
 
 fn centered_rect(area: Rect) -> Rect {
@@ -554,5 +812,120 @@ mod tests {
 
         set_field(&mut definition, Field::Provider, "").unwrap();
         assert!(definition.provider.is_none());
+    }
+
+    #[test]
+    fn mouse_interactivity_clipping_scroll_and_close_work() {
+        let _guard = crate::tui::theme::TEST_THEME_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut state = State {
+            entries: vec![generic_entry(), generic_entry(), generic_entry()],
+            selected_source: 0,
+            selected_field: 0,
+            sources_scroll: 0,
+            fields_scroll: 0,
+            hovered_source: None,
+            hovered_field: None,
+            hovered_close: false,
+            editing: false,
+            buffer: String::new(),
+            status: None,
+            should_quit: false,
+        };
+        let area = Rect::new(0, 0, 96, 26);
+        let layout = editor_layout(area);
+        let clk = |kind, column, row| {
+            crate::tui::event::Event::Mouse(crossterm::event::MouseEvent {
+                kind,
+                column,
+                row,
+                modifiers: crossterm::event::KeyModifiers::NONE,
+            })
+        };
+
+        // Top border row never shifts source selection; inner row 1 selects source 1; footer does not.
+        state.handle_event(
+            &clk(
+                crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+                layout.sources_outer.x + 2,
+                layout.sources_outer.y,
+            ),
+            area,
+        );
+        assert_eq!(state.selected_source, 0);
+        state.handle_event(
+            &clk(
+                crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+                layout.sources_inner.x + 2,
+                layout.sources_inner.y + 1,
+            ),
+            area,
+        );
+        assert_eq!(state.selected_source, 1);
+        state.handle_event(
+            &clk(
+                crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+                layout.footer.x + 2,
+                layout.footer.y,
+            ),
+            area,
+        );
+        assert_eq!(state.selected_source, 1);
+
+        // Long edited field clips horizontally on a single row with `|` cursor still visible.
+        state.selected_field = 2; // Field::Roots
+        state.editing = true;
+        state.buffer = "/long/path/segment/".repeat(10);
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(area.width, area.height))
+                .unwrap();
+        terminal.draw(|f| render(f, &state)).unwrap();
+        let buf = terminal.backend().buffer();
+        let roots_row_y = (layout.fields_inner.y
+            ..layout.fields_inner.y + layout.fields_inner.height)
+            .find(|&y| {
+                let row: String = (layout.fields_inner.x
+                    ..layout.fields_inner.x + layout.fields_inner.width)
+                    .map(|x| buf[(x, y)].symbol())
+                    .collect();
+                row.contains("Roots (comma-separated)")
+            })
+            .expect("rendered Roots row");
+        let roots_row: String = (layout.fields_inner.x
+            ..layout.fields_inner.x + layout.fields_inner.width)
+            .map(|x| buf[(x, roots_row_y)].symbol())
+            .collect();
+        let next_row: String = (layout.fields_inner.x
+            ..layout.fields_inner.x + layout.fields_inner.width)
+            .map(|x| buf[(x, roots_row_y + 1)].symbol())
+            .collect();
+        assert!(roots_row.contains('|'), "{roots_row}");
+        assert!(next_row.contains("File extension"), "{next_row}");
+
+        // Wheel scroll on fields pane scrolls viewport without mutating selection, and right-click closes.
+        state.editing = false;
+        let compact_area = Rect::new(0, 0, 96, 16);
+        let compact_layout = editor_layout(compact_area);
+        let before_field = state.selected_field;
+        state.handle_event(
+            &clk(
+                crossterm::event::MouseEventKind::ScrollDown,
+                compact_layout.fields_inner.x + 2,
+                compact_layout.fields_inner.y + 2,
+            ),
+            compact_area,
+        );
+        assert_eq!(state.selected_field, before_field);
+        assert_eq!(state.fields_scroll, 1);
+        state.handle_event(
+            &clk(
+                crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Right),
+                layout.fields_inner.x + 2,
+                layout.fields_inner.y + 2,
+            ),
+            area,
+        );
+        assert!(state.should_quit);
     }
 }

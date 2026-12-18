@@ -18,10 +18,45 @@ pub struct TerminalSession {
 }
 
 impl TerminalSession {
-    /// Restore the terminal and consume the session.
-    pub fn finish(mut self) -> io::Result<()> {
+    /// Temporarily restore the terminal so interactive child commands can use stdio.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if terminal restoration fails.
+    pub fn suspend(&mut self) -> io::Result<()> {
+        if !self.active {
+            return Ok(());
+        }
         restore()?;
         self.active = false;
+        Ok(())
+    }
+
+    /// Re-enter raw mode, alternate screen, and mouse capture after [`Self::suspend`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if terminal re-initialisation or clearing fails.
+    pub fn resume(&mut self) -> io::Result<()> {
+        if self.active {
+            return Ok(());
+        }
+        enable_raw_mode()?;
+        if let Err(error) = execute!(io::stdout(), EnterAlternateScreen, EnableMouseCapture) {
+            let _ = restore();
+            return Err(error);
+        }
+        self.active = true;
+        self.terminal.clear()?;
+        Ok(())
+    }
+
+    /// Restore the terminal and consume the session.
+    pub fn finish(mut self) -> io::Result<()> {
+        if self.active {
+            restore()?;
+            self.active = false;
+        }
         Ok(())
     }
 }

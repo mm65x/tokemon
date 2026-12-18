@@ -1,10 +1,14 @@
+use std::io;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::thread::JoinHandle;
 use std::time::Duration;
 
-use crossterm::event::{
-    Event as CrosstermEvent, EventStream, KeyEventKind, MouseButton, MouseEventKind,
-};
-use futures_lite::StreamExt;
+use crossterm::event::{Event as CrosstermEvent, KeyEventKind, MouseButton, MouseEventKind};
 use tokio::sync::mpsc;
+
+/// Poll slice for the input reader thread so `stop()` returns promptly.
+const INPUT_POLL_SLICE: Duration = Duration::from_millis(50);
 
 /// Application-level events.
 #[derive(Debug, Clone)]
@@ -23,6 +27,11 @@ pub enum Event {
     /// A warning from the background watcher or data loading.
     /// Displayed briefly in the status bar instead of printing to stderr.
     Warning(String),
+    /// Background or explicit update check finished.
+    UpdateCheckFinished {
+        result: Result<crate::update::UpdateCheckInfo, String>,
+        explicit: bool,
+    },
 }
 
 /// Drives the event loop, forwarding crossterm events and emitting periodic
@@ -31,6 +40,9 @@ pub struct EventHandler {
     rx: mpsc::UnboundedReceiver<Event>,
     tx: mpsc::UnboundedSender<Event>,
     tick_rate: Duration,
+    stop_flag: Option<Arc<AtomicBool>>,
+    input_thread: Option<JoinHandle<()>>,
+    tick_task: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl EventHandler {
@@ -40,52 +52,66 @@ impl EventHandler {
     #[must_use]
     pub fn new(tick_rate: Duration) -> Self {
         let (tx, rx) = mpsc::unbounded_channel();
-        Self { rx, tx, tick_rate }
+        Self {
+            rx,
+            tx,
+            tick_rate,
+            stop_flag: None,
+            input_thread: None,
+            tick_task: None,
+        }
     }
 
-    /// Get a clone of the sender for external use (e.g. file watcher, Phase 2).
+    /// Get a clone of the sender for external use (e.g. file watcher, update check).
     #[must_use]
     #[allow(dead_code)]
     pub fn sender(&self) -> mpsc::UnboundedSender<Event> {
         self.tx.clone()
     }
 
-    /// Start the background event loop. This spawns a tokio task that
-    /// reads crossterm events and emits tick events on intervals.
-    pub fn start(&self) {
-        let tx = self.tx.clone();
-        let tick_rate = self.tick_rate;
+    /// Start the background event loop: a joinable input polling thread and a
+    /// periodic tick task. Calling `start` while already running restarts cleanly.
+    pub fn start(&mut self) {
+        self.stop();
 
-        tokio::spawn(async move {
-            let mut crossterm_events = EventStream::new();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_input = Arc::clone(&stop);
+        let tx_input = self.tx.clone();
+        let input_thread = std::thread::spawn(move || {
+            run_input_loop(&stop_input, &tx_input, poll_and_read_crossterm);
+        });
+
+        let tx_tick = self.tx.clone();
+        let tick_rate = self.tick_rate.max(Duration::from_millis(50));
+        let tick_task = tokio::spawn(async move {
             let mut tick_interval =
                 tokio::time::interval_at(tokio::time::Instant::now() + tick_rate, tick_rate);
-
             tick_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-
             loop {
-                let event = tokio::select! {
-                    // Crossterm terminal events (key presses, resize, etc.)
-                    maybe_event = crossterm_events.next() => {
-                        match maybe_event {
-                            Some(Ok(evt)) => map_crossterm_event(&evt),
-                            // Stream ended or error — stop the loop
-                            Some(Err(_)) | None => break,
-                        }
-                    }
-                    // Periodic tick for data refresh
-                    _ = tick_interval.tick() => {
-                        Some(Event::Tick)
-                    }
-                };
-
-                if let Some(e) = event {
-                    if tx.send(e).is_err() {
-                        break;
-                    }
+                tick_interval.tick().await;
+                if tx_tick.send(Event::Tick).is_err() {
+                    break;
                 }
             }
         });
+
+        self.stop_flag = Some(stop);
+        self.input_thread = Some(input_thread);
+        self.tick_task = Some(tick_task);
+    }
+
+    /// Stop input reading and tick emission, joining the input thread cleanly
+    /// so external subprocesses can take exclusive ownership of stdin.
+    pub fn stop(&mut self) {
+        if let Some(flag) = self.stop_flag.take() {
+            flag.store(true, Ordering::Relaxed);
+        }
+        if let Some(task) = self.tick_task.take() {
+            task.abort();
+        }
+        if let Some(thread) = self.input_thread.take() {
+            let _ = thread.join();
+        }
     }
 
     /// Receive the next event. Returns `None` if the channel is closed.
@@ -100,13 +126,47 @@ impl EventHandler {
     }
 }
 
+impl Drop for EventHandler {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+fn poll_and_read_crossterm(timeout: Duration) -> io::Result<Option<CrosstermEvent>> {
+    if crossterm::event::poll(timeout)? {
+        Ok(Some(crossterm::event::read()?))
+    } else {
+        Ok(None)
+    }
+}
+
+fn run_input_loop<F>(stop: &AtomicBool, tx: &mpsc::UnboundedSender<Event>, mut poll_read: F)
+where
+    F: FnMut(Duration) -> io::Result<Option<CrosstermEvent>>,
+{
+    while !stop.load(Ordering::Relaxed) {
+        match poll_read(INPUT_POLL_SLICE) {
+            Ok(Some(evt)) => {
+                if let Some(mapped) = map_crossterm_event(&evt) {
+                    if tx.send(mapped).is_err() {
+                        break;
+                    }
+                }
+            }
+            Ok(None) => {}
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+            Err(_) => break,
+        }
+    }
+}
+
 fn map_crossterm_event(event: &CrosstermEvent) -> Option<Event> {
     match event {
         CrosstermEvent::Key(key) if key.kind == KeyEventKind::Press => Some(Event::Key(*key)),
         CrosstermEvent::Mouse(mouse)
             if matches!(
                 mouse.kind,
-                MouseEventKind::Down(MouseButton::Left)
+                MouseEventKind::Down(MouseButton::Left | MouseButton::Right)
                     | MouseEventKind::ScrollUp
                     | MouseEventKind::ScrollDown
                     | MouseEventKind::Moved
@@ -121,12 +181,17 @@ fn map_crossterm_event(event: &CrosstermEvent) -> Option<Event> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
     use crossterm::event::{
         KeyCode, KeyEvent, KeyEventKind, KeyEventState, KeyModifiers, MouseButton, MouseEvent,
         MouseEventKind,
     };
+    use tokio::sync::mpsc;
 
-    use super::{map_crossterm_event, CrosstermEvent, Event};
+    use super::{map_crossterm_event, run_input_loop, CrosstermEvent, Event, EventHandler};
 
     #[test]
     fn routes_mouse_events() {
@@ -140,6 +205,15 @@ mod tests {
         let mapped = map_crossterm_event(&CrosstermEvent::Mouse(mouse));
 
         assert!(matches!(mapped, Some(Event::Mouse(event)) if event == mouse));
+
+        let right = MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Right),
+            column: 8,
+            row: 2,
+            modifiers: KeyModifiers::NONE,
+        };
+        let mapped_right = map_crossterm_event(&CrosstermEvent::Mouse(right));
+        assert!(matches!(mapped_right, Some(Event::Mouse(event)) if event == right));
     }
 
     #[test]
@@ -167,5 +241,54 @@ mod tests {
             map_crossterm_event(&CrosstermEvent::Mouse(mouse)),
             Some(Event::Mouse(event)) if event == mouse
         ));
+    }
+
+    #[test]
+    fn input_loop_forwards_events_and_stops_cleanly() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let stop_clone = Arc::clone(&stop);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_clone = Arc::clone(&calls);
+
+        let handle = std::thread::spawn(move || {
+            run_input_loop(&stop_clone, &tx, |_| {
+                let n = calls_clone.fetch_add(1, Ordering::Relaxed);
+                if n == 0 {
+                    Ok(Some(CrosstermEvent::Key(KeyEvent::from(KeyCode::Char(
+                        ':',
+                    )))))
+                } else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    Ok(None)
+                }
+            });
+        });
+
+        let received = rx.blocking_recv().expect("receive mapped ':' key");
+        assert!(matches!(
+            received,
+            Event::Key(k) if k.code == KeyCode::Char(':')
+        ));
+        let started = Instant::now();
+        stop.store(true, Ordering::Relaxed);
+        handle.join().expect("input thread joins cleanly");
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn event_handler_start_and_stop_exit_cleanly_in_runtime() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let mut handler = EventHandler::new(Duration::from_millis(60));
+            handler.start();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            handler.stop();
+            handler.start();
+            handler.stop();
+        });
     }
 }

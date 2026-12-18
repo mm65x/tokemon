@@ -8,6 +8,10 @@ use crate::paths;
 
 const CONFIG_FILENAME: &str = "config.toml";
 
+const fn default_true() -> bool {
+    true
+}
+
 /// Default subcommand when none is specified on the CLI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -25,6 +29,16 @@ impl DefaultCommand {
             Self::Daily => Self::Weekly,
             Self::Weekly => Self::Monthly,
             Self::Monthly => Self::Daily,
+        }
+    }
+
+    /// Cycle to the previous value (used by the TUI settings editor).
+    #[must_use]
+    pub fn prev(self) -> Self {
+        match self {
+            Self::Daily => Self::Monthly,
+            Self::Weekly => Self::Daily,
+            Self::Monthly => Self::Weekly,
         }
     }
 }
@@ -167,6 +181,16 @@ impl TuiTheme {
             Self::Dark => Self::Light,
             Self::Light => Self::Colorblind,
             Self::Colorblind => Self::Dark,
+        }
+    }
+
+    /// Cycle to the previous theme preset.
+    #[must_use]
+    pub fn prev(self) -> Self {
+        match self {
+            Self::Dark => Self::Colorblind,
+            Self::Light => Self::Dark,
+            Self::Colorblind => Self::Light,
         }
     }
 
@@ -416,6 +440,10 @@ pub struct Config {
 
     /// Optional custom FX multiplier relative to 1 USD (overrides cached/fetched rates)
     pub fx_rate: Option<f64>,
+
+    /// Check GitHub Releases in the background when launching `tokemon top`
+    #[serde(default = "default_true")]
+    pub check_updates: bool,
 }
 
 /// Budget limits for the pacemaker system (all in USD)
@@ -476,6 +504,7 @@ impl Default for Config {
             bento: BentoConfig::default(),
             display_currency: "USD".to_string(),
             fx_rate: None,
+            check_updates: true,
         }
     }
 }
@@ -685,6 +714,7 @@ impl Config {
             ("theme", self.theme.to_string()),
             ("display_currency", self.display_currency.clone()),
             ("fx_rate", opt_fx_display(self.fx_rate)),
+            ("check_updates", self.check_updates.to_string()),
             ("budget.daily", opt_f64_display(self.budget.daily)),
             ("budget.weekly", opt_f64_display(self.budget.weekly)),
             ("budget.monthly", opt_f64_display(self.budget.monthly)),
@@ -788,6 +818,7 @@ impl Config {
             "offline" => set_bool_field(&mut self.offline, trimmed)?,
             "refresh" => set_bool_field(&mut self.refresh, trimmed)?,
             "reparse" => set_bool_field(&mut self.reparse, trimmed)?,
+            "check_updates" => set_bool_field(&mut self.check_updates, trimmed)?,
             "show_sparklines" => set_bool_field(&mut self.show_sparklines, trimmed)?,
             "providers" => {
                 self.providers = value
@@ -1549,5 +1580,34 @@ mod tests {
         .validated();
         assert_eq!(sanitized.display_currency, "USD");
         assert_eq!(sanitized.fx_rate, None);
+    }
+
+    #[test]
+    fn check_updates_defaults_true_and_roundtrips_config_get_set() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("config.toml");
+
+        let partial: Config = toml::from_str("offline = false\n").expect("partial toml");
+        assert!(partial.check_updates);
+
+        let mut cfg = Config::default();
+        assert!(cfg.check_updates);
+        assert_eq!(cfg.get_key("check_updates").unwrap(), "true");
+
+        assert_eq!(
+            cfg.set_key_at_path(&path, "check_updates", "false")
+                .unwrap(),
+            "false"
+        );
+        assert!(!cfg.check_updates);
+        assert_eq!(cfg.get_key("check_updates").unwrap(), "false");
+
+        let reparsed: Config = toml::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert!(!reparsed.check_updates);
+        assert_eq!(
+            cfg.set_key_at_path(&path, "check_updates", "true").unwrap(),
+            "true"
+        );
+        assert!(cfg.check_updates);
     }
 }

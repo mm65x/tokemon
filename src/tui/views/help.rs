@@ -1,8 +1,8 @@
 use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::{Alignment, Constraint, Flex, Layout, Rect};
-use ratatui::style::{Modifier, Style};
+use ratatui::style::Style;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, Paragraph};
+use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph};
 use ratatui::Frame;
 
 use crate::tui::hit::{block_top_title_area, rect_contains, surface_pill_hover_style, LineBuilder};
@@ -11,6 +11,8 @@ use crate::tui::theme;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum MouseAction {
     HoverClose(bool),
+    ScrollUp,
+    ScrollDown,
     Close,
 }
 
@@ -40,22 +42,41 @@ fn build_close_control() -> LineBuilder<()> {
     b
 }
 
+/// Visible body row capacity for the help overlay inside `area`.
+#[must_use]
+pub(crate) fn visible_rows_capacity(area: Rect) -> usize {
+    usize::from(
+        Block::default()
+            .borders(Borders::ALL)
+            .inner(popup_rect(area))
+            .height,
+    )
+}
+
+/// Maximum vertical scroll offset for the help overlay inside `area`.
+#[must_use]
+pub(crate) fn max_scroll_offset(area: Rect) -> usize {
+    HELP_BINDINGS
+        .len()
+        .saturating_sub(visible_rows_capacity(area))
+}
+
 const HELP_BINDINGS: &[(&str, &str)] = &[
     ("t / w / m / a", "Switch scope (Today/Week/Month/All)"),
     ("T / W / M / A", "Toggle matching summary card only"),
     ("← / →", "Cycle scope left/right"),
-    ("Enter / Esc", "Drill in, back, clear filter, or quit"),
+    ("Enter / Esc", "Drill in, back, or clear filters"),
     ("d", "Open custom date range picker"),
     ("D", "Toggle period-over-period compare"),
-    ("p", "Filter providers (multi-select)"),
+    ("p", "Filter clients (multi-select)"),
     ("g / s", "Cycle group-by / sort order"),
     ("h / e", "Toggle historical periods / sessions"),
-    ("c / v", "Contribution heatmap / spike chart"),
-    ("i / I", "Open 24×7 activity profile (in/full)"),
+    ("c / v", "Heatmap / Spikes view"),
+    ("i / I", "24×7 Profile (inline / full)"),
     ("1 / 2 / 3", "Cycle bento tile views"),
     ("z", "Toggle multi-tile bento / zen mode"),
     ("h/j/k/l", "Move cursor in heatmap (or click)"),
-    ("/", "Filter by model/provider"),
+    ("/ / :", "Filter or :cmd (:update, :theme)"),
     ("j/k / ↑/↓", "Move selection / scroll table"),
     ("P / x", "Cycle theme / export view to JSON"),
     ("Mouse", "Click cards/tabs/tiles/bars, scroll"),
@@ -68,11 +89,17 @@ const HELP_BINDINGS: &[(&str, &str)] = &[
 /// Render the help overlay as a centered popup.
 #[allow(dead_code)]
 pub fn render(frame: &mut Frame) {
-    render_with_hover(frame, false);
+    render_with_hover_and_scroll(frame, false, 0);
 }
 
 /// Render the help overlay with pointer hover feedback on its `[×]` close control.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn render_with_hover(frame: &mut Frame, close_hovered: bool) {
+    render_with_hover_and_scroll(frame, close_hovered, 0);
+}
+
+/// Render the help overlay with pointer hover feedback and vertical scroll offset.
+pub fn render_with_hover_and_scroll(frame: &mut Frame, close_hovered: bool, scroll: usize) {
     let area = frame.area();
     let bindings = HELP_BINDINGS;
 
@@ -81,17 +108,27 @@ pub fn render_with_hover(frame: &mut Frame, close_hovered: bool) {
     // Clear the area behind the popup
     frame.render_widget(Clear, popup_area);
 
-    let title_style = Style::default()
-        .fg(theme::cyan())
-        .bg(theme::surface())
-        .add_modifier(Modifier::BOLD);
+    let visible = visible_rows_capacity(area);
+    let total = bindings.len();
+    let scroll_clamped = scroll.min(total.saturating_sub(visible));
+
+    let mut title_spans = vec![Span::styled(
+        concat!(" Help · tokemon v", env!("CARGO_PKG_VERSION"), " "),
+        theme::surface_header(),
+    )];
+    if visible > 0 && total > visible {
+        let first = scroll_clamped + 1;
+        let last = (scroll_clamped + visible).min(total);
+        title_spans.push(Span::styled(
+            format!("({first}–{last}/{total}) "),
+            Style::default().fg(theme::dim()).bg(theme::surface()),
+        ));
+    }
     let hovered = close_hovered.then_some(());
     let mut block = Block::default()
-        .title(Span::styled(
-            concat!(" Help · tokemon v", env!("CARGO_PKG_VERSION"), " "),
-            title_style,
-        ))
+        .title(Line::from(title_spans))
         .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(theme::accent()).bg(theme::surface()))
         .style(theme::card());
     if popup_area.width >= 20 {
@@ -117,13 +154,16 @@ pub fn render_with_hover(frame: &mut Frame, close_hovered: bool) {
         })
         .collect();
 
-    let paragraph = Paragraph::new(lines).style(theme::card());
+    #[allow(clippy::cast_possible_truncation)]
+    let paragraph = Paragraph::new(lines)
+        .style(theme::card())
+        .scroll((scroll_clamped as u16, 0));
 
     frame.render_widget(block, popup_area);
     frame.render_widget(paragraph, inner);
 }
 
-/// Resolve a pointer event over the help modal (`[×]` hover/click, or click anywhere to close).
+/// Resolve a pointer event over the help modal (`[×]` hover/click, wheel scroll, or click to close).
 #[must_use]
 pub(crate) fn mouse_action(area: Rect, event: MouseEvent) -> Option<MouseAction> {
     let popup_area = popup_rect(area);
@@ -146,12 +186,13 @@ pub(crate) fn mouse_action(area: Rect, event: MouseEvent) -> Option<MouseAction>
     }
     match event.kind {
         MouseEventKind::Moved => Some(MouseAction::HoverClose(false)),
-        MouseEventKind::Down(MouseButton::Left)
-            if rect_contains(popup_area, event.column, event.row) =>
-        {
-            Some(MouseAction::Close)
+        MouseEventKind::ScrollUp if rect_contains(popup_area, event.column, event.row) => {
+            Some(MouseAction::ScrollUp)
         }
-        MouseEventKind::Down(MouseButton::Left) => Some(MouseAction::Close),
+        MouseEventKind::ScrollDown if rect_contains(popup_area, event.column, event.row) => {
+            Some(MouseAction::ScrollDown)
+        }
+        MouseEventKind::Down(MouseButton::Left | MouseButton::Right) => Some(MouseAction::Close),
         _ => None,
     }
 }
@@ -214,6 +255,36 @@ mod tests {
                 }
             ),
             Some(MouseAction::HoverClose(false))
+        );
+    }
+
+    #[test]
+    fn help_short_terminal_renders_scroll_indicator_and_scrolls_actions() {
+        let _guard = theme::TEST_THEME_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let short = Rect::new(0, 0, 80, 14);
+        assert!(max_scroll_offset(short) > 0);
+
+        let mut terminal = Terminal::new(TestBackend::new(80, 14)).unwrap();
+        terminal
+            .draw(|f| render_with_hover_and_scroll(f, false, 2))
+            .unwrap();
+        let popup = popup_rect(short);
+        let buf = terminal.backend().buffer();
+        let top_row: String = (0..80).map(|x| buf[(x, popup.y)].symbol()).collect();
+        assert!(top_row.contains("(3–"), "{top_row}");
+        assert_eq!(
+            mouse_action(
+                short,
+                MouseEvent {
+                    kind: MouseEventKind::ScrollDown,
+                    column: popup.x + 2,
+                    row: popup.y + 2,
+                    modifiers: KeyModifiers::NONE,
+                }
+            ),
+            Some(MouseAction::ScrollDown)
         );
     }
 }

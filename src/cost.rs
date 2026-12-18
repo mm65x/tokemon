@@ -391,15 +391,32 @@ impl PricingEngine {
                 .entry(model)
                 .or_insert_with(|| self.find_pricing(model));
             if let Some(p) = pricing {
-                let input_rate = p.input_cost_per_token.unwrap_or(0.0);
-                let cache_read_rate = p.cache_read_cost.unwrap_or(input_rate);
-                let delta = (input_rate - cache_read_rate).max(0.0);
+                let delta = cache_read_unit_savings(p);
                 if delta > 0.0 {
                     saved += (entry.cache_read_tokens as f64) * delta;
                 }
             }
         }
         saved
+    }
+
+    /// Estimate USD saved by prompt cache reads for a single aggregated model row.
+    #[must_use]
+    pub fn estimate_model_cache_savings(
+        &self,
+        raw_model: &str,
+        cache_read_tokens: u64,
+    ) -> Option<f64> {
+        if cache_read_tokens == 0 || raw_model.trim().is_empty() || !self.has_prices() {
+            return None;
+        }
+        let pricing = self.resolve_model_pricing(raw_model)?;
+        let delta = cache_read_unit_savings(pricing);
+        if delta <= 0.0 {
+            return None;
+        }
+        let saved = (cache_read_tokens as f64) * delta;
+        (saved > 0.005).then_some(saved)
     }
 
     /// Compute catalog/override USD cost for a single record without mutating it.
@@ -742,6 +759,12 @@ impl PricingEngine {
             prefix_index: OnceLock::new(),
         })
     }
+}
+
+fn cache_read_unit_savings(pricing: &ModelPricing) -> f64 {
+    let input_rate = pricing.input_cost_per_token.unwrap_or(0.0);
+    let cache_read_rate = pricing.cache_read_cost.unwrap_or(input_rate);
+    (input_rate - cache_read_rate).max(0.0)
 }
 
 fn calculate_entry_cost(entry: &Record, p: &ModelPricing) -> f64 {

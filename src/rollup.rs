@@ -153,6 +153,8 @@ struct SessionAccum<'a> {
     cache_creation_tokens: u64,
     thinking_tokens: u64,
     cost: f64,
+    request_count: u64,
+    unpriced_requests: u64,
     model_tokens: HashMap<&'a str, u64>,
     earliest: DateTime<Utc>,
     client: &'a str,
@@ -175,6 +177,8 @@ where
             cache_creation_tokens: 0,
             thinking_tokens: 0,
             cost: 0.0,
+            request_count: 0,
+            unpriced_requests: 0,
             model_tokens: HashMap::new(),
             earliest: r.timestamp,
             client: r.provider.as_ref(),
@@ -187,7 +191,11 @@ where
             .cache_creation_tokens
             .saturating_add(r.cache_creation_1h_tokens);
         acc.thinking_tokens += r.thinking_tokens;
-        acc.cost += r.cost_usd.unwrap_or(0.0);
+        acc.request_count += 1;
+        match r.cost_usd {
+            Some(c) => acc.cost += c,
+            None => acc.unpriced_requests += 1,
+        }
 
         let model = r.model.as_deref().unwrap_or("unknown");
         *acc.model_tokens.entry(model).or_default() += r.total_tokens();
@@ -227,6 +235,8 @@ where
                 thinking_tokens: acc.thinking_tokens,
                 total_tokens: total,
                 cost: acc.cost,
+                request_count: acc.request_count,
+                unpriced_requests: acc.unpriced_requests,
             }
         })
         .collect();
@@ -679,5 +689,29 @@ mod tests {
         assert_eq!(unpriced_reqs, 1);
         assert_eq!(unpriced_models, vec!["custom-unknown"]);
         assert_eq!(cov, Some(50.0));
+    }
+
+    #[test]
+    fn aggregate_by_session_tracks_requests_and_unpriced_requests() {
+        let mut r1 = make_record(1_672_531_200, "claude-opus-4-6", "claude-code", 100, 50);
+        r1.session_id = Some("sess-1".to_string());
+        r1.cost_usd = Some(0.25);
+
+        let mut r2 = make_record(1_672_531_300, "custom-unknown", "claude-code", 200, 20);
+        r2.session_id = Some("sess-1".to_string());
+        r2.cost_usd = None;
+
+        let mut r3 = make_record(1_672_531_400, "gpt-5", "codex", 300, 30);
+        r3.session_id = Some("sess-2".to_string());
+        r3.cost_usd = Some(0.10);
+
+        let sessions = aggregate_by_session(&[r1, r2, r3]);
+        assert_eq!(sessions.len(), 2);
+        let s1 = sessions.iter().find(|s| s.session_id == "sess-1").unwrap();
+        assert_eq!(s1.request_count, 2);
+        assert_eq!(s1.unpriced_requests, 1);
+        let s2 = sessions.iter().find(|s| s.session_id == "sess-2").unwrap();
+        assert_eq!(s2.request_count, 1);
+        assert_eq!(s2.unpriced_requests, 0);
     }
 }

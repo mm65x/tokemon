@@ -9,7 +9,7 @@ use crate::config::Config;
 use crate::tui::app::App;
 use crate::tui::hit::{block_top_title_area, rect_contains, surface_pill_hover_style, LineBuilder};
 use crate::tui::settings_state::{
-    field_line_indices, SettingField, SettingsFooterButton, SettingsState,
+    field_line_indices, total_content_lines, SettingField, SettingsFooterButton, SettingsState,
 };
 use crate::tui::theme;
 
@@ -20,11 +20,14 @@ pub(crate) enum MouseAction {
     HoverFooter(Option<SettingsFooterButton>),
     HoverClose(bool),
     ActivateField(usize),
+    ActivateFieldPrev(usize),
     ScrollUp,
     ScrollDown,
     ReviewSave,
     ConfirmSave,
     CancelSave,
+    ConfirmDiscard,
+    CancelDiscard,
     EditApply,
     EditCancel,
     EditToggle,
@@ -59,31 +62,56 @@ pub fn render(frame: &mut Frame, app: &App) {
     // Clear the area behind the popup
     frame.render_widget(Clear, popup_area);
 
-    // Title with unsaved indicator
-    let title = if state.confirming_save {
-        " Save changes? ".to_string()
-    } else if state.unsaved {
-        " Settings [modified] ".to_string()
-    } else {
-        " Settings ".to_string()
-    };
-
-    let surface_header = Style::default()
-        .fg(theme::cyan())
-        .bg(theme::surface())
-        .add_modifier(Modifier::BOLD);
+    let surface_header = theme::surface_header();
     let dim_on_surface = Style::default().fg(theme::dim()).bg(theme::surface());
     let fg_on_surface = Style::default().fg(theme::fg()).bg(theme::surface());
+
+    let mut title_spans = if state.confirming_discard {
+        vec![Span::styled(
+            " Discard unsaved changes? ",
+            Style::default()
+                .fg(theme::yellow())
+                .bg(theme::surface())
+                .add_modifier(Modifier::BOLD),
+        )]
+    } else if state.confirming_save {
+        vec![Span::styled(" Save changes? ", surface_header)]
+    } else if state.unsaved {
+        vec![
+            Span::styled(" Settings ", surface_header),
+            Span::styled(
+                "[modified] ",
+                Style::default()
+                    .fg(theme::yellow())
+                    .bg(theme::surface())
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]
+    } else {
+        vec![Span::styled(" Settings ", surface_header)]
+    };
+
+    let total_lines = total_content_lines();
+    let visible_lines = usize::from(layout.content.height);
+    if visible_lines > 0 && total_lines > visible_lines {
+        let first = layout.scroll_offset + 1;
+        let last = (layout.scroll_offset + visible_lines).min(total_lines);
+        title_spans.push(Span::styled(
+            format!("({first}–{last}/{total_lines}) "),
+            dim_on_surface,
+        ));
+    }
 
     let close_hovered = state.hovered_close.then_some(());
     let close_line = build_close_control().into_line(close_hovered.as_ref(), Alignment::Right);
 
     let mut block = Block::default()
-        .title(Span::styled(title, surface_header))
+        .title(Line::from(title_spans))
         .borders(Borders::ALL)
+        .border_type(ratatui::widgets::BorderType::Rounded)
         .border_style(
             Style::default()
-                .fg(if state.unsaved {
+                .fg(if state.unsaved || state.confirming_discard {
                     theme::yellow()
                 } else {
                     theme::accent()
@@ -216,32 +244,46 @@ pub fn render(frame: &mut Frame, app: &App) {
         lines.push(line);
     }
 
-    // Flash message
-    if let Some((msg, _)) = &state.flash_message {
-        lines.push(Line::from(""));
-        lines.push(Line::from(Span::styled(
-            format!("  {msg}"),
-            Style::default()
-                .fg(theme::green())
-                .bg(theme::surface())
-                .add_modifier(Modifier::BOLD),
-        )));
-    }
-
     #[allow(clippy::cast_possible_truncation)]
     let paragraph = Paragraph::new(lines)
         .style(theme::card())
         .scroll((layout.scroll_offset as u16, 0));
     frame.render_widget(paragraph, layout.content);
 
-    // Fixed footer — built via LineBuilder for 1:1 hit-testing and hover feedback
+    // Pinned 1-line status/description row + interactive key hints in footer
+    let info_line = pinned_footer_info_line(state);
     let footer_builders = footer_line_builders(state);
-    let footer_lines: Vec<Line> = footer_builders
-        .into_iter()
-        .map(|builder| builder.into_line(state.hovered_footer.as_ref(), Alignment::Left))
-        .collect();
+    let mut footer_lines: Vec<Line> = Vec::with_capacity(footer_builders.len() + 1);
+    footer_lines.push(info_line);
+    footer_lines.extend(
+        footer_builders
+            .into_iter()
+            .map(|builder| builder.into_line(state.hovered_footer.as_ref(), Alignment::Left)),
+    );
     let footer_paragraph = Paragraph::new(footer_lines).style(theme::card());
     frame.render_widget(footer_paragraph, layout.footer);
+}
+
+fn pinned_footer_info_line(state: &SettingsState) -> Line<'static> {
+    if let Some((msg, _)) = &state.flash_message {
+        let lower = msg.to_ascii_lowercase();
+        let is_err = lower.contains("failed")
+            || lower.contains("must")
+            || lower.contains("invalid")
+            || lower.contains("at least");
+        let color = if is_err { theme::red() } else { theme::green() };
+        return Line::from(Span::styled(
+            format!("  {msg}"),
+            Style::default()
+                .fg(color)
+                .bg(theme::surface())
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+    Line::from(Span::styled(
+        format!("  {}", state.current_field().description()),
+        Style::default().fg(theme::dim()).bg(theme::surface()),
+    ))
 }
 
 fn build_close_control() -> LineBuilder<()> {
@@ -260,7 +302,24 @@ fn footer_line_builders(state: &SettingsState) -> Vec<LineBuilder<SettingsFooter
     let desc_style = theme::card_secondary();
     let warn_desc = Style::default().fg(theme::yellow()).bg(theme::surface());
 
-    if state.confirming_save {
+    if state.confirming_discard {
+        let mut r0 = LineBuilder::new();
+        r0.push_raw("  ", desc_style);
+        r0.push_action(
+            "Y/Enter: Discard",
+            warn_desc.add_modifier(Modifier::BOLD),
+            surface_pill_hover_style(key_style),
+            SettingsFooterButton::ConfirmDiscard,
+        );
+        r0.push_raw("  ", desc_style);
+        r0.push_action(
+            "N/Esc: Keep editing",
+            key_style,
+            surface_pill_hover_style(key_style),
+            SettingsFooterButton::CancelDiscard,
+        );
+        rows.push(r0);
+    } else if state.confirming_save {
         let mut r0 = LineBuilder::new();
         r0.push_raw("  ", desc_style);
         r0.push_action(
@@ -281,7 +340,7 @@ fn footer_line_builders(state: &SettingsState) -> Vec<LineBuilder<SettingsFooter
         let mut r0 = LineBuilder::new();
         r0.push_raw("  ", desc_style);
         r0.push_action(
-            "W: Review save",
+            "s / Ctrl+S: Save",
             warn_desc.add_modifier(Modifier::BOLD),
             surface_pill_hover_style(key_style),
             SettingsFooterButton::ReviewSave,
@@ -325,7 +384,7 @@ fn footer_line_builders(state: &SettingsState) -> Vec<LineBuilder<SettingsFooter
     }
     rows.push(nav);
 
-    if !state.unsaved && !state.confirming_save {
+    if !state.unsaved && !state.confirming_save && !state.confirming_discard {
         let mut close_row = LineBuilder::new();
         close_row.push_raw("  ", desc_style);
         close_row.push_action(
@@ -340,12 +399,29 @@ fn footer_line_builders(state: &SettingsState) -> Vec<LineBuilder<SettingsFooter
     rows
 }
 
+const fn dismiss_action(state: &SettingsState) -> MouseAction {
+    if state.confirming_discard {
+        MouseAction::CancelDiscard
+    } else if state.confirming_save {
+        MouseAction::CancelSave
+    } else if state.editing {
+        MouseAction::EditCancel
+    } else if state.unsaved {
+        MouseAction::Discard
+    } else {
+        MouseAction::Close
+    }
+}
+
 /// Translate a pointer event into a settings action using the exact same geometry
 /// and `LineBuilder` spans as the renderer. Pointer movement updates hover state
 /// without mutating selection or jumping scroll.
 #[must_use]
 pub(crate) fn mouse_action(area: Rect, app: &App, event: MouseEvent) -> Option<MouseAction> {
     let state = &app.settings_state;
+    if matches!(event.kind, MouseEventKind::Down(MouseButton::Right)) {
+        return Some(dismiss_action(state));
+    }
     let layout = settings_layout(area, state);
 
     // Top-right [×] close control on the border
@@ -371,6 +447,8 @@ pub(crate) fn mouse_action(area: Rect, app: &App, event: MouseEvent) -> Option<M
             MouseEventKind::Down(MouseButton::Left) => Some(match btn {
                 SettingsFooterButton::ConfirmSave => MouseAction::ConfirmSave,
                 SettingsFooterButton::CancelSave => MouseAction::CancelSave,
+                SettingsFooterButton::ConfirmDiscard => MouseAction::ConfirmDiscard,
+                SettingsFooterButton::CancelDiscard => MouseAction::CancelDiscard,
                 SettingsFooterButton::ReviewSave => MouseAction::ReviewSave,
                 SettingsFooterButton::Discard => MouseAction::Discard,
                 SettingsFooterButton::EditApply => MouseAction::EditApply,
@@ -382,10 +460,35 @@ pub(crate) fn mouse_action(area: Rect, app: &App, event: MouseEvent) -> Option<M
         };
     }
 
-    if let Some(field) = field_at(layout, event.column, event.row) {
+    if let Some(field_idx) = field_at(layout, event.column, event.row) {
         return match event.kind {
-            MouseEventKind::Moved => Some(MouseAction::HoverField(Some(field))),
-            MouseEventKind::Down(MouseButton::Left) => Some(MouseAction::ActivateField(field)),
+            MouseEventKind::Moved => {
+                if state.confirming_save || state.confirming_discard || state.editing {
+                    Some(MouseAction::HoverField(None))
+                } else {
+                    Some(MouseAction::HoverField(Some(field_idx)))
+                }
+            }
+            MouseEventKind::Down(MouseButton::Left) => {
+                let field = SettingField::ALL[field_idx];
+                if field_idx == state.selected && field.is_enum() && !state.editing {
+                    let value_display = format!("<  {}  >", field.display_value(&state.draft));
+                    let label_w = Span::raw(format!("  {}", field.label())).width();
+                    let val_w = Span::raw(&value_display).width();
+                    let padding = usize::from(layout.inner.width)
+                        .saturating_sub(label_w)
+                        .saturating_sub(val_w)
+                        .saturating_sub(2);
+                    let left_arrow_x = layout
+                        .inner
+                        .x
+                        .saturating_add(u16::try_from(label_w + padding).unwrap_or(u16::MAX));
+                    if event.column <= left_arrow_x.saturating_add(1) {
+                        return Some(MouseAction::ActivateFieldPrev(field_idx));
+                    }
+                }
+                Some(MouseAction::ActivateField(field_idx))
+            }
             MouseEventKind::ScrollUp => Some(MouseAction::ScrollUp),
             MouseEventKind::ScrollDown => Some(MouseAction::ScrollDown),
             _ => None,
@@ -399,6 +502,12 @@ pub(crate) fn mouse_action(area: Rect, app: &App, event: MouseEvent) -> Option<M
             MouseEventKind::ScrollDown => Some(MouseAction::ScrollDown),
             _ => None,
         };
+    }
+
+    if matches!(event.kind, MouseEventKind::Down(MouseButton::Left))
+        && !rect_contains(layout.popup, event.column, event.row)
+    {
+        return Some(dismiss_action(state));
     }
 
     match event.kind {
@@ -417,8 +526,9 @@ fn footer_button_at(
         return None;
     }
     let rel_row = usize::from(row.saturating_sub(layout.footer.y));
+    let builder_idx = rel_row.checked_sub(1)?;
     let builders = footer_line_builders(state);
-    let builder = builders.get(rel_row)?;
+    let builder = builders.get(builder_idx)?;
     let row_area = Rect::new(layout.footer.x, row, layout.footer.width, 1);
     builder.hit_at(row_area, Alignment::Left, column, row)
 }
@@ -433,10 +543,10 @@ fn settings_layout(area: Rect, state: &SettingsState) -> SettingsLayout {
         popup_area.width.saturating_sub(2),
         popup_area.height.saturating_sub(2),
     );
-    let footer_height: u16 = if state.unsaved || state.confirming_save {
-        3
+    let footer_height: u16 = if state.unsaved || state.confirming_save || state.confirming_discard {
+        4
     } else {
-        2
+        3
     };
     let content_height = inner.height.saturating_sub(footer_height);
     let content = Rect::new(inner.x, inner.y, inner.width, content_height);
@@ -532,12 +642,16 @@ mod tests {
         let mut app = App::from_records_for_test(Config::default(), Scope::Today, Vec::new());
         app.show_settings = true;
 
-        // Clean state: Esc: Close on footer row 1
+        // Clean state: footer row 0 = pinned description, row 2 = Esc: Close
         let mut term = Terminal::new(TestBackend::new(100, 34)).expect("term");
         term.draw(|f| render(f, &app)).expect("draw");
         let buf = term.backend().buffer();
         let layout = settings_layout(area, &app.settings_state);
-        let close_row = layout.footer.y + 1;
+        let desc_row_str: String = (layout.footer.x..layout.footer.x + layout.footer.width)
+            .map(|x| buf[(x, layout.footer.y)].symbol())
+            .collect();
+        assert!(desc_row_str.contains(app.settings_state.current_field().description()));
+        let close_row = layout.footer.y + 2;
         let line_str: String = (layout.footer.x..layout.footer.x + layout.footer.width)
             .map(|x| buf[(x, close_row)].symbol())
             .collect();
@@ -556,17 +670,17 @@ mod tests {
             Some(MouseAction::Close)
         );
 
-        // Unsaved state: both W: Review save and Esc: Discard lie left of center (width 78)
+        // Unsaved state: footer row 1 has both s / Ctrl+S: Save and Esc: Discard
         app.settings_state.unsaved = true;
         term.draw(|f| render(f, &app)).expect("draw unsaved");
         let buf = term.backend().buffer();
         let layout = settings_layout(area, &app.settings_state);
-        let unsaved_row = layout.footer.y;
+        let unsaved_row = layout.footer.y + 1;
         let row_str: String = (layout.footer.x..layout.footer.x + layout.footer.width)
             .map(|x| buf[(x, unsaved_row)].symbol())
             .collect();
         let review_col = layout.footer.x
-            + u16::try_from(row_str.find("W: Review save").expect("review rendered")).unwrap()
+            + u16::try_from(row_str.find("s / Ctrl+S: Save").expect("review rendered")).unwrap()
             + 2;
         let discard_col = layout.footer.x
             + u16::try_from(row_str.find("Esc: Discard").expect("discard rendered")).unwrap()
@@ -596,13 +710,14 @@ mod tests {
             Some(MouseAction::Discard)
         );
 
-        // Confirming save state: N/Esc: Cancel lies left of midpoint too, must NOT trigger ConfirmSave
+        // Confirming save state: footer row 1 has Confirm save / Cancel
         app.settings_state.confirming_save = true;
         term.draw(|f| render(f, &app)).expect("draw confirming");
         let buf = term.backend().buffer();
         let layout = settings_layout(area, &app.settings_state);
+        let confirm_row = layout.footer.y + 1;
         let row_str: String = (layout.footer.x..layout.footer.x + layout.footer.width)
-            .map(|x| buf[(x, layout.footer.y)].symbol())
+            .map(|x| buf[(x, confirm_row)].symbol())
             .collect();
         let confirm_col = layout.footer.x
             + u16::try_from(row_str.find("Y/Enter: Confirm save").expect("confirm")).unwrap()
@@ -617,7 +732,7 @@ mod tests {
                 mouse(
                     MouseEventKind::Down(MouseButton::Left),
                     confirm_col,
-                    layout.footer.y
+                    confirm_row
                 ),
             ),
             Some(MouseAction::ConfirmSave)
@@ -629,10 +744,48 @@ mod tests {
                 mouse(
                     MouseEventKind::Down(MouseButton::Left),
                     cancel_col,
-                    layout.footer.y
+                    confirm_row
                 ),
             ),
             Some(MouseAction::CancelSave)
+        );
+
+        // Confirming discard state: Y/Enter: Discard / N/Esc: Keep editing on footer row 1
+        app.settings_state.confirming_save = false;
+        app.settings_state.confirming_discard = true;
+        term.draw(|f| render(f, &app))
+            .expect("draw discard confirm");
+        let buf = term.backend().buffer();
+        let layout = settings_layout(area, &app.settings_state);
+        let discard_row = layout.footer.y + 1;
+        let drow_str: String = (layout.footer.x..layout.footer.x + layout.footer.width)
+            .map(|x| buf[(x, discard_row)].symbol())
+            .collect();
+        let yes_col = layout.footer.x
+            + u16::try_from(drow_str.find("Y/Enter: Discard").expect("discard yes")).unwrap()
+            + 2;
+        let no_col = layout.footer.x
+            + u16::try_from(drow_str.find("N/Esc: Keep editing").expect("discard no")).unwrap()
+            + 2;
+        assert_eq!(
+            mouse_action(
+                area,
+                &app,
+                mouse(
+                    MouseEventKind::Down(MouseButton::Left),
+                    yes_col,
+                    discard_row
+                ),
+            ),
+            Some(MouseAction::ConfirmDiscard)
+        );
+        assert_eq!(
+            mouse_action(
+                area,
+                &app,
+                mouse(MouseEventKind::Down(MouseButton::Left), no_col, discard_row),
+            ),
+            Some(MouseAction::CancelDiscard)
         );
     }
 
@@ -655,5 +808,117 @@ mod tests {
         assert!(app.handle_event(&crate::tui::event::Event::Mouse(hover_event), area));
         assert_eq!(app.settings_state.selected, before_sel);
         assert_eq!(app.settings_state.scroll_offset, before_scroll);
+    }
+
+    #[test]
+    fn blocked_hover_suppressed_prev_enum_arrow_and_outside_right_click_close() {
+        let _guard = theme::TEST_THEME_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let area = Rect::new(0, 0, 100, 34);
+        let mut app = App::from_records_for_test(Config::default(), Scope::Today, Vec::new());
+        app.show_settings = true;
+        app.settings_state.selected = SettingField::ALL
+            .iter()
+            .position(|&f| f == SettingField::Theme)
+            .expect("Theme field");
+        let layout = settings_layout(area, &app.settings_state);
+
+        let mut terminal = Terminal::new(TestBackend::new(100, 34)).unwrap();
+        terminal.draw(|f| render(f, &app)).unwrap();
+        let buf = terminal.backend().buffer();
+
+        let (arrow_x, arrow_y, field_idx) = (layout.content.y
+            ..layout.content.y + layout.content.height)
+            .find_map(|y| {
+                let row_idx = field_at(layout, layout.content.x + 4, y)?;
+                (layout.content.x..layout.content.x + layout.content.width)
+                    .find_map(|x| (buf[(x, y)].symbol() == "<").then_some((x, y, row_idx)))
+            })
+            .expect("rendered backward enum arrow");
+
+        assert_eq!(
+            mouse_action(
+                area,
+                &app,
+                mouse(MouseEventKind::Down(MouseButton::Left), arrow_x, arrow_y),
+            ),
+            Some(MouseAction::ActivateFieldPrev(field_idx))
+        );
+        assert_eq!(
+            mouse_action(
+                area,
+                &app,
+                mouse(MouseEventKind::Down(MouseButton::Left), 0, 0)
+            ),
+            Some(MouseAction::Close)
+        );
+        assert_eq!(
+            mouse_action(
+                area,
+                &app,
+                mouse(
+                    MouseEventKind::Down(MouseButton::Right),
+                    layout.popup.x + 2,
+                    layout.popup.y + 2,
+                ),
+            ),
+            Some(MouseAction::Close)
+        );
+
+        app.settings_state.confirming_save = true;
+        assert_eq!(
+            mouse_action(area, &app, mouse(MouseEventKind::Moved, arrow_x, arrow_y)),
+            Some(MouseAction::HoverField(None))
+        );
+
+        app.settings_state.confirming_save = false;
+        app.settings_state.confirming_discard = true;
+        assert_eq!(
+            mouse_action(area, &app, mouse(MouseEventKind::Moved, arrow_x, arrow_y)),
+            Some(MouseAction::HoverField(None))
+        );
+
+        app.settings_state.confirming_discard = false;
+        app.settings_state.editing = true;
+        assert_eq!(
+            mouse_action(area, &app, mouse(MouseEventKind::Moved, arrow_x, arrow_y)),
+            Some(MouseAction::HoverField(None))
+        );
+    }
+
+    #[test]
+    fn settings_scroll_indicator_and_pinned_flash_stay_visible_when_scrolled() {
+        let _guard = theme::TEST_THEME_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let short = Rect::new(0, 0, 80, 20);
+        let mut app = App::from_records_for_test(Config::default(), Scope::Today, Vec::new());
+        app.show_settings = true;
+        let layout = settings_layout(short, &app.settings_state);
+        let max_scroll = app
+            .settings_state
+            .max_scroll_offset(usize::from(layout.content.height));
+        assert!(max_scroll > 0);
+        app.settings_state.scroll_offset = max_scroll;
+        app.settings_state.flash_message = Some(("Saved!".to_string(), std::time::Instant::now()));
+
+        let mut terminal = Terminal::new(TestBackend::new(80, 20)).unwrap();
+        terminal.draw(|f| render(f, &app)).unwrap();
+        let buf = terminal.backend().buffer();
+        let title_row: String = (layout.popup.x..layout.popup.x + layout.popup.width)
+            .map(|x| buf[(x, layout.popup.y)].symbol())
+            .collect();
+        assert!(
+            title_row.contains(&format!(
+                "/{}",
+                crate::tui::settings_state::total_content_lines()
+            )),
+            "{title_row}"
+        );
+        let flash_row: String = (layout.footer.x..layout.footer.x + layout.footer.width)
+            .map(|x| buf[(x, layout.footer.y)].symbol())
+            .collect();
+        assert!(flash_row.contains("Saved!"), "{flash_row}");
     }
 }

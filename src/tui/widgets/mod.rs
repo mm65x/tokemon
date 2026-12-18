@@ -1,6 +1,7 @@
 pub mod activity_profile;
 pub mod bento;
 pub mod budget_bar;
+pub mod filter_strip;
 pub mod header;
 pub mod heatmap;
 pub mod spike_chart;
@@ -191,6 +192,179 @@ pub(crate) fn render_vertical_bars_colored(
         rows.push(Line::from(spans));
     }
     rows
+}
+
+/// Width reserved for the Y-axis tick label (`6` chars) plus vertical `│` rule (`1` char).
+pub(crate) const Y_AXIS_GUTTER_WIDTH: usize = 7;
+
+/// Return the Y-axis gutter width when `inner_width` has room for `min_plot_width` plus the gutter.
+#[must_use]
+pub(crate) fn y_axis_gutter_width(inner_width: usize, min_plot_width: usize) -> usize {
+    if inner_width >= min_plot_width + Y_AXIS_GUTTER_WIDTH {
+        Y_AXIS_GUTTER_WIDTH
+    } else {
+        0
+    }
+}
+
+/// Format a compact (`<= 6` char) Y-axis tick label in either active display currency or tokens.
+#[must_use]
+pub(crate) fn format_y_axis_tick(val: f64, is_cost: bool) -> String {
+    if is_cost {
+        let spec = crate::currency::active();
+        let converted = if val.is_finite() && val > 0.0 {
+            crate::currency::convert_usd(val, spec.rate_per_usd)
+        } else {
+            0.0
+        };
+        let prefix = spec.prefix();
+        let sym = prefix.trim_end();
+        let compact = if converted <= 0.0 {
+            format!("{sym}0")
+        } else if converted >= 1_000_000.0 {
+            let m = converted / 1_000_000.0;
+            if m < 10.0 && sym.chars().count() + 5 <= 6 {
+                format!("{sym}{m:.1}M")
+            } else {
+                format!("{sym}{m:.0}M")
+            }
+        } else if converted >= 1_000.0 {
+            let k = converted / 1_000.0;
+            if k < 10.0 && sym.chars().count() + 5 <= 6 {
+                format!("{sym}{k:.1}K")
+            } else {
+                format!("{sym}{k:.0}K")
+            }
+        } else {
+            let raw = crate::render::format_cost(val);
+            if raw.chars().count() <= 6 {
+                raw
+            } else if converted < 0.01 {
+                format!("{sym}{converted:.2}")
+            } else {
+                format!("{sym}{converted:.0}")
+            }
+        };
+        if compact.chars().count() <= 6 {
+            compact
+        } else {
+            compact.chars().take(6).collect()
+        }
+    } else {
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let n = if val.is_finite() && val > 0.0 {
+            val.round() as u64
+        } else {
+            0
+        };
+        let s = crate::render::format_tokens_short(n);
+        if s.chars().count() <= 6 {
+            s
+        } else if n >= 1_000_000_000 {
+            #[allow(clippy::cast_precision_loss)]
+            let b = (n as f64) / 1e9;
+            format!("{b:.0}B").chars().take(6).collect()
+        } else {
+            s.chars().take(6).collect()
+        }
+    }
+}
+
+/// Render 8-step vertical bars with an optional left Y-axis scale (`top`, `mid`, `0`).
+#[must_use]
+pub(crate) fn render_vertical_bars_with_y_axis(
+    values: &[(f64, Color)],
+    inner_width: usize,
+    height: usize,
+    gutter_w: usize,
+    is_cost: bool,
+    selected_idx: Option<usize>,
+    hovered_idx: Option<usize>,
+) -> Vec<Line<'static>> {
+    if gutter_w == 0 || inner_width <= gutter_w {
+        return render_vertical_bars_colored(
+            values,
+            inner_width,
+            height,
+            selected_idx,
+            hovered_idx,
+        );
+    }
+    let plot_w = inner_width - gutter_w;
+    let bar_lines = render_vertical_bars_colored(values, plot_w, height, selected_idx, hovered_idx);
+    let max_val = values.iter().map(|&(v, _)| v).fold(0.0_f64, f64::max);
+    let label_w = gutter_w.saturating_sub(1);
+    let axis_style = Style::default().fg(theme::dim()).bg(theme::bg());
+    let mid_row = (height >= 4).then_some(height / 2);
+
+    bar_lines
+        .into_iter()
+        .enumerate()
+        .map(|(row_idx, line)| {
+            let tick = if max_val > 0.0 && row_idx == 0 {
+                format_y_axis_tick(max_val, is_cost)
+            } else if max_val > 0.0 && mid_row == Some(row_idx) {
+                format_y_axis_tick(max_val / 2.0, is_cost)
+            } else if row_idx + 1 == height && height >= 2 {
+                format_y_axis_tick(0.0, is_cost)
+            } else {
+                String::new()
+            };
+            let mut spans = Vec::with_capacity(line.spans.len() + 1);
+            spans.push(Span::styled(format!("{tick:>label_w$}│"), axis_style));
+            spans.extend(line.spans);
+            Line::from(spans)
+        })
+        .collect()
+}
+
+/// Build compact `■ Provider` legend spans ranked by frequency within `max_width`.
+#[must_use]
+pub(crate) fn dominant_provider_legend_spans<'a>(
+    providers: impl Iterator<Item = Option<&'a str>>,
+    max_items: usize,
+    max_width: usize,
+) -> Vec<Span<'static>> {
+    use std::collections::BTreeMap;
+
+    if max_items == 0 || max_width < 4 {
+        return Vec::new();
+    }
+    let mut counts: BTreeMap<&'a str, usize> = BTreeMap::new();
+    for prov in providers.flatten() {
+        let trimmed = prov.trim();
+        if !trimmed.is_empty() {
+            *counts.entry(trimmed).or_default() += 1;
+        }
+    }
+    if counts.is_empty() {
+        return Vec::new();
+    }
+    let mut ranked: Vec<(&'a str, usize)> = counts.into_iter().collect();
+    ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+
+    let dim = theme::text_dim();
+    let mut spans = Vec::new();
+    let mut used = 0_usize;
+    for (name, _) in ranked.into_iter().take(max_items) {
+        let sep_w = if spans.is_empty() { 0 } else { 2 };
+        let item_w = sep_w + 2 + name.chars().count();
+        if used + item_w > max_width {
+            continue;
+        }
+        if sep_w > 0 {
+            spans.push(Span::styled("  ", dim));
+        }
+        spans.push(Span::styled(
+            "■",
+            Style::default()
+                .fg(theme::provider_color(name))
+                .bg(theme::bg()),
+        ));
+        spans.push(Span::styled(format!(" {name}"), dim));
+        used += item_w;
+    }
+    spans
 }
 
 /// Infer a display-ready API provider label for a raw model identifier, falling back to `"Other"`.

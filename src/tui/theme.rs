@@ -1,6 +1,8 @@
 use std::sync::atomic::{AtomicU8, Ordering};
 
+use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
+use ratatui::Frame;
 
 use crate::config::TuiTheme;
 
@@ -25,6 +27,7 @@ struct Palette {
     yellow: Color,
     red: Color,
     cyan: Color,
+    purple: Color,
     highlight_green: Color,
     selection_fg: Color,
     selection_edit_fg: Color,
@@ -44,6 +47,7 @@ const DARK_PALETTE: Palette = Palette {
     yellow: Color::Rgb(230, 190, 60),
     red: Color::Rgb(235, 85, 85),
     cyan: Color::Rgb(85, 205, 220),
+    purple: Color::Rgb(180, 120, 255),
     highlight_green: Color::Rgb(80, 220, 110),
     selection_fg: Color::Rgb(235, 238, 245),
     selection_edit_fg: Color::Rgb(255, 235, 130),
@@ -63,6 +67,7 @@ const LIGHT_PALETTE: Palette = Palette {
     yellow: Color::Rgb(176, 118, 0),
     red: Color::Rgb(200, 40, 45),
     cyan: Color::Rgb(12, 125, 152),
+    purple: Color::Rgb(118, 56, 196),
     highlight_green: Color::Rgb(18, 158, 76),
     selection_fg: Color::Rgb(248, 249, 252),
     selection_edit_fg: Color::Rgb(255, 240, 140),
@@ -77,12 +82,13 @@ const COLORBLIND_PALETTE: Palette = Palette {
     dim: Color::Rgb(110, 120, 138),
     fg: Color::Rgb(210, 215, 225),
     fg_bright: Color::Rgb(242, 245, 250),
-    accent: Color::Rgb(204, 121, 167),
+    accent: Color::Rgb(56, 144, 218),
     accent_dim: Color::Rgb(0, 114, 178),
     green: Color::Rgb(0, 158, 115),
     yellow: Color::Rgb(240, 228, 66),
     red: Color::Rgb(213, 94, 0),
     cyan: Color::Rgb(86, 180, 233),
+    purple: Color::Rgb(204, 121, 167),
     highlight_green: Color::Rgb(72, 218, 170),
     selection_fg: Color::Rgb(242, 245, 250),
     selection_edit_fg: Color::Rgb(255, 248, 150),
@@ -202,11 +208,17 @@ pub fn red() -> Color {
     active_palette().red
 }
 
-/// Cyan for headers and labels.
+/// Cyan reserved for active filter indicators.
 #[must_use]
 #[allow(dead_code)]
 pub fn cyan() -> Color {
     active_palette().cyan
+}
+
+/// Violet/purple for secondary data series (e.g. thinking tokens, 5th series).
+#[must_use]
+pub fn purple() -> Color {
+    active_palette().purple
 }
 
 /// Subtle colour for empty grid cells and chart baselines (higher contrast on Light theme).
@@ -269,9 +281,64 @@ pub fn text_bold() -> Style {
 pub fn header() -> Style {
     let p = active_palette();
     Style::default()
+        .fg(p.fg_bright)
+        .bg(p.bg)
+        .add_modifier(Modifier::BOLD)
+}
+
+/// Header / section heading style on elevated `surface()` panels & modals.
+#[must_use]
+pub fn surface_header() -> Style {
+    let p = active_palette();
+    Style::default()
+        .fg(p.fg_bright)
+        .bg(p.surface)
+        .add_modifier(Modifier::BOLD)
+}
+
+/// Active filter badge style on `surface()` bars and panels.
+#[must_use]
+pub fn filter_badge() -> Style {
+    let p = active_palette();
+    Style::default()
+        .fg(p.cyan)
+        .bg(p.surface)
+        .add_modifier(Modifier::BOLD)
+}
+
+/// Active filter chip style on the `bg()` canvas.
+#[must_use]
+#[allow(dead_code)]
+pub fn filter_chip() -> Style {
+    let p = active_palette();
+    Style::default()
         .fg(p.cyan)
         .bg(p.bg)
         .add_modifier(Modifier::BOLD)
+}
+
+/// Dim backdrop scrim over `area` before rendering a centered modal overlay.
+pub fn render_modal_scrim(frame: &mut Frame, area: Rect) {
+    let dim_target = dim();
+    let bg_target = bg();
+    let buf = frame.buffer_mut();
+    for y in area.y..area.y.saturating_add(area.height) {
+        for x in area.x..area.x.saturating_add(area.width) {
+            if let Some(cell) = buf.cell_mut((x, y)) {
+                let fg = match cell.fg {
+                    Color::Rgb(..) => lerp_color(cell.fg, dim_target, 0.55),
+                    _ => dim_target,
+                };
+                let bg = match cell.bg {
+                    Color::Rgb(..) => lerp_color(cell.bg, bg_target, 0.45),
+                    _ => bg_target,
+                };
+                cell.set_fg(fg);
+                cell.set_bg(bg);
+                cell.modifier.insert(Modifier::DIM);
+            }
+        }
+    }
 }
 
 /// Active tab indicator.
@@ -400,6 +467,7 @@ pub fn status_key() -> Style {
 }
 
 /// Total row (bold).
+#[allow(dead_code)]
 #[must_use]
 pub fn total_row() -> Style {
     let p = active_palette();
@@ -651,6 +719,7 @@ mod tests {
             yellow(),
             red(),
             cyan(),
+            purple(),
             highlight_green(),
         ];
         for (i, a) in semantic.iter().enumerate() {
@@ -662,5 +731,34 @@ mod tests {
         assert_ne!(accent(), highlight_green());
         assert_ne!(cyan(), highlight_green());
         set_theme(TuiTheme::Dark);
+    }
+
+    #[test]
+    fn header_uses_bright_fg_cyan_reserved_for_filters_and_scrim_dims_cells() {
+        let _guard = TEST_THEME_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        set_theme(TuiTheme::Dark);
+        assert_eq!(header().fg, Some(fg_bright()));
+        assert_eq!(surface_header().fg, Some(fg_bright()));
+        assert_eq!(surface_header().bg, Some(surface()));
+        assert_eq!(filter_badge().fg, Some(cyan()));
+        assert_eq!(filter_chip().fg, Some(cyan()));
+
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(10, 3)).unwrap();
+        terminal
+            .draw(|f| {
+                let area = f.area();
+                f.render_widget(
+                    ratatui::widgets::Paragraph::new("Hello").style(header()),
+                    area,
+                );
+                render_modal_scrim(f, area);
+            })
+            .unwrap();
+        let cell = &terminal.backend().buffer()[(0, 0)];
+        assert!(cell.modifier.contains(Modifier::DIM));
+        assert_ne!(cell.fg, fg_bright());
     }
 }

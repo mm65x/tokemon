@@ -25,6 +25,23 @@ pub struct ProviderOption {
     pub cost_usd: f64,
 }
 
+/// Sortable column inside the provider filter modal.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ProviderSortColumn {
+    Name,
+    Requests,
+    Tokens,
+    #[default]
+    Cost,
+}
+
+impl ProviderSortColumn {
+    #[must_use]
+    pub const fn default_desc(self) -> bool {
+        !matches!(self, Self::Name)
+    }
+}
+
 /// Interactive footer button targets inside the provider filter modal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ProviderFooterButton {
@@ -36,8 +53,10 @@ pub(crate) enum ProviderFooterButton {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum MouseAction {
     HoverRow(Option<usize>),
+    HoverHeader(Option<ProviderSortColumn>),
     HoverFooter(Option<ProviderFooterButton>),
     HoverClose(bool),
+    SortBy(ProviderSortColumn),
     ToggleRow(usize),
     ToggleAllNone,
     ScrollUp,
@@ -46,13 +65,31 @@ pub(crate) enum MouseAction {
 }
 
 /// Interactive cursor state for the provider filter modal.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct ProviderFilterState {
     pub selected: usize,
     pub scroll_offset: usize,
+    pub sort_column: ProviderSortColumn,
+    pub sort_desc: bool,
     pub hovered_row: Option<usize>,
+    pub(crate) hovered_header: Option<ProviderSortColumn>,
     pub(crate) hovered_footer: Option<ProviderFooterButton>,
     pub hovered_close: bool,
+}
+
+impl Default for ProviderFilterState {
+    fn default() -> Self {
+        Self {
+            selected: 0,
+            scroll_offset: 0,
+            sort_column: ProviderSortColumn::Cost,
+            sort_desc: true,
+            hovered_row: None,
+            hovered_header: None,
+            hovered_footer: None,
+            hovered_close: false,
+        }
+    }
 }
 
 impl ProviderFilterState {
@@ -69,9 +106,27 @@ impl ProviderFilterState {
 
     pub fn clear_hover(&mut self) {
         self.hovered_row = None;
+        self.hovered_header = None;
         self.hovered_footer = None;
         self.hovered_close = false;
     }
+}
+
+/// Sort `options` in place by `col` and `desc`.
+pub fn sort_provider_options(options: &mut [ProviderOption], col: ProviderSortColumn, desc: bool) {
+    options.sort_by(|a, b| {
+        let ord = match col {
+            ProviderSortColumn::Name => a
+                .display_name
+                .to_lowercase()
+                .cmp(&b.display_name.to_lowercase()),
+            ProviderSortColumn::Requests => a.requests.cmp(&b.requests),
+            ProviderSortColumn::Tokens => a.tokens.cmp(&b.tokens),
+            ProviderSortColumn::Cost => a.cost_usd.total_cmp(&b.cost_usd),
+        };
+        let primary = if desc { ord.reverse() } else { ord };
+        primary.then_with(|| a.id.cmp(&b.id))
+    });
 }
 
 /// Build the sorted list of distinct providers discovered in `records`.
@@ -147,6 +202,7 @@ pub fn build_provider_options_with_history(
 struct ProviderModalLayout {
     popup: Rect,
     inner: Rect,
+    header: Rect,
     body: Rect,
     footer: Rect,
     scroll_offset: usize,
@@ -186,11 +242,81 @@ fn modal_layout(area: Rect, total: usize, state: &ProviderFilterState) -> Provid
     ProviderModalLayout {
         popup: popup_area,
         inner,
+        header: chunks[0],
         body: chunks[1],
         footer: chunks[2],
         scroll_offset,
         visible_rows,
     }
+}
+
+fn header_columns_layout(inner_w: usize, no_cost: bool) -> (usize, bool, bool) {
+    let show_cost = !no_cost && inner_w >= 48;
+    let show_reqs = inner_w >= 58;
+    let metrics_width = usize::from(show_reqs) * 7 + 9 + usize::from(show_cost) * 11;
+    let name_width = inner_w.saturating_sub(8 + metrics_width).max(8);
+    (name_width, show_reqs, show_cost)
+}
+
+fn build_header_line(
+    inner_w: usize,
+    no_cost: bool,
+    state: &ProviderFilterState,
+) -> LineBuilder<ProviderSortColumn> {
+    let (name_width, show_reqs, show_cost) = header_columns_layout(inner_w, no_cost);
+    let style = Style::default()
+        .fg(theme::cyan())
+        .bg(theme::surface())
+        .add_modifier(Modifier::BOLD);
+    let hover = surface_pill_hover_style(style);
+    let arrow_for = |col: ProviderSortColumn| -> &'static str {
+        if state.sort_column == col {
+            if state.sort_desc {
+                " ▼"
+            } else {
+                " ▲"
+            }
+        } else {
+            ""
+        }
+    };
+
+    let mut b = LineBuilder::new();
+    b.push_raw("      ", style);
+    let raw_name = format!("Client{}", arrow_for(ProviderSortColumn::Name));
+    let name_clipped = if raw_name.chars().count() > name_width {
+        truncate_label(&raw_name, name_width)
+    } else {
+        raw_name
+    };
+    let name_lbl = format!("{name_clipped:<name_width$}");
+    b.push_action(name_lbl, style, hover, ProviderSortColumn::Name);
+
+    if show_reqs {
+        let reqs_lbl = format!(
+            "{:>7}",
+            format!("Reqs{}", arrow_for(ProviderSortColumn::Requests))
+        );
+        b.push_action(reqs_lbl, style, hover, ProviderSortColumn::Requests);
+    }
+    let tok_lbl = format!(
+        "{:>9}",
+        format!("Tokens{}", arrow_for(ProviderSortColumn::Tokens))
+    );
+    b.push_action(tok_lbl, style, hover, ProviderSortColumn::Tokens);
+
+    if show_cost {
+        let cost_lbl = format!(
+            "{:>11}",
+            format!("Cost{}", arrow_for(ProviderSortColumn::Cost))
+        );
+        b.push_action(cost_lbl, style, hover, ProviderSortColumn::Cost);
+    }
+    let trail = inner_w.saturating_sub(b.width());
+    if trail > 0 {
+        b.push_raw(" ".repeat(trail), style);
+    }
+    b
 }
 
 /// Number of visible provider rows in the modal body for `area` and `total` options.
@@ -248,9 +374,9 @@ pub fn render(frame: &mut Frame, app: &App) {
     frame.render_widget(Clear, popup_area);
 
     let title = if app.has_provider_filter() {
-        format!(" Providers Filter ({enabled_count}/{total}) ")
+        format!(" Clients Filter ({enabled_count}/{total}) ")
     } else {
-        format!(" Providers Filter (all {total}) ")
+        format!(" Clients Filter (all {total}) ")
     };
 
     let border_color = if app.has_provider_filter() {
@@ -262,13 +388,7 @@ pub fn render(frame: &mut Frame, app: &App) {
     let selected = state.selected.min(options.len().saturating_sub(1));
     let scroll_offset = layout.scroll_offset;
 
-    let mut title_spans = vec![Span::styled(
-        title,
-        Style::default()
-            .fg(theme::cyan())
-            .bg(theme::surface())
-            .add_modifier(Modifier::BOLD),
-    )];
+    let mut title_spans = vec![Span::styled(title, theme::surface_header())];
     if layout.visible_rows > 0 && total > layout.visible_rows {
         let first = scroll_offset + 1;
         let last = (scroll_offset + layout.visible_rows).min(total);
@@ -282,6 +402,7 @@ pub fn render(frame: &mut Frame, app: &App) {
     let mut block = Block::default()
         .title(Line::from(title_spans))
         .borders(Borders::ALL)
+        .border_type(ratatui::widgets::BorderType::Rounded)
         .border_style(Style::default().fg(border_color).bg(theme::surface()))
         .style(theme::card());
     if popup_area.width >= 20 {
@@ -304,34 +425,18 @@ pub fn render(frame: &mut Frame, app: &App) {
     .split(inner);
 
     let inner_w = usize::from(inner.width);
-    let show_cost = !app.no_cost && inner_w >= 48;
-    let show_reqs = inner_w >= 58;
-    let metrics_width = usize::from(show_reqs) * 7 + 9 + usize::from(show_cost) * 11;
-    let name_width = inner_w.saturating_sub(8 + metrics_width).max(8);
+    let (name_width, show_reqs, show_cost) = header_columns_layout(inner_w, app.no_cost);
 
-    // Column header
-    let mut header_text = format!("      {:<name_width$}", "Provider");
-    if show_reqs {
-        let _ = write!(header_text, "{:>7}", "Reqs");
-    }
-    let _ = write!(header_text, "{:>9}", "Tokens");
-    if show_cost {
-        let _ = write!(header_text, "{:>11}", "Cost");
-    }
-    let header_line = Line::from(Span::styled(
-        header_text,
-        Style::default()
-            .fg(theme::cyan())
-            .bg(theme::surface())
-            .add_modifier(Modifier::BOLD),
-    ));
+    // Interactive sortable column header
+    let header_line = build_header_line(inner_w, app.no_cost, state)
+        .into_line(state.hovered_header.as_ref(), Alignment::Left);
     frame.render_widget(Paragraph::new(header_line), chunks[0]);
 
     // Body rows
     let visible_rows = usize::from(chunks[1].height);
     if options.is_empty() {
         let empty = Paragraph::new(Line::from(Span::styled(
-            "  No providers discovered in loaded records",
+            "  No clients discovered in loaded records",
             theme::card_secondary(),
         )));
         frame.render_widget(empty, chunks[1]);
@@ -355,7 +460,10 @@ pub fn render(frame: &mut Frame, app: &App) {
             }
             let _ = write!(metrics, "{:>9}", format_tokens_short(opt.tokens));
             if show_cost {
-                let _ = write!(metrics, "{:>11}", format_cost(opt.cost_usd));
+                metrics.push_str(&crate::render::helpers::pad_left_width(
+                    &format_cost(opt.cost_usd),
+                    11,
+                ));
             }
 
             let bg = if is_selected {
@@ -398,7 +506,7 @@ pub fn render(frame: &mut Frame, app: &App) {
                 .bg(bg)
                 .add_modifier(Modifier::BOLD);
 
-            let used = 6 + name_width + metrics.len();
+            let used = 6 + name_width + crate::render::helpers::display_width(&metrics);
             let trail = inner_w.saturating_sub(used);
 
             lines.push(Line::from(vec![
@@ -420,6 +528,9 @@ pub fn render(frame: &mut Frame, app: &App) {
 /// Translate a pointer event into a provider filter modal action.
 #[must_use]
 pub(crate) fn mouse_action(area: Rect, app: &App, event: MouseEvent) -> Option<MouseAction> {
+    if matches!(event.kind, MouseEventKind::Down(MouseButton::Right)) {
+        return Some(MouseAction::Close);
+    }
     let options = app.provider_options();
     let total = options.len();
     let layout = modal_layout(area, total, &app.provider_filter_state);
@@ -443,6 +554,20 @@ pub(crate) fn mouse_action(area: Rect, app: &App, event: MouseEvent) -> Option<M
     }
 
     if layout.inner.height >= 3 && layout.inner.width >= 20 {
+        if let Some(col) = build_header_line(
+            usize::from(layout.inner.width),
+            app.no_cost,
+            &app.provider_filter_state,
+        )
+        .hit_at(layout.header, Alignment::Left, event.column, event.row)
+        {
+            return match event.kind {
+                MouseEventKind::Moved => Some(MouseAction::HoverHeader(Some(col))),
+                MouseEventKind::Down(MouseButton::Left) => Some(MouseAction::SortBy(col)),
+                _ => None,
+            };
+        }
+
         if let Some(btn) =
             build_footer_line().hit_at(layout.footer, Alignment::Left, event.column, event.row)
         {
@@ -471,6 +596,12 @@ pub(crate) fn mouse_action(area: Rect, app: &App, event: MouseEvent) -> Option<M
                 _ => None,
             };
         }
+    }
+
+    if matches!(event.kind, MouseEventKind::Down(MouseButton::Left))
+        && !rect_contains(layout.popup, event.column, event.row)
+    {
+        return Some(MouseAction::Close);
     }
 
     match event.kind {
@@ -574,12 +705,12 @@ mod tests {
             .expect("render dashboard with provider filter modal");
 
         let rendered = buffer_text(&terminal);
-        assert!(rendered.contains("Providers Filter (1/2)"), "{rendered}");
+        assert!(rendered.contains("Clients Filter (1/2)"), "{rendered}");
         assert!(rendered.contains("[x]"), "{rendered}");
         assert!(rendered.contains("[ ]"), "{rendered}");
         assert!(rendered.contains("Claude Code"), "{rendered}");
         assert!(rendered.contains("Codex CLI"), "{rendered}");
-        assert!(rendered.contains("prov:1/2"), "{rendered}");
+        assert!(rendered.contains("clients:1/2"), "{rendered}");
     }
 
     #[test]
@@ -699,5 +830,105 @@ mod tests {
             mouse_action(area, &app, clk(layout.body.x + 3, layout.body.y)),
             Some(MouseAction::ToggleRow(0))
         );
+    }
+
+    #[test]
+    fn sortable_headers_outside_right_click_and_multibyte_currency_align() {
+        let _guard = theme::TEST_THEME_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut opts = build_provider_options(&[
+            make_record("codex", 5_000, 1.0),
+            make_record("claude-code", 2_000, 4.0),
+            make_record("gemini", 9_000, 2.0),
+        ]);
+        sort_provider_options(&mut opts, ProviderSortColumn::Tokens, true);
+        assert_eq!(opts[0].id, "gemini");
+        sort_provider_options(&mut opts, ProviderSortColumn::Name, false);
+        assert_eq!(opts[0].id, "claude-code");
+
+        crate::currency::set_active_from_config(Some("EUR"), Some(0.9), true);
+        let mut app = App::new_sample(&Config::default(), Scope::Month);
+        app.show_provider_filter = true;
+        let area = Rect::new(0, 0, 100, 30);
+        let layout = modal_layout(
+            area,
+            app.provider_options().len(),
+            &app.provider_filter_state,
+        );
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        terminal.draw(|f| render(f, &app)).unwrap();
+        let buf = terminal.backend().buffer();
+        let header_row: String = (0..100)
+            .map(|x| buf[(x, layout.header.y)].symbol())
+            .collect();
+        let reqs_x = u16::try_from(
+            header_row[..header_row.find("Reqs").unwrap()]
+                .chars()
+                .count(),
+        )
+        .unwrap()
+            + 1;
+        let cost_x = u16::try_from(
+            header_row[..header_row.find("Cost").unwrap()]
+                .chars()
+                .count(),
+        )
+        .unwrap()
+            + 1;
+
+        let clk = |kind, column, row| MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        };
+        assert_eq!(
+            mouse_action(
+                area,
+                &app,
+                clk(
+                    MouseEventKind::Down(MouseButton::Left),
+                    reqs_x,
+                    layout.header.y
+                ),
+            ),
+            Some(MouseAction::SortBy(ProviderSortColumn::Requests))
+        );
+        assert_eq!(
+            mouse_action(
+                area,
+                &app,
+                clk(MouseEventKind::Moved, cost_x, layout.header.y),
+            ),
+            Some(MouseAction::HoverHeader(Some(ProviderSortColumn::Cost)))
+        );
+        assert_eq!(
+            mouse_action(
+                area,
+                &app,
+                clk(MouseEventKind::Down(MouseButton::Left), 0, 0),
+            ),
+            Some(MouseAction::Close)
+        );
+        assert_eq!(
+            mouse_action(
+                area,
+                &app,
+                clk(
+                    MouseEventKind::Down(MouseButton::Right),
+                    layout.popup.x + 2,
+                    layout.popup.y + 2,
+                ),
+            ),
+            Some(MouseAction::Close)
+        );
+        for y in layout.body.y..layout.body.y + layout.body.height {
+            assert_eq!(
+                buf[(layout.popup.x + layout.popup.width - 1, y)].symbol(),
+                "│"
+            );
+        }
+        crate::currency::reset_to_usd();
     }
 }

@@ -17,6 +17,7 @@ pub(crate) enum SettingField {
     Breakdown,
     NoCost,
     Offline,
+    CheckUpdates,
     Refresh,
     Reparse,
     SortOrder,
@@ -47,7 +48,7 @@ pub(crate) enum SettingField {
 
 impl SettingField {
     /// Total number of settings fields.
-    pub const COUNT: usize = 36;
+    pub const COUNT: usize = 37;
 
     /// All fields in display order.
     pub const ALL: [Self; Self::COUNT] = [
@@ -57,6 +58,7 @@ impl SettingField {
         Self::Breakdown,
         Self::NoCost,
         Self::Offline,
+        Self::CheckUpdates,
         Self::Refresh,
         Self::Reparse,
         Self::SortOrder,
@@ -103,6 +105,7 @@ impl SettingField {
             Self::Breakdown => "Model Breakdown",
             Self::NoCost => "Disable Costs",
             Self::Offline => "Offline Pricing",
+            Self::CheckUpdates => "Check for Updates",
             Self::Refresh => "Always Refresh",
             Self::Reparse => "Always Reparse",
             Self::SortOrder => "Sort Order",
@@ -132,6 +135,50 @@ impl SettingField {
         }
     }
 
+    /// Short single-line help text pinned in the settings footer when this field is selected.
+    #[must_use]
+    pub const fn description(self) -> &'static str {
+        match self {
+            Self::TickInterval => "Live refresh interval in seconds (0 disables auto-reload)",
+            Self::Timezone => "Display timezone: utc, local, or IANA name (e.g. America/New_York)",
+            Self::Theme => "Color preset: Dark, Light, or Colorblind",
+            Self::DisplayCurrency => "Currency code for rendered spend values",
+            Self::FxRate => "Manual USD multiplier (blank = automatic daily rate)",
+            Self::DefaultCommand => "Default view mode when launching tokemon without subcommand",
+            Self::DefaultFormat => "Default structured output format for CLI reports",
+            Self::Breakdown => "Show per-model breakdown rows by default",
+            Self::NoCost => "Hide monetary costs across tables and cards",
+            Self::Offline => "Use bundled pricing only without fetching updates",
+            Self::CheckUpdates => "Check GitHub releases periodically in background",
+            Self::Refresh => "Force full cache refresh on startup",
+            Self::Reparse => "Force re-parsing source logs even if cached",
+            Self::SortOrder => "Default row ordering in the main table",
+            Self::ShowSparklines => "Render mini trend sparklines inside summary cards",
+            Self::SparklineMetric => "Metric plotted inside summary-card sparklines",
+            Self::TodayBucketMins => "Bucket width in minutes for Today's sparkline",
+            Self::WeekBucketHours => "Bucket width in hours for This Week's sparkline",
+            Self::MonthBucketDays => "Bucket width in days for This Month's sparkline",
+            Self::BudgetDaily => "Daily spend alert target in USD (blank disables)",
+            Self::BudgetWeekly => "Weekly spend alert target in USD (blank disables)",
+            Self::BudgetMonthly => "Monthly spend alert target in USD (blank disables)",
+            Self::BudgetWorkdaysOnly => "Project weekly/monthly budgets across weekdays only",
+            Self::Providers => "Comma-separated client allowlist (blank = all detected)",
+            Self::ColDate => "Show Date column in session/date tables",
+            Self::ColModel => "Show Model identifier column",
+            Self::ColApiProvider => "Show upstream API column",
+            Self::ColClient => "Show local Client column",
+            Self::ColInput => "Show uncached input token column",
+            Self::ColOutput => "Show output token column",
+            Self::ColCacheWrite => "Show cache write token column",
+            Self::ColCacheRead => "Show cache read token column",
+            Self::ColCacheHit => "Show cache hit ratio column",
+            Self::ColThinking => "Show reasoning/thinking token column",
+            Self::ColRequests => "Show request count column",
+            Self::ColTotalTokens => "Show total token count column",
+            Self::ColCost => "Show cost / $/req column",
+        }
+    }
+
     /// Section header for visual grouping (returns Some for the first item in each section).
     #[must_use]
     pub fn section_header(self) -> Option<&'static str> {
@@ -154,6 +201,7 @@ impl SettingField {
             Self::Breakdown
                 | Self::NoCost
                 | Self::Offline
+                | Self::CheckUpdates
                 | Self::Refresh
                 | Self::Reparse
                 | Self::ShowSparklines
@@ -218,6 +266,7 @@ impl SettingField {
             Self::Breakdown => bool_display(config.breakdown),
             Self::NoCost => bool_display(config.no_cost),
             Self::Offline => bool_display(config.offline),
+            Self::CheckUpdates => bool_display(config.check_updates),
             Self::Refresh => bool_display(config.refresh),
             Self::Reparse => bool_display(config.reparse),
             Self::SortOrder => config.sort_order.to_string(),
@@ -268,6 +317,7 @@ impl SettingField {
             Self::Breakdown => config.breakdown = !config.breakdown,
             Self::NoCost => config.no_cost = !config.no_cost,
             Self::Offline => config.offline = !config.offline,
+            Self::CheckUpdates => config.check_updates = !config.check_updates,
             Self::Refresh => config.refresh = !config.refresh,
             Self::Reparse => config.reparse = !config.reparse,
             Self::ShowSparklines => config.show_sparklines = !config.show_sparklines,
@@ -318,6 +368,28 @@ impl SettingField {
             }
             Self::SparklineMetric => {
                 config.sparkline_metric = config.sparkline_metric.next();
+            }
+            _ => {}
+        }
+    }
+
+    /// Cycle an enum field to its previous value. No-op for non-enum fields.
+    pub fn cycle_enum_prev(self, config: &mut Config) {
+        match self {
+            Self::Theme => {
+                config.theme = config.theme.prev();
+            }
+            Self::DisplayCurrency => {
+                config.display_currency =
+                    crate::currency::prev_builtin_code(&config.display_currency).to_string();
+                config.fx_rate = None;
+            }
+            Self::DefaultCommand => {
+                config.default_command = config.default_command.prev();
+            }
+            Self::DefaultFormat | Self::SortOrder | Self::SparklineMetric => {
+                // Two-variant enums cycle symmetrically.
+                self.cycle_enum(config);
             }
             _ => {}
         }
@@ -475,6 +547,8 @@ fn format_fx_rate(rate: f64) -> String {
 pub(crate) enum SettingsFooterButton {
     ConfirmSave,
     CancelSave,
+    ConfirmDiscard,
+    CancelDiscard,
     ReviewSave,
     Discard,
     EditApply,
@@ -503,6 +577,8 @@ pub(crate) struct SettingsState {
     pub editing: bool,
     /// Whether the user is reviewing a save before it is written.
     pub confirming_save: bool,
+    /// Whether the user is confirming discarding unsaved edits.
+    pub confirming_discard: bool,
     /// Text buffer for the field being edited.
     pub edit_buffer: String,
     /// Brief confirmation message (e.g. "Saved!"), with the instant it was set.
@@ -521,6 +597,7 @@ impl SettingsState {
             hovered_close: false,
             editing: false,
             confirming_save: false,
+            confirming_discard: false,
             edit_buffer: String::new(),
             flash_message: None,
         }
@@ -552,11 +629,11 @@ impl SettingsState {
         }
     }
 
-    /// Maximum valid scroll offset for the settings body given `content_height` and flash presence.
+    /// Maximum valid scroll offset for the settings body given `content_height`.
+    #[allow(clippy::unused_self)]
     #[must_use]
     pub fn max_scroll_offset(&self, content_height: usize) -> usize {
-        let total_lines = total_content_lines(self.flash_message.is_some());
-        total_lines.saturating_sub(content_height)
+        total_content_lines().saturating_sub(content_height)
     }
 
     /// Clear pointer hover state when closing or resetting the overlay.
@@ -602,12 +679,8 @@ pub(crate) fn field_line_indices() -> Vec<usize> {
 
 /// Total number of lines in the settings content paragraph.
 #[must_use]
-pub(crate) fn total_content_lines(has_flash: bool) -> usize {
-    let mut lines = field_line_indices().last().map_or(3, |last| last + 1);
-    if has_flash {
-        lines += 2;
-    }
-    lines
+pub(crate) fn total_content_lines() -> usize {
+    field_line_indices().last().map_or(3, |last| last + 1)
 }
 
 #[cfg(test)]
@@ -753,5 +826,15 @@ mod tests {
             .expect("clear fx rate");
         assert_eq!(config.fx_rate, None);
         assert_eq!(SettingField::FxRate.display_value(&config), "auto");
+    }
+
+    #[test]
+    fn check_updates_bool_toggles_cleanly() {
+        let mut config = Config::default();
+        assert!(SettingField::CheckUpdates.is_bool());
+        assert_eq!(SettingField::CheckUpdates.display_value(&config), "Yes");
+        SettingField::CheckUpdates.toggle_bool(&mut config);
+        assert!(!config.check_updates);
+        assert_eq!(SettingField::CheckUpdates.display_value(&config), "No");
     }
 }

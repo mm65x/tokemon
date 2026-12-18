@@ -335,8 +335,9 @@ pub(crate) enum HoverTarget {
     VelocityBar(usize),
     BottomRightTab(BottomRightMode),
     BottomRightExpandHeader,
-    BottomRightExpandFooter,
     BottomRightSession(usize),
+    InspectorClear,
+    InspectorDrill,
     MiniHeatmapCell(usize, usize),
     MiniRhythmCell(usize, usize),
     ProfileControl(ProfileControl),
@@ -1251,11 +1252,14 @@ impl App {
                 let Some(rect) = layout.bento_breakdown else {
                     return false;
                 };
-                let max_rows = usize::from(rect.height.saturating_sub(2));
                 let total = match self.breakdown_mode {
                     BreakdownMode::Clients => self.bento.clients.len(),
                     BreakdownMode::ApiProviders => self.bento.api_providers.len(),
                 };
+                let max_rows = super::widgets::bento::breakdown_visible_rows(
+                    total,
+                    rect.height.saturating_sub(2),
+                );
                 let max_scroll = total.saturating_sub(max_rows);
                 let next = if up {
                     self.breakdown_scroll.saturating_sub(1)
@@ -1273,12 +1277,10 @@ impl App {
                 let Some(rect) = layout.bento_bottom_right else {
                     return false;
                 };
-                let inner_h = rect.height.saturating_sub(2);
-                let max_rows = if inner_h >= 6 {
-                    usize::from(inner_h.saturating_sub(1))
-                } else {
-                    usize::from(inner_h)
-                };
+                let max_rows = super::widgets::bento::top_sessions_visible_rows(
+                    self.bento.top_sessions.len(),
+                    rect.height.saturating_sub(2),
+                );
                 let max_scroll = self.bento.top_sessions.len().saturating_sub(max_rows);
                 let next = if up {
                     self.top_sessions_scroll.saturating_sub(1)
@@ -2860,6 +2862,8 @@ impl App {
                 true
             }
             BentoClick::SelectDate(date) => self.select_bento_date(date),
+            BentoClick::ClearSelection => self.selected_row.take().is_some(),
+            BentoClick::DrillSelected => self.drill_selected(),
         }
     }
 
@@ -2981,6 +2985,20 @@ impl App {
             total_tokens: self.detail_total_tokens,
             rows,
         }
+    }
+
+    #[must_use]
+    pub(crate) fn estimate_model_cache_savings(
+        &self,
+        raw_model: &str,
+        cache_read_tokens: u64,
+    ) -> Option<f64> {
+        if self.no_cost {
+            return None;
+        }
+        self.pricing
+            .as_ref()
+            .and_then(|p| p.estimate_model_cache_savings(raw_model, cache_read_tokens))
     }
 
     #[must_use]
@@ -3225,7 +3243,7 @@ impl App {
     }
 
     #[must_use]
-    fn history_row_at(&self, row_idx: usize) -> Option<HistoryRow<'_>> {
+    pub(crate) fn history_row_at(&self, row_idx: usize) -> Option<HistoryRow<'_>> {
         let mut cursor = 0usize;
         for summary in &self.history_summaries {
             if row_idx == cursor {
@@ -6006,7 +6024,7 @@ enum ExportRows<'a> {
     Models(&'a [ModelUsage]),
 }
 
-enum HistoryRow<'a> {
+pub(crate) enum HistoryRow<'a> {
     Period(&'a PeriodSummary),
     Model(&'a PeriodSummary, &'a ModelUsage),
 }
@@ -7391,11 +7409,14 @@ mod tests {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut app = App::new_sample(&Config::default(), Scope::Month);
         let area = Rect::new(0, 0, 80, 30);
+        let layout = dashboard::dashboard_layout_for_app(area, &app);
+        let header_y = layout.usage_table.y + 1;
+        let row0_y = layout.usage_table.y + 2;
 
         let header_click = MouseEvent {
             kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
             column: 10,
-            row: 9,
+            row: header_y,
             modifiers: crossterm::event::KeyModifiers::NONE,
         };
         assert_eq!(app.sort_column, SortColumn::Cost);
@@ -7412,7 +7433,7 @@ mod tests {
         let row0_click = MouseEvent {
             kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
             column: 10,
-            row: 10,
+            row: row0_y,
             modifiers: crossterm::event::KeyModifiers::NONE,
         };
         assert!(app.handle_event(&Event::Mouse(row0_click), area));

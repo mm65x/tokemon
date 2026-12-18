@@ -175,7 +175,7 @@ fn render_card(
         } else {
             vec![Constraint::Length(1), Constraint::Length(1)]
         }
-    } else if inner.height >= 5 {
+    } else if inner.height >= 4 {
         vec![
             Constraint::Length(1),
             Constraint::Length(1),

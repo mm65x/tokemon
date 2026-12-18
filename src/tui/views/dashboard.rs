@@ -287,19 +287,32 @@ fn render_modals(frame: &mut Frame, app: &App) {
 
 #[must_use]
 const fn summary_card_height(terminal_height: u16, has_visible_cards: bool) -> u16 {
-    if !has_visible_cards {
+    if !has_visible_cards || terminal_height < 20 {
         0
-    } else if terminal_height >= 30 {
+    } else if terminal_height >= 36 {
         7
-    } else if terminal_height >= 20 {
+    } else if terminal_height >= 32 {
+        6
+    } else if terminal_height >= 22 {
         5
     } else {
-        0
+        4
     }
+}
+
+#[must_use]
+const fn can_use_narrow_reflow(area_height: u16, body: Rect) -> bool {
+    body.height >= NARROW_REFLOW_MIN_BODY_HEIGHT
+        && ((area_height >= NARROW_REFLOW_MIN_TERMINAL_HEIGHT
+            && body.width >= NARROW_REFLOW_MIN_WIDTH)
+            || (area_height >= 28 && body.width >= 90))
 }
 
 fn render_bento_tiles(frame: &mut Frame, layout: &DashboardLayout, app: &App) {
     let inline_profile_visible = layout.bento_profile.is_some();
+    let pace_visible = layout.bento_pace.is_some();
+    let complementary_clients =
+        layout.bento_breakdown.is_some() && app.breakdown_mode == BreakdownMode::ApiProviders;
     if let Some(tile_area) = layout.bento_cache_mix {
         let hovered = matches!(app.hovered, Some(HoverTarget::CacheMixSegment(_)));
         bento::render_cache_mix(frame, tile_area, app, hovered);
@@ -309,7 +322,13 @@ fn render_bento_tiles(frame: &mut Frame, layout: &DashboardLayout, app: &App) {
         bento::render_breakdown(frame, tile_area, app, hovered);
     }
     if let Some(tile_area) = layout.bento_pace {
-        bento::render_pace_forecast(frame, tile_area, app, false);
+        bento::render_pace_forecast_with_options(
+            frame,
+            tile_area,
+            app,
+            false,
+            inline_profile_visible,
+        );
     }
     if let Some(tile_area) = layout.bento_velocity {
         let hovered = matches!(app.hovered, Some(HoverTarget::Tile(BentoTileId::Velocity)));
@@ -330,7 +349,14 @@ fn render_bento_tiles(frame: &mut Frame, layout: &DashboardLayout, app: &App) {
     }
     if let Some(tile_area) = layout.bento_profile {
         let hovered = matches!(app.hovered, Some(HoverTarget::Tile(BentoTileId::Profile)));
-        bento::render_inline_profile(frame, tile_area, app, hovered);
+        bento::render_inline_profile_with_options(
+            frame,
+            tile_area,
+            app,
+            hovered,
+            pace_visible,
+            complementary_clients,
+        );
     }
 }
 
@@ -359,7 +385,7 @@ pub(crate) fn can_fit_inline_profile(area: Rect, app: &App) -> bool {
         filter_strip::has_active_filters(app),
     );
     let regime_allows =
-        body.width >= BENTO_SIDEBAR_MIN_WIDTH || area.height >= NARROW_REFLOW_MIN_TERMINAL_HEIGHT;
+        body.width >= BENTO_SIDEBAR_MIN_WIDTH || can_use_narrow_reflow(area.height, body);
     regime_allows
         && body.width >= INLINE_PROFILE_MIN_WIDTH
         && body.height >= INLINE_PROFILE_MIN_BODY_HEIGHT
@@ -429,10 +455,7 @@ pub(crate) fn dashboard_layout_with_hints(
         }
     } else if body.width >= BENTO_SIDEBAR_MIN_WIDTH && body.height >= BENTO_SIDEBAR_MIN_HEIGHT {
         layout_wide_body(body, hints)
-    } else if area.height >= NARROW_REFLOW_MIN_TERMINAL_HEIGHT
-        && body.width >= NARROW_REFLOW_MIN_WIDTH
-        && body.height >= NARROW_REFLOW_MIN_BODY_HEIGHT
-    {
+    } else if can_use_narrow_reflow(area.height, body) {
         layout_narrow_tall_body(body, hints)
     } else {
         BodySplit {
@@ -559,7 +582,9 @@ fn layout_wide_body(body: Rect, hints: BentoLayoutHints) -> BodySplit {
         None
     };
 
-    let sidebar_w = ((u32::from(top_band.width) * 34) / 100).clamp(38, 52) as u16;
+    let sidebar_w = ((u32::from(top_band.width) * 33) / 100)
+        .clamp(38, 68)
+        .min(u32::from(top_band.width.saturating_sub(68))) as u16;
     let [usage_table, right_sidebar] =
         Layout::horizontal([Constraint::Min(68), Constraint::Length(sidebar_w)]).areas(top_band);
     let (bento_cache_mix, bento_breakdown, bento_pace) = split_right_sidebar(right_sidebar);
@@ -580,13 +605,13 @@ fn compute_wide_tier_heights(h: u16, top_ideal: u16, show_profile: bool) -> (u16
         if h >= 31 {
             let mut profile_h = if h >= 48 {
                 12
-            } else if h >= 33 {
+            } else if h >= 37 {
                 11
             } else {
                 10
             };
             let rem = h.saturating_sub(profile_h);
-            let top_min = if rem >= 27 { 18 } else { 12 };
+            let top_min = rem.saturating_sub(9).min(18);
             let max_top = rem.saturating_sub(9).max(top_min);
             let mut top_h = top_ideal.clamp(top_min, max_top);
             let mut deck_h = rem.saturating_sub(top_h);
@@ -598,12 +623,11 @@ fn compute_wide_tier_heights(h: u16, top_ideal: u16, show_profile: bool) -> (u16
             }
             return (top_h, deck_h, profile_h);
         }
-        let profile_h = if h >= 25 { 11 } else { 10 };
-        return (h.saturating_sub(profile_h), 0, profile_h);
+        return (h.saturating_sub(10), 0, 10);
     }
 
     if h >= BENTO_DECK_MIN_BODY_HEIGHT {
-        let top_min = if h >= 27 { 18 } else { 13 };
+        let top_min = h.saturating_sub(9).min(18);
         let max_top = h.saturating_sub(9).max(top_min);
         let mut top_h = top_ideal.clamp(top_min, max_top);
         let mut deck_h = h.saturating_sub(top_h);
@@ -1009,6 +1033,8 @@ fn dashboard_left_click(
     row: u16,
 ) -> Option<MouseAction> {
     let inline_profile_visible = layout.bento_profile.is_some();
+    let complementary_clients =
+        layout.bento_breakdown.is_some() && app.breakdown_mode == BreakdownMode::ApiProviders;
     let show_filter_strip = layout.filter_strip.is_some();
     header::hit_test_with_options(layout.header, app, col, row, !show_filter_strip)
         .map(MouseAction::Header)
@@ -1061,53 +1087,58 @@ fn dashboard_left_click(
                 .then_some(MouseAction::ToggleHistoryFoldAll)
         })
         .or_else(|| {
-            layout
-                .bento_cache_mix
-                .and_then(|rect| bento::cache_mix_hit(rect, app, col, row))
-                .map(MouseAction::Bento)
-        })
-        .or_else(|| {
-            layout
-                .bento_breakdown
-                .and_then(|rect| bento::breakdown_hit(rect, app, col, row))
-                .map(MouseAction::Bento)
-        })
-        .or_else(|| {
-            layout
-                .bento_pace
-                .and_then(|rect| bento::pace_hit(rect, app, col, row))
-                .map(MouseAction::Bento)
-        })
-        .or_else(|| {
-            layout
-                .bento_velocity
-                .and_then(|rect| bento::velocity_hit(rect, app, col, row))
-                .map(MouseAction::Bento)
-        })
-        .or_else(|| {
-            layout
-                .bento_bottom_right
-                .and_then(|rect| {
-                    bento::bottom_right_hit_with_options(
-                        rect,
-                        app,
-                        col,
-                        row,
-                        inline_profile_visible,
-                    )
-                })
-                .map(MouseAction::Bento)
-        })
-        .or_else(|| {
-            layout
-                .bento_profile
-                .and_then(|rect| bento::profile_hit_at(rect, app, col, row))
-                .map(MouseAction::Bento)
+            bento_hit_at(
+                layout,
+                app,
+                col,
+                row,
+                inline_profile_visible,
+                complementary_clients,
+            )
         })
         .or_else(|| {
             status_bar::hit_test_with_options(layout.status_bar, app, col, row, !show_filter_strip)
                 .map(MouseAction::StatusBar)
         })
+}
+
+fn bento_hit_at(
+    layout: &DashboardLayout,
+    app: &App,
+    col: u16,
+    row: u16,
+    inline_profile_visible: bool,
+    complementary_clients: bool,
+) -> Option<MouseAction> {
+    layout
+        .bento_cache_mix
+        .and_then(|rect| bento::cache_mix_hit(rect, app, col, row))
+        .or_else(|| {
+            layout
+                .bento_breakdown
+                .and_then(|rect| bento::breakdown_hit(rect, app, col, row))
+        })
+        .or_else(|| {
+            layout.bento_pace.and_then(|rect| {
+                bento::pace_hit_with_options(rect, app, col, row, inline_profile_visible)
+            })
+        })
+        .or_else(|| {
+            layout
+                .bento_velocity
+                .and_then(|rect| bento::velocity_hit(rect, app, col, row))
+        })
+        .or_else(|| {
+            layout.bento_bottom_right.and_then(|rect| {
+                bento::bottom_right_hit_with_options(rect, app, col, row, inline_profile_visible)
+            })
+        })
+        .or_else(|| {
+            layout.bento_profile.and_then(|rect| {
+                bento::profile_hit_at_with_options(rect, app, col, row, complementary_clients)
+            })
+        })
+        .map(MouseAction::Bento)
 }
 
 /// Resolve pointer movement to a rendered interactive region.
@@ -1211,13 +1242,15 @@ fn bento_hover_at(
     row: u16,
     inline_profile_visible: bool,
 ) -> Option<HoverTarget> {
+    let complementary_clients =
+        layout.bento_breakdown.is_some() && app.breakdown_mode == BreakdownMode::ApiProviders;
     layout
         .bento_breakdown
         .and_then(|rect| bento::breakdown_hover(rect, app, col, row))
         .or_else(|| {
-            layout
-                .bento_pace
-                .and_then(|rect| bento::pace_hover(rect, app, col, row))
+            layout.bento_pace.and_then(|rect| {
+                bento::pace_hover_with_options(rect, app, col, row, inline_profile_visible)
+            })
         })
         .or_else(|| {
             layout
@@ -1230,9 +1263,9 @@ fn bento_hover_at(
             })
         })
         .or_else(|| {
-            layout
-                .bento_profile
-                .and_then(|rect| bento::profile_hover_at(rect, app, col, row))
+            layout.bento_profile.and_then(|rect| {
+                bento::profile_hover_at_with_options(rect, app, col, row, complementary_clients)
+            })
         })
         .or_else(|| {
             layout
@@ -1279,8 +1312,15 @@ mod tests {
 
     #[test]
     fn visible_cards_keep_responsive_height() {
-        assert_eq!(summary_card_height(30, true), 7);
-        assert_eq!(summary_card_height(20, true), 5);
+        assert_eq!(summary_card_height(40, true), 7);
+        assert_eq!(summary_card_height(36, true), 7);
+        assert_eq!(summary_card_height(35, true), 6);
+        assert_eq!(summary_card_height(32, true), 6);
+        assert_eq!(summary_card_height(31, true), 5);
+        assert_eq!(summary_card_height(30, true), 5);
+        assert_eq!(summary_card_height(22, true), 5);
+        assert_eq!(summary_card_height(21, true), 4);
+        assert_eq!(summary_card_height(20, true), 4);
         assert_eq!(summary_card_height(19, true), 0);
     }
 
@@ -1288,9 +1328,9 @@ mod tests {
     fn dashboard_layout_uses_responsive_card_heights() {
         let visible = SummaryCardVisibility::default();
         let large = dashboard_layout(Rect::new(0, 0, 80, 30), visible.any_visible(), false);
-        assert_eq!(large.summary_cards, Some(Rect::new(0, 1, 80, 7)));
+        assert_eq!(large.summary_cards, Some(Rect::new(0, 1, 80, 5)));
         assert_eq!(large.budget_bar, None);
-        assert_eq!(large.usage_table, Rect::new(0, 8, 80, 21));
+        assert_eq!(large.usage_table, Rect::new(0, 6, 80, 23));
 
         let mut hidden_visibility = SummaryCardVisibility::default();
         for scope in Scope::ALL {
@@ -1309,9 +1349,9 @@ mod tests {
     #[test]
     fn dashboard_layout_places_budget_strip_when_configured_and_tall_enough() {
         let tall = dashboard_layout(Rect::new(0, 0, 80, 30), true, true);
-        assert_eq!(tall.summary_cards, Some(Rect::new(0, 1, 80, 7)));
-        assert_eq!(tall.budget_bar, Some(Rect::new(0, 8, 80, 1)));
-        assert_eq!(tall.usage_table, Rect::new(0, 9, 80, 20));
+        assert_eq!(tall.summary_cards, Some(Rect::new(0, 1, 80, 5)));
+        assert_eq!(tall.budget_bar, Some(Rect::new(0, 6, 80, 1)));
+        assert_eq!(tall.usage_table, Rect::new(0, 7, 80, 22));
 
         let mid = dashboard_layout(Rect::new(0, 0, 80, 18), true, true);
         assert_eq!(mid.summary_cards, None);
@@ -1379,13 +1419,13 @@ mod tests {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let area = Rect::new(0, 0, 80, 30);
         let mut app = sample_app(Scope::Month);
-        // layout.usage_table is Rect(0, 8, 80, 21):
-        // y=8 is top border, y=9 is table header, y=10 is data row 0 (with scroll_offset=0).
+        // layout.usage_table is Rect(0, 6, 80, 23):
+        // y=6 is top border, y=7 is table header, y=8 is data row 0 (with scroll_offset=0).
         assert_eq!(
             mouse_action(
                 area,
                 &app,
-                mouse(MouseEventKind::Down(MouseButton::Left), 10, 9),
+                mouse(MouseEventKind::Down(MouseButton::Left), 10, 7),
             ),
             Some(MouseAction::SortColumn(super::SortColumn::Name))
         );
@@ -1394,33 +1434,33 @@ mod tests {
             mouse_action(
                 area,
                 &app,
-                mouse(MouseEventKind::Down(MouseButton::Left), 0, 9),
+                mouse(MouseEventKind::Down(MouseButton::Left), 0, 7),
             ),
             None
         );
-        // First data row at y=10 -> index 0.
+        // First data row at y=8 -> index 0.
         assert_eq!(
             mouse_action(
                 area,
                 &app,
-                mouse(MouseEventKind::Down(MouseButton::Left), 10, 10),
+                mouse(MouseEventKind::Down(MouseButton::Left), 10, 8),
             ),
             Some(MouseAction::SelectRow(0))
         );
 
-        // With scroll_offset = 2, y=10 maps to data row index 2.
+        // With scroll_offset = 2, y=8 maps to data row index 2.
         app.scroll_offset = 2;
         assert_eq!(
             mouse_action(
                 area,
                 &app,
-                mouse(MouseEventKind::Down(MouseButton::Left), 10, 10),
+                mouse(MouseEventKind::Down(MouseButton::Left), 10, 8),
             ),
             Some(MouseAction::SelectRow(2))
         );
 
         // Clicking the TOTAL row or below data rows returns None.
-        let total_screen_row = 10 + (app.detail_models.len() as u16 - app.scroll_offset);
+        let total_screen_row = 8 + (app.detail_models.len() as u16 - app.scroll_offset);
         assert_eq!(
             mouse_action(
                 area,
@@ -1451,14 +1491,14 @@ mod tests {
             mouse_action(area, &app, mouse(MouseEventKind::ScrollUp, 10, 2)),
             None
         );
-        // With budget bar at row 8, scrolling on row 8 is ignored while row 9 scrolls usage table
+        // With budget bar at row 6, scrolling on row 6 is ignored while row 7 scrolls usage table
         app.config.budget.daily = Some(25.0);
         assert_eq!(
-            mouse_action(area, &app, mouse(MouseEventKind::ScrollDown, 10, 8)),
+            mouse_action(area, &app, mouse(MouseEventKind::ScrollDown, 10, 6)),
             None
         );
         assert_eq!(
-            mouse_action(area, &app, mouse(MouseEventKind::ScrollDown, 10, 9)),
+            mouse_action(area, &app, mouse(MouseEventKind::ScrollDown, 10, 7)),
             Some(MouseAction::ScrollDown)
         );
     }
@@ -1587,7 +1627,7 @@ mod tests {
         let wide = super::dashboard_layout_with_bento(Rect::new(0, 0, 128, 30), true, false, true);
         assert!(wide.bento_cache_mix.is_some());
         assert!(wide.bento_breakdown.is_some());
-        assert!(wide.bento_velocity.is_none());
+        assert!(wide.bento_velocity.is_some());
         assert!(wide.usage_table.width >= 68);
 
         let full = super::dashboard_layout_with_bento(Rect::new(0, 0, 150, 44), true, true, true);
@@ -1665,7 +1705,7 @@ mod tests {
             mouse_action(
                 area,
                 &app,
-                mouse(MouseEventKind::Down(MouseButton::Left), brk.x + 13, brk.y)
+                mouse(MouseEventKind::Down(MouseButton::Left), brk.x + 17, brk.y)
             ),
             Some(MouseAction::Bento(super::BentoClick::SetBreakdownMode(
                 crate::tui::widgets::bento::BreakdownMode::ApiProviders
@@ -1676,7 +1716,7 @@ mod tests {
             mouse_action(
                 area,
                 &app,
-                mouse(MouseEventKind::Down(MouseButton::Left), vel.x + 12, vel.y)
+                mouse(MouseEventKind::Down(MouseButton::Left), vel.x + 16, vel.y)
             ),
             Some(MouseAction::Bento(super::BentoClick::SetVelocityMode(
                 crate::tui::widgets::bento::VelocityMode::Daily14d
@@ -1687,7 +1727,7 @@ mod tests {
             mouse_action(
                 area,
                 &app,
-                mouse(MouseEventKind::Down(MouseButton::Left), br.x + 19, br.y)
+                mouse(MouseEventKind::Down(MouseButton::Left), br.x + 23, br.y)
             ),
             Some(MouseAction::Bento(super::BentoClick::SetBottomRightMode(
                 crate::tui::widgets::bento::BottomRightMode::Heatmap
@@ -1947,7 +1987,7 @@ mod tests {
         let vel150 = l150.bento_velocity.expect("velocity at 150x44");
         let bar_click = mouse(
             MouseEventKind::Down(MouseButton::Left),
-            vel150.x + 10,
+            vel150.x + 40,
             vel150.y + 3,
         );
         assert!(app.handle_event(&crate::tui::event::Event::Mouse(bar_click), area_150));
@@ -2069,6 +2109,78 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn wave4_monotonic_resize_sweep_and_100x30_reflow_and_ultrawide_sidebar() {
+        let tiles = |l: &super::DashboardLayout| {
+            let mut rects = vec![l.usage_table];
+            for r in [
+                l.bento_cache_mix,
+                l.bento_breakdown,
+                l.bento_pace,
+                l.bento_velocity,
+                l.bento_bottom_right,
+                l.bento_profile,
+            ]
+            .into_iter()
+            .flatten()
+            {
+                rects.push(r);
+            }
+            rects
+        };
+        for w in [64_u16, 80, 100, 120, 160, 200] {
+            let mut prev_body_h = 0_u16;
+            for h in 20..=60_u16 {
+                let area = Rect::new(0, 0, w, h);
+                let layout = super::dashboard_layout_with_bento(area, true, false, true);
+                let body_top = layout
+                    .summary_cards
+                    .map_or(layout.header.y + layout.header.height, |c| c.y + c.height);
+                let body_h = layout.status_bar.y - body_top;
+                assert!(
+                    body_h >= prev_body_h,
+                    "body height shrank at {w}x{h}: {body_h} < {prev_body_h}"
+                );
+                prev_body_h = body_h;
+
+                let rects = tiles(&layout);
+                let covered: u32 = rects
+                    .iter()
+                    .map(|r| u32::from(r.width) * u32::from(r.height))
+                    .sum();
+                assert_eq!(
+                    covered,
+                    u32::from(w) * u32::from(body_h),
+                    "uncovered cells at {w}x{h}"
+                );
+                for (i, a) in rects.iter().enumerate() {
+                    for b in &rects[i + 1..] {
+                        let ox = a.x < b.x + b.width && b.x < a.x + a.width;
+                        let oy = a.y < b.y + b.height && b.y < a.y + a.height;
+                        assert!(!(ox && oy), "overlap at {w}x{h}: {a:?} vs {b:?}");
+                    }
+                }
+            }
+        }
+
+        // 160x29 -> 160x30 never drops the bottom deck.
+        let l29 = super::dashboard_layout_with_bento(Rect::new(0, 0, 160, 29), true, false, true);
+        let l30 = super::dashboard_layout_with_bento(Rect::new(0, 0, 160, 30), true, false, true);
+        assert!(l30.bento_velocity.is_some() || l29.bento_velocity.is_none());
+
+        // 100x30 reflows beneath the table: insights pair + pace strip.
+        let l100 = super::dashboard_layout_with_bento(Rect::new(0, 0, 100, 30), true, false, true);
+        assert!(l100.bento_cache_mix.is_some());
+        assert!(l100.bento_breakdown.is_some());
+        assert!(l100.bento_pace.is_some());
+
+        // Ultrawide sidebar scales beyond the old 52-column cap.
+        let l200 = super::dashboard_layout_with_bento(Rect::new(0, 0, 200, 48), true, false, true);
+        let brk = l200.bento_breakdown.expect("ultrawide breakdown");
+        assert!(brk.width > 52, "sidebar width {}", brk.width);
+        assert!(l200.usage_table.width >= 68);
     }
 
     #[test]

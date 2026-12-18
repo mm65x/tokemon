@@ -13,19 +13,24 @@ use super::activity_profile::{
 use super::heatmap::{render_cell_span_interactive, HeatmapDay};
 use super::spike_chart::SpikeViewMode;
 use super::usage_table::SortColumn;
-use super::{intensity_level, provider_name, render_vertical_bars_colored, vertical_bar_slot_at};
+use super::{
+    dominant_provider_legend_spans, intensity_level, provider_name,
+    render_vertical_bars_with_y_axis, vertical_bar_slot_at, y_axis_gutter_width,
+    Y_AXIS_GUTTER_WIDTH,
+};
 use crate::config::TimezoneMode;
 use crate::cost::PricingEngine;
+use crate::display::{display_client, display_model};
 use crate::pacemaker;
 use crate::render::{format_cache_hit, format_cost, format_tokens_short};
 use crate::rollup;
 use crate::timestamp;
-use crate::tui::app::{App, FullscreenView, HoverTarget, Scope};
+use crate::tui::app::{model_compare_key, App, FullscreenView, HistoryRow, HoverTarget, Scope};
 use crate::tui::hit::{
     block_top_title_area, default_hover_style, rect_contains, surface_pill_hover_style, LineBuilder,
 };
 use crate::tui::theme;
-use crate::types::{Record, SessionSummary};
+use crate::types::{GroupBy, ModelUsage, PeriodSummary, Record, SessionSummary};
 
 /// Identifier for interactive Bento dashboard tiles.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -101,6 +106,8 @@ pub(crate) enum BentoClick {
     OpenSession(usize),
     ShowSessionsView,
     SelectDate(NaiveDate),
+    ClearSelection,
+    DrillSelected,
 }
 
 /// Token composition and cache economics for the active scope.
@@ -667,6 +674,348 @@ fn compute_insight_hint(mix: &TokenMixMetrics, clients: &[BreakdownItem], no_cos
     )
 }
 
+#[derive(Debug, Clone)]
+struct SelectedInspector {
+    kind: &'static str,
+    label: String,
+    subtitle: String,
+    token_mix: TokenMixMetrics,
+    scope_share_pct: f64,
+    compare_delta: Option<(String, Color)>,
+    highlight_client: Option<String>,
+    highlight_api: Option<String>,
+    extra_summary: Option<String>,
+    can_drill: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InspectorHeaderAction {
+    Drill,
+    Clear,
+}
+
+fn scope_share_pct(app: &App, cost: f64, tokens: u64) -> f64 {
+    if app.no_cost || app.detail_total_cost <= 1e-9 {
+        if app.detail_total_tokens > 0 {
+            (tokens as f64 / app.detail_total_tokens as f64) * 100.0
+        } else {
+            0.0
+        }
+    } else {
+        (cost / app.detail_total_cost) * 100.0
+    }
+}
+
+fn inspector_from_model(app: &App, mu: &ModelUsage, with_compare: bool) -> SelectedInspector {
+    let total_tokens = mu.total_tokens();
+    let api = super::api_provider_label(mu.effective_raw_model());
+    let client_disp = display_client(&mu.provider);
+    let (kind, label, subtitle, highlight_client, highlight_api, extra_summary) = match app.group_by
+    {
+        GroupBy::Client => (
+            "Client",
+            client_disp.into_owned(),
+            format!("client aggregate · {} reqs", mu.request_count),
+            (!mu.provider.is_empty()).then(|| mu.provider.clone()),
+            None,
+            Some(format!("Client · {}", display_client(&mu.provider))),
+        ),
+        GroupBy::Model => (
+            "Model",
+            display_model(&mu.model),
+            if mu.provider.is_empty() {
+                format!("API {api}")
+            } else {
+                format!("{api} · {client_disp}")
+            },
+            (!mu.provider.is_empty()).then(|| mu.provider.clone()),
+            Some(api.to_string()),
+            Some(if mu.provider.is_empty() {
+                format!("API {api}")
+            } else {
+                format!("API {api} · Client {client_disp}")
+            }),
+        ),
+        GroupBy::ModelClient => (
+            "Model",
+            display_model(&mu.model),
+            format!("{api} · {client_disp}"),
+            (!mu.provider.is_empty()).then(|| mu.provider.clone()),
+            Some(api.to_string()),
+            Some(format!("API {api} · Client {client_disp}")),
+        ),
+    };
+    let cache_savings_usd =
+        app.estimate_model_cache_savings(mu.effective_raw_model(), mu.cache_read_tokens);
+    let compare_delta = if with_compare && app.show_compare {
+        let key = model_compare_key(mu, app.group_by);
+        if app.no_cost {
+            app.detail_prev_total_tokens.and_then(|_| {
+                let prev = app.prev_model_tokens.get(&key).copied().unwrap_or(0);
+                if prev == 0 && total_tokens > 0 {
+                    Some(("new".to_string(), theme::yellow()))
+                } else if prev > 0 {
+                    let pct = ((total_tokens as f64 - prev as f64) / prev as f64) * 100.0;
+                    Some(theme::format_pct_delta(pct))
+                } else {
+                    None
+                }
+            })
+        } else {
+            app.detail_prev_total_cost.and_then(|_| {
+                let prev = app.prev_model_costs.get(&key).copied().unwrap_or(0.0);
+                if prev <= 1e-9 && mu.cost_usd > 1e-9 {
+                    Some(("new".to_string(), theme::yellow()))
+                } else if prev > 1e-9 {
+                    let pct = ((mu.cost_usd - prev) / prev) * 100.0;
+                    Some(theme::format_pct_delta(pct))
+                } else {
+                    None
+                }
+            })
+        }
+    } else {
+        None
+    };
+    SelectedInspector {
+        kind,
+        label,
+        subtitle,
+        token_mix: TokenMixMetrics {
+            input: mu.input_tokens,
+            cache_read: mu.cache_read_tokens,
+            cache_write: mu.cache_creation_tokens,
+            output: mu.output_tokens,
+            thinking: mu.thinking_tokens,
+            total_tokens,
+            total_cost: mu.cost_usd,
+            total_requests: mu.request_count,
+            unpriced_requests: if app.no_cost { 0 } else { mu.unpriced_requests },
+            cache_savings_usd,
+        },
+        scope_share_pct: scope_share_pct(app, mu.cost_usd, total_tokens),
+        compare_delta,
+        highlight_client,
+        highlight_api,
+        extra_summary,
+        can_drill: app.can_drill_selected(),
+    }
+}
+
+fn inspector_from_session(app: &App, s: &SessionSummary) -> SelectedInspector {
+    let raw_model = s.effective_raw_dominant_model();
+    let api = super::api_provider_label(raw_model);
+    let client_ref = if s.raw_client.is_empty() {
+        s.client.as_str()
+    } else {
+        s.raw_client.as_str()
+    };
+    let client_disp = display_client(client_ref);
+    let sum_tokens = s
+        .input_tokens
+        .saturating_add(s.output_tokens)
+        .saturating_add(s.cache_read_tokens)
+        .saturating_add(s.cache_creation_tokens)
+        .saturating_add(s.thinking_tokens);
+    let total_tokens = s.total_tokens.max(sum_tokens);
+    let label = super::usage_table::format_session_label(&s.session_id, &display_model(raw_model));
+    SelectedInspector {
+        kind: "Session",
+        label,
+        subtitle: format!("{client_disp} · {}", s.date.format("%Y-%m-%d")),
+        token_mix: TokenMixMetrics {
+            input: s.input_tokens,
+            cache_read: s.cache_read_tokens,
+            cache_write: s.cache_creation_tokens,
+            output: s.output_tokens,
+            thinking: s.thinking_tokens,
+            total_tokens,
+            total_cost: s.cost,
+            total_requests: s.request_count,
+            unpriced_requests: if app.no_cost { 0 } else { s.unpriced_requests },
+            cache_savings_usd: app.estimate_model_cache_savings(raw_model, s.cache_read_tokens),
+        },
+        scope_share_pct: scope_share_pct(app, s.cost, total_tokens),
+        compare_delta: None,
+        highlight_client: (!client_ref.is_empty()).then(|| client_ref.to_string()),
+        highlight_api: Some(api.to_string()),
+        extra_summary: Some(format!(
+            "API {api} · id {}",
+            truncate_str(&s.session_id, 14)
+        )),
+        can_drill: app.can_drill_selected(),
+    }
+}
+
+fn inspector_from_history_period(app: &App, summary: &PeriodSummary) -> SelectedInspector {
+    let cache_read = summary.total_cache_read();
+    let cache_write = summary.total_cache_creation();
+    let total_tokens = summary
+        .total_input
+        .saturating_add(summary.total_output)
+        .saturating_add(cache_read)
+        .saturating_add(cache_write)
+        .saturating_add(summary.total_thinking);
+    let saved_sum: f64 = summary
+        .models
+        .iter()
+        .filter_map(|m| {
+            app.estimate_model_cache_savings(m.effective_raw_model(), m.cache_read_tokens)
+        })
+        .sum();
+    let mut ranked: Vec<&ModelUsage> = summary.models.iter().collect();
+    ranked.sort_by(|a, b| {
+        if app.no_cost {
+            b.total_tokens().cmp(&a.total_tokens())
+        } else {
+            b.cost_usd
+                .total_cmp(&a.cost_usd)
+                .then_with(|| b.total_tokens().cmp(&a.total_tokens()))
+        }
+    });
+    let denom = if app.no_cost || summary.total_cost <= 1e-9 {
+        total_tokens.max(1) as f64
+    } else {
+        summary.total_cost
+    };
+    let extra_summary = (!ranked.is_empty()).then(|| {
+        ranked
+            .into_iter()
+            .take(2)
+            .map(|m| {
+                let num = if app.no_cost || summary.total_cost <= 1e-9 {
+                    m.total_tokens() as f64
+                } else {
+                    m.cost_usd
+                };
+                format!("{} {:.0}%", display_model(&m.model), (num / denom) * 100.0)
+            })
+            .collect::<Vec<_>>()
+            .join(" · ")
+    });
+    let mut distinct_clients = std::collections::BTreeSet::new();
+    let mut distinct_apis = std::collections::BTreeSet::new();
+    for m in &summary.models {
+        if !m.provider.is_empty() {
+            distinct_clients.insert(m.provider.as_str());
+        }
+        distinct_apis.insert(super::api_provider_label(m.effective_raw_model()));
+    }
+    SelectedInspector {
+        kind: if app.history_uses_weekly() {
+            "Week"
+        } else {
+            "Day"
+        },
+        label: summary.label.clone(),
+        subtitle: format!(
+            "{} {}",
+            summary.models.len(),
+            if summary.models.len() == 1 {
+                "model"
+            } else {
+                "models"
+            }
+        ),
+        token_mix: TokenMixMetrics {
+            input: summary.total_input,
+            cache_read,
+            cache_write,
+            output: summary.total_output,
+            thinking: summary.total_thinking,
+            total_tokens,
+            total_cost: summary.total_cost,
+            total_requests: summary.total_requests,
+            unpriced_requests: if app.no_cost {
+                0
+            } else {
+                summary.unpriced_requests
+            },
+            cache_savings_usd: (saved_sum > 0.005).then_some(saved_sum),
+        },
+        scope_share_pct: scope_share_pct(app, summary.total_cost, total_tokens),
+        compare_delta: None,
+        highlight_client: (distinct_clients.len() == 1)
+            .then(|| (*distinct_clients.iter().next().unwrap_or(&"")).to_string())
+            .filter(|s| !s.is_empty()),
+        highlight_api: (distinct_apis.len() == 1)
+            .then(|| (*distinct_apis.iter().next().unwrap_or(&"")).to_string())
+            .filter(|s| !s.is_empty()),
+        extra_summary,
+        can_drill: app.can_drill_selected(),
+    }
+}
+
+fn selected_inspector(app: &App) -> Option<SelectedInspector> {
+    let idx = app.selected_row?;
+    if app.show_sessions {
+        return app
+            .detail_sessions
+            .get(idx)
+            .map(|s| inspector_from_session(app, s));
+    }
+    if app.show_history {
+        return match app.history_row_at(idx)? {
+            HistoryRow::Period(summary) => Some(inspector_from_history_period(app, summary)),
+            HistoryRow::Model(summary, mu) => {
+                let mut insp = inspector_from_model(app, mu, false);
+                insp.subtitle = format!("{} · {}", insp.subtitle, summary.label);
+                Some(insp)
+            }
+        };
+    }
+    app.detail_models
+        .get(idx)
+        .map(|mu| inspector_from_model(app, mu, true))
+}
+
+fn inspector_clear_builder() -> LineBuilder<InspectorHeaderAction> {
+    let dim = theme::text_dim();
+    let mut b = LineBuilder::new();
+    b.push_raw(" ", dim);
+    b.push_action(
+        "[×]",
+        dim,
+        default_hover_style(dim),
+        InspectorHeaderAction::Clear,
+    );
+    b.push_raw(" ", dim);
+    b
+}
+
+fn inspector_pace_controls_builder(
+    can_drill: bool,
+    tile_width: u16,
+) -> Option<LineBuilder<InspectorHeaderAction>> {
+    if tile_width < 32 {
+        return None;
+    }
+    let dim = theme::text_dim();
+    let pill = Style::default()
+        .fg(theme::accent())
+        .bg(theme::bg())
+        .add_modifier(Modifier::BOLD);
+    let mut b = LineBuilder::new();
+    b.push_raw(" ", dim);
+    if can_drill && tile_width >= 38 {
+        b.push_action(
+            "[Drill ↗]",
+            pill,
+            default_hover_style(pill),
+            InspectorHeaderAction::Drill,
+        );
+        b.push_raw(" ", dim);
+    }
+    b.push_action(
+        "[×]",
+        dim,
+        default_hover_style(dim),
+        InspectorHeaderAction::Clear,
+    );
+    b.push_raw(" ", dim);
+    Some(b)
+}
+
 fn tile_border_style(hovered: bool) -> Style {
     if hovered {
         Style::default().fg(theme::accent()).bg(theme::bg())
@@ -826,18 +1175,47 @@ fn token_mix_hover_tooltip(
     ])
 }
 
-/// Render the Cache & Token Mix tile in the right sidebar.
+/// Render the Cache & Token Mix tile (or selected-row Mix when a table row is highlighted).
 pub fn render_cache_mix(frame: &mut Frame, area: Rect, app: &App, _hovered: bool) {
     let hovered_seg = match app.hovered {
         Some(HoverTarget::CacheMixSegment(seg)) => Some(seg),
         _ => None,
     };
-    let block = Block::default()
+    let hovered_hdr = match app.hovered {
+        Some(HoverTarget::InspectorClear) => Some(InspectorHeaderAction::Clear),
+        _ => None,
+    };
+    let inspector = selected_inspector(app);
+    let title = if let Some(ref insp) = inspector {
+        let max_lbl = usize::from(area.width)
+            .saturating_sub(if area.width >= 30 { 16 } else { 10 })
+            .max(4);
+        Line::from(vec![
+            Span::styled(" Mix · ", theme::header()),
+            Span::styled(
+                truncate_str(&insp.label, max_lbl),
+                Style::default()
+                    .fg(theme::accent())
+                    .bg(theme::bg())
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(" ", theme::header()),
+        ])
+    } else {
+        Line::from(Span::styled(" Cache & Token Mix ", theme::header()))
+    };
+    let mut block = Block::default()
         .borders(Borders::ALL)
         .border_type(ratatui::widgets::BorderType::Rounded)
-        .border_style(tile_border_style(hovered_seg.is_some()))
-        .title(Span::styled(" Cache & Token Mix ", theme::header()))
+        .border_style(tile_border_style(
+            hovered_seg.is_some() || hovered_hdr.is_some(),
+        ))
+        .title(title)
         .style(theme::text());
+    if inspector.is_some() && area.width >= 30 {
+        block = block
+            .title_top(inspector_clear_builder().into_line(hovered_hdr.as_ref(), Alignment::Right));
+    }
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
@@ -845,11 +1223,17 @@ pub fn render_cache_mix(frame: &mut Frame, area: Rect, app: &App, _hovered: bool
         return;
     }
 
-    let mix = &app.bento.token_mix;
+    let mix = inspector
+        .as_ref()
+        .map_or(&app.bento.token_mix, |insp| &insp.token_mix);
     if mix.total_tokens == 0 {
         frame.render_widget(
             Paragraph::new(Line::from(Span::styled(
-                "No tokens in scope",
+                if inspector.is_some() {
+                    "No tokens for selection"
+                } else {
+                    "No tokens in scope"
+                },
                 theme::text_dim(),
             ))),
             inner,
@@ -903,18 +1287,45 @@ pub fn render_cache_mix(frame: &mut Frame, area: Rect, app: &App, _hovered: bool
 /// Resolve pointer hover inside the Cache & Token Mix tile (`None` on borders/empty rows).
 #[must_use]
 pub(crate) fn cache_mix_hover(area: Rect, app: &App, col: u16, row: u16) -> Option<HoverTarget> {
+    if !rect_contains(area, col, row) {
+        return None;
+    }
+    if row == area.y
+        && area.width >= 30
+        && selected_inspector(app).is_some()
+        && inspector_clear_builder()
+            .hit_at(block_top_title_area(area), Alignment::Right, col, row)
+            .is_some()
+    {
+        return Some(HoverTarget::InspectorClear);
+    }
     cache_mix_segment_at(area, app, col, row).map(HoverTarget::CacheMixSegment)
 }
 
-/// Resolve a left click inside the Cache & Token Mix tile (sorts main table by clicked class).
+/// Resolve a left click inside the Cache & Token Mix tile (clears inspection or sorts by token class).
 #[must_use]
 pub(crate) fn cache_mix_hit(area: Rect, app: &App, col: u16, row: u16) -> Option<BentoClick> {
+    if !rect_contains(area, col, row) {
+        return None;
+    }
+    if row == area.y
+        && area.width >= 30
+        && selected_inspector(app).is_some()
+        && inspector_clear_builder()
+            .hit_at(block_top_title_area(area), Alignment::Right, col, row)
+            .is_some()
+    {
+        return Some(BentoClick::ClearSelection);
+    }
     cache_mix_segment_at(area, app, col, row).map(|seg| BentoClick::SortTable(seg.sort_column()))
 }
 
 fn cache_mix_segment_at(area: Rect, app: &App, col: u16, row: u16) -> Option<TokenMixSegment> {
     let inner = Block::default().borders(Borders::ALL).inner(area);
-    let mix = &app.bento.token_mix;
+    let inspector = selected_inspector(app);
+    let mix = inspector
+        .as_ref()
+        .map_or(&app.bento.token_mix, |insp| &insp.token_mix);
     if !rect_contains(inner, col, row)
         || inner.height < 2
         || inner.width < 16
@@ -955,10 +1366,12 @@ fn cache_mix_segment_at(area: Rect, app: &App, col: u16, row: u16) -> Option<Tok
 
 fn cache_mix_economics_line(mix: &TokenMixMetrics, no_cost: bool) -> Line<'static> {
     if no_cost {
-        let avg_tok = mix.total_tokens / mix.total_requests.max(1);
         return Line::from(vec![
-            Span::styled("Avg/req ", theme::text_dim()),
-            Span::styled(format_tokens_short(avg_tok), theme::text_bold()),
+            Span::styled("Total ", theme::text_dim()),
+            Span::styled(
+                format!("{} tok", format_tokens_short(mix.total_tokens)),
+                theme::text_bold(),
+            ),
             Span::styled(" · Reqs ", theme::text_dim()),
             Span::styled(format!("{}", mix.total_requests), theme::text()),
         ]);
@@ -979,18 +1392,22 @@ fn cache_mix_economics_line(mix: &TokenMixMetrics, no_cost: bool) -> Line<'stati
                 .add_modifier(Modifier::BOLD),
         ));
         spans.push(Span::styled(" · ", theme::text_dim()));
-    }
-    spans.push(Span::styled(
-        format!("{}/1M", format_cost(per_m)),
-        theme::text_bold(),
-    ));
-    if mix.total_requests > 0 {
-        let per_req = mix.total_cost / (mix.total_requests as f64);
-        spans.push(Span::styled(" · ", theme::text_dim()));
         spans.push(Span::styled(
-            format!("{}/req", format_cost(per_req)),
-            theme::text_dim(),
+            format!("{}/1M", format_cost(per_m)),
+            theme::text_bold(),
         ));
+    } else {
+        spans.push(Span::styled(
+            format!("{}/1M", format_cost(per_m)),
+            theme::text_bold(),
+        ));
+        if mix.total_requests > 0 {
+            spans.push(Span::styled(" · Reqs ", theme::text_dim()));
+            spans.push(Span::styled(
+                format!("{}", mix.total_requests),
+                theme::text(),
+            ));
+        }
     }
     Line::from(spans)
 }
@@ -1069,7 +1486,42 @@ enum BreakdownHeaderAction {
     Clear,
 }
 
-fn breakdown_header_builder(app: &App) -> LineBuilder<BreakdownHeaderAction> {
+fn scrollable_tile_visible_rows(total: usize, inner_height: u16) -> usize {
+    let h = usize::from(inner_height);
+    if total > h && inner_height >= 2 {
+        h - 1
+    } else {
+        h
+    }
+}
+
+/// Number of item rows visible inside the Breakdown tile (reserving 1 row for `+N more` when overflowing).
+#[must_use]
+pub(crate) fn breakdown_visible_rows(total_items: usize, inner_height: u16) -> usize {
+    scrollable_tile_visible_rows(total_items, inner_height)
+}
+
+/// Number of rows visible inside Top Sessions (reserving 1 row for `+N more` when overflowing).
+#[must_use]
+pub(crate) fn top_sessions_visible_rows(total_sessions: usize, inner_height: u16) -> usize {
+    scrollable_tile_visible_rows(total_sessions, inner_height)
+}
+
+fn overflow_scroll_hint(total: usize, shown: usize, scroll: usize) -> Option<Line<'static>> {
+    if total <= shown {
+        return None;
+    }
+    let hidden_below = total.saturating_sub(scroll.saturating_add(shown));
+    let label = match (scroll > 0, hidden_below > 0) {
+        (false, true) => format!("+{hidden_below} more · scroll ↓"),
+        (true, true) => format!("↑{scroll} · +{hidden_below} more · scroll ↕"),
+        (true, false) => format!("↑{scroll} above · scroll ↑"),
+        (false, false) => return None,
+    };
+    Some(Line::from(Span::styled(label, theme::text_dim())))
+}
+
+fn breakdown_header_builder(app: &App, tile_width: u16) -> LineBuilder<BreakdownHeaderAction> {
     let active_tab = Style::default()
         .fg(theme::accent())
         .bg(theme::bg())
@@ -1086,7 +1538,11 @@ fn breakdown_header_builder(app: &App) -> LineBuilder<BreakdownHeaderAction> {
         inactive_tab
     };
     let mut b = LineBuilder::new();
-    b.push_raw(" ", inactive_tab);
+    if tile_width >= 30 {
+        b.push_raw(" [1] ", inactive_tab);
+    } else {
+        b.push_raw(" ", inactive_tab);
+    }
     b.push_action(
         CLIENTS_TAB,
         clients_style,
@@ -1128,6 +1584,20 @@ fn breakdown_clear_builder(app: &App) -> Option<LineBuilder<BreakdownHeaderActio
     Some(b)
 }
 
+fn breakdown_item_matches_inspector(
+    mode: BreakdownMode,
+    item: &BreakdownItem,
+    insp: &SelectedInspector,
+) -> bool {
+    let target = match mode {
+        BreakdownMode::Clients => insp.highlight_client.as_deref(),
+        BreakdownMode::ApiProviders => insp.highlight_api.as_deref(),
+    };
+    target.is_some_and(|t| {
+        item.filter_query.eq_ignore_ascii_case(t) || item.label.eq_ignore_ascii_case(t)
+    })
+}
+
 /// Render the clickable Client / API-Provider Spend Mix tile.
 pub fn render_breakdown(frame: &mut Frame, area: Rect, app: &App, hovered: bool) {
     let hovered_hdr = match app.hovered {
@@ -1135,7 +1605,7 @@ pub fn render_breakdown(frame: &mut Frame, area: Rect, app: &App, hovered: bool)
         Some(HoverTarget::BreakdownClear) => Some(BreakdownHeaderAction::Clear),
         _ => None,
     };
-    let title_builder = breakdown_header_builder(app);
+    let title_builder = breakdown_header_builder(app, area.width);
     let title = title_builder.into_line(hovered_hdr.as_ref(), Alignment::Left);
     let mut block = Block::default()
         .borders(Borders::ALL)
@@ -1167,7 +1637,7 @@ pub fn render_breakdown(frame: &mut Frame, area: Rect, app: &App, hovered: bool)
         return;
     }
 
-    let max_rows = usize::from(inner.height);
+    let max_rows = breakdown_visible_rows(items.len(), inner.height);
     let scroll = app
         .breakdown_scroll
         .min(items.len().saturating_sub(max_rows));
@@ -1181,13 +1651,17 @@ pub fn render_breakdown(frame: &mut Frame, area: Rect, app: &App, hovered: bool)
         Some(HoverTarget::BreakdownRow(idx)) => Some(idx),
         _ => None,
     };
+    let inspector = selected_inspector(app);
 
-    let lines: Vec<Line> = items
+    let mut lines: Vec<Line> = items
         .iter()
         .enumerate()
         .skip(scroll)
         .take(max_rows)
         .map(|(idx, item)| {
+            let is_inspected = inspector.as_ref().is_some_and(|insp| {
+                breakdown_item_matches_inspector(app.breakdown_mode, item, insp)
+            });
             render_breakdown_row(
                 app,
                 idx,
@@ -1198,9 +1672,14 @@ pub fn render_breakdown(frame: &mut Frame, area: Rect, app: &App, hovered: bool)
                 val_w,
                 total_w,
                 hovered_row == Some(idx),
+                is_inspected,
             )
         })
         .collect();
+
+    if let Some(overflow_line) = overflow_scroll_hint(items.len(), max_rows, scroll) {
+        lines.push(overflow_line);
+    }
 
     frame.render_widget(Paragraph::new(lines), inner);
 }
@@ -1216,6 +1695,7 @@ fn render_breakdown_row(
     val_w: usize,
     total_w: usize,
     row_hovered: bool,
+    is_inspected: bool,
 ) -> Line<'static> {
     let (is_active_filter, is_dimmed) = match app.breakdown_mode {
         BreakdownMode::Clients => (
@@ -1239,7 +1719,6 @@ fn render_breakdown_row(
     } else {
         theme::bg()
     };
-    let name = truncate_str(&item.label, label_w);
     let filled = ((item.share_pct / 100.0) * (bar_w as f64)).round() as usize;
     let filled = filled.min(bar_w);
     let empty = bar_w.saturating_sub(filled);
@@ -1258,6 +1737,11 @@ fn render_breakdown_row(
     let name_style = if is_active_filter {
         Style::default()
             .fg(theme::yellow())
+            .bg(row_bg)
+            .add_modifier(Modifier::BOLD)
+    } else if is_inspected {
+        Style::default()
+            .fg(theme::accent())
             .bg(row_bg)
             .add_modifier(Modifier::BOLD)
     } else if row_hovered {
@@ -1279,23 +1763,25 @@ fn render_breakdown_row(
             .add_modifier(Modifier::BOLD)
     };
     let val_padded = crate::render::helpers::pad_left_width(&val_text, val_w);
-    let mut spans = vec![
-        Span::styled(format!("{name:<label_w$}"), name_style),
-        Span::styled(" ", Style::default().fg(theme::dim()).bg(row_bg)),
-        Span::styled(
-            "█".repeat(filled),
-            Style::default().fg(bar_color).bg(row_bg),
-        ),
-        Span::styled(
-            "░".repeat(empty),
-            Style::default().fg(theme::empty_cell_color()).bg(row_bg),
-        ),
-        Span::styled(
-            format!(" {:>3.0}%", item.share_pct),
-            Style::default().fg(theme::dim()).bg(row_bg),
-        ),
-        Span::styled(format!(" {val_padded}"), val_style),
-    ];
+    let mut spans =
+        breakdown_row_label_spans(&item.label, label_w, name_style, row_bg, is_inspected);
+    spans.push(Span::styled(
+        " ",
+        Style::default().fg(theme::dim()).bg(row_bg),
+    ));
+    spans.push(Span::styled(
+        "█".repeat(filled),
+        Style::default().fg(bar_color).bg(row_bg),
+    ));
+    spans.push(Span::styled(
+        "░".repeat(empty),
+        Style::default().fg(theme::empty_cell_color()).bg(row_bg),
+    ));
+    spans.push(Span::styled(
+        format!(" {:>3.0}%", item.share_pct),
+        Style::default().fg(theme::dim()).bg(row_bg),
+    ));
+    spans.push(Span::styled(format!(" {val_padded}"), val_style));
     let used_w: usize = spans.iter().map(Span::width).sum();
     if total_w > used_w {
         spans.push(Span::styled(
@@ -1304,6 +1790,34 @@ fn render_breakdown_row(
         ));
     }
     Line::from(spans)
+}
+
+fn breakdown_row_label_spans(
+    label: &str,
+    label_w: usize,
+    name_style: Style,
+    row_bg: Color,
+    is_inspected: bool,
+) -> Vec<Span<'static>> {
+    if is_inspected {
+        let name = truncate_str(label, label_w.saturating_sub(2));
+        vec![
+            Span::styled(
+                "▸ ",
+                Style::default()
+                    .fg(theme::accent())
+                    .bg(row_bg)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!("{name:<width$}", width = label_w.saturating_sub(2)),
+                name_style,
+            ),
+        ]
+    } else {
+        let name = truncate_str(label, label_w);
+        vec![Span::styled(format!("{name:<label_w$}"), name_style)]
+    }
 }
 
 fn active_breakdown_items(app: &App) -> &[BreakdownItem] {
@@ -1331,7 +1845,7 @@ pub(crate) fn breakdown_hit(area: Rect, app: &App, col: u16, row: u16) -> Option
             }
         }
         if let Some(BreakdownHeaderAction::Mode(mode)) =
-            breakdown_header_builder(app).hit_at(title_area, Alignment::Left, col, row)
+            breakdown_header_builder(app, area.width).hit_at(title_area, Alignment::Left, col, row)
         {
             return Some(BentoClick::SetBreakdownMode(mode));
         }
@@ -1340,11 +1854,15 @@ pub(crate) fn breakdown_hit(area: Rect, app: &App, col: u16, row: u16) -> Option
     let inner = Block::default().borders(Borders::ALL).inner(area);
     if rect_contains(inner, col, row) && inner.height > 0 && inner.width >= 18 {
         let items = active_breakdown_items(app);
-        let max_rows = usize::from(inner.height);
+        let max_rows = breakdown_visible_rows(items.len(), inner.height);
+        let rel_row = usize::from(row - inner.y);
+        if rel_row >= max_rows {
+            return None;
+        }
         let scroll = app
             .breakdown_scroll
             .min(items.len().saturating_sub(max_rows));
-        let idx = scroll.saturating_add(usize::from(row - inner.y));
+        let idx = scroll.saturating_add(rel_row);
         if let Some(item) = items.get(idx) {
             return Some(match app.breakdown_mode {
                 BreakdownMode::Clients => BentoClick::ToggleClientSolo(item.filter_query.clone()),
@@ -1376,7 +1894,7 @@ pub(crate) fn breakdown_hover(area: Rect, app: &App, col: u16, row: u16) -> Opti
             }
         }
         if let Some(BreakdownHeaderAction::Mode(mode)) =
-            breakdown_header_builder(app).hit_at(title_area, Alignment::Left, col, row)
+            breakdown_header_builder(app, area.width).hit_at(title_area, Alignment::Left, col, row)
         {
             return Some(HoverTarget::BreakdownTab(mode));
         }
@@ -1385,13 +1903,16 @@ pub(crate) fn breakdown_hover(area: Rect, app: &App, col: u16, row: u16) -> Opti
     let inner = Block::default().borders(Borders::ALL).inner(area);
     if rect_contains(inner, col, row) && inner.height > 0 && inner.width >= 18 {
         let items = active_breakdown_items(app);
-        let max_rows = usize::from(inner.height);
-        let scroll = app
-            .breakdown_scroll
-            .min(items.len().saturating_sub(max_rows));
-        let idx = scroll.saturating_add(usize::from(row - inner.y));
-        if idx < items.len() {
-            return Some(HoverTarget::BreakdownRow(idx));
+        let max_rows = breakdown_visible_rows(items.len(), inner.height);
+        let rel_row = usize::from(row - inner.y);
+        if rel_row < max_rows {
+            let scroll = app
+                .breakdown_scroll
+                .min(items.len().saturating_sub(max_rows));
+            let idx = scroll.saturating_add(rel_row);
+            if idx < items.len() {
+                return Some(HoverTarget::BreakdownRow(idx));
+            }
         }
     }
     Some(HoverTarget::Tile(BentoTileId::Breakdown))
@@ -1552,6 +2073,175 @@ fn render_pace_compact_strip(frame: &mut Frame, inner: Rect, app: &App) {
     );
 }
 
+fn inspector_avg_req_text(mix: &TokenMixMetrics, no_cost: bool) -> (String, String) {
+    let reqs = mix.total_requests.max(1);
+    let avg_tok = format_tokens_short(mix.total_tokens / reqs);
+    if no_cost || mix.total_cost <= 0.0 {
+        (format!("{avg_tok} tok"), String::new())
+    } else {
+        let avg_cost = mix.total_cost / (mix.total_requests.max(1) as f64);
+        (format_cost(avg_cost), format!(" ({avg_tok} tok)"))
+    }
+}
+
+fn inspector_fallback_insight(insp: &SelectedInspector, no_cost: bool) -> String {
+    if let Some(ref extra) = insp.extra_summary {
+        return extra.clone();
+    }
+    if !no_cost && insp.token_mix.unpriced_requests > 0 {
+        return format!("{} unpriced reqs", insp.token_mix.unpriced_requests);
+    }
+    format!(
+        "Cache {} hit",
+        format_cache_hit(
+            insp.token_mix.input,
+            insp.token_mix.cache_read,
+            insp.token_mix.cache_write,
+        )
+    )
+}
+
+fn render_inspector_compact_strip(
+    frame: &mut Frame,
+    inner: Rect,
+    insp: &SelectedInspector,
+    no_cost: bool,
+) {
+    let wide = inner.width >= 74;
+    let sep = if wide { "  │  " } else { " · " };
+    let metric = if no_cost {
+        format!("{} tok", format_tokens_short(insp.token_mix.total_tokens))
+    } else {
+        format_cost(insp.token_mix.total_cost)
+    };
+    let max_lbl = usize::from(inner.width).saturating_sub(36).max(10);
+    let row1 = Line::from(vec![
+        Span::styled(truncate_str(&insp.label, max_lbl), theme::text_bold()),
+        Span::styled(sep, theme::text_dim()),
+        Span::styled("Share ", theme::text_dim()),
+        Span::styled(
+            format!("{:.1}%", insp.scope_share_pct),
+            Style::default()
+                .fg(theme::accent())
+                .bg(theme::bg())
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!(" · {metric} · {} reqs", insp.token_mix.total_requests),
+            theme::text(),
+        ),
+    ]);
+    let (avg_primary, avg_suffix) = inspector_avg_req_text(&insp.token_mix, no_cost);
+    let hint = if insp.can_drill {
+        "Enter: drill · Esc: scope"
+    } else {
+        "Esc: scope-wide view"
+    };
+    let row2 = Line::from(vec![
+        Span::styled("Avg/req ", theme::text_dim()),
+        Span::styled(avg_primary, theme::text_bold()),
+        Span::styled(avg_suffix, theme::text_dim()),
+        Span::styled(format!("{sep}{hint}"), theme::text_dim()),
+    ]);
+    frame.render_widget(Paragraph::new(vec![row1, row2]), inner);
+}
+
+fn render_inspector_body(frame: &mut Frame, inner: Rect, insp: &SelectedInspector, no_cost: bool) {
+    if inner.height == 2 && inner.width >= 60 {
+        render_inspector_compact_strip(frame, inner, insp, no_cost);
+        return;
+    }
+    let w = usize::from(inner.width);
+    let max_lbl = (w / 2).clamp(10, 22);
+    let lbl = truncate_str(&insp.label, max_lbl);
+    let sub_w = w.saturating_sub(lbl.chars().count() + 3);
+    let mut lines: Vec<Line> = Vec::with_capacity(5);
+
+    // Row 1: Selected item + concise subtitle
+    let mut row1 = vec![Span::styled(lbl, theme::text_bold())];
+    if sub_w >= 4 && !insp.subtitle.is_empty() {
+        row1.push(Span::styled(" · ", theme::text_dim()));
+        row1.push(Span::styled(
+            truncate_str(&insp.subtitle, sub_w),
+            theme::text_dim(),
+        ));
+    }
+    lines.push(Line::from(row1));
+
+    // Row 2: Share of scope + cost/tokens + requests
+    let metric = if no_cost {
+        format!("{} tok", format_tokens_short(insp.token_mix.total_tokens))
+    } else {
+        format_cost(insp.token_mix.total_cost)
+    };
+    lines.push(Line::from(vec![
+        Span::styled("Share ", theme::text_dim()),
+        Span::styled(
+            format!("{:.1}%", insp.scope_share_pct),
+            Style::default()
+                .fg(theme::accent())
+                .bg(theme::bg())
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!(" · {metric} · {} reqs", insp.token_mix.total_requests),
+            theme::text(),
+        ),
+    ]));
+
+    // Row 3: Compare delta (when active) + Avg/req economics
+    if inner.height >= 3 {
+        let (avg_primary, avg_suffix) = inspector_avg_req_text(&insp.token_mix, no_cost);
+        let row3 = if let Some((ref delta, dcol)) = insp.compare_delta {
+            vec![
+                Span::styled("vs prior ", theme::text_dim()),
+                Span::styled(
+                    delta.clone(),
+                    Style::default()
+                        .fg(dcol)
+                        .bg(theme::bg())
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(format!(" · Avg/req {avg_primary}"), theme::text_dim()),
+            ]
+        } else {
+            vec![
+                Span::styled("Avg/req ", theme::text_dim()),
+                Span::styled(avg_primary, theme::text_bold()),
+                Span::styled(avg_suffix, theme::text_dim()),
+            ]
+        };
+        lines.push(Line::from(row3));
+    }
+
+    // Row 4: Contextual summary
+    if inner.height >= 4 {
+        let summary = truncate_str(
+            &inspector_fallback_insight(insp, no_cost),
+            w.saturating_sub(2),
+        );
+        lines.push(Line::from(vec![
+            Span::styled("▸ ", Style::default().fg(theme::cyan()).bg(theme::bg())),
+            Span::styled(summary, theme::text()),
+        ]));
+    }
+
+    // Row 5: Action hint
+    if inner.height >= 5 {
+        let hint = if insp.can_drill {
+            "Enter: drill deeper · Esc: scope view"
+        } else {
+            "Esc: return to scope-wide view"
+        };
+        lines.push(Line::from(Span::styled(
+            truncate_str(hint, w),
+            theme::text_dim(),
+        )));
+    }
+
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
 fn pace_row5_line(app: &App) -> Option<Line<'static>> {
     if app.no_cost {
         if app.bento.session_count > 0 {
@@ -1585,8 +2275,76 @@ fn pace_row5_line(app: &App) -> Option<Line<'static>> {
     ]))
 }
 
-/// Render the Pace, Forecast & Deterministic Insights tile without duplicating Header or Budget Bar badges.
-pub fn render_pace_forecast(frame: &mut Frame, area: Rect, app: &App, _hovered: bool) {
+fn pace_compact_sessions_line(app: &App) -> Option<Line<'static>> {
+    if app.bento.session_count == 0 {
+        return None;
+    }
+    Some(Line::from(vec![
+        Span::styled("Sessions ", theme::text_dim()),
+        Span::styled(format!("{}", app.bento.session_count), theme::text_bold()),
+        Span::styled(
+            format!(
+                " · avg {} tok/sess",
+                format_tokens_short(app.bento.avg_session_tokens)
+            ),
+            theme::text_dim(),
+        ),
+    ]))
+}
+
+/// Render the Pace, Forecast & Deterministic Insights tile (default standalone mode).
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn render_pace_forecast(frame: &mut Frame, area: Rect, app: &App, hovered: bool) {
+    render_pace_forecast_with_options(frame, area, app, hovered, false);
+}
+
+fn render_inspector_tile(frame: &mut Frame, area: Rect, app: &App, insp: &SelectedInspector) {
+    let hovered_hdr = match app.hovered {
+        Some(HoverTarget::InspectorDrill) => Some(InspectorHeaderAction::Drill),
+        Some(HoverTarget::InspectorClear) => Some(InspectorHeaderAction::Clear),
+        _ => None,
+    };
+    let title = Line::from(vec![
+        Span::styled(" Inspect · ", theme::header()),
+        Span::styled(
+            insp.kind,
+            Style::default()
+                .fg(theme::accent())
+                .bg(theme::bg())
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(" ", theme::header()),
+    ]);
+    let mut block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(ratatui::widgets::BorderType::Rounded)
+        .border_style(tile_border_style(hovered_hdr.is_some()))
+        .title(title)
+        .style(theme::text());
+    if let Some(ctrls) = inspector_pace_controls_builder(insp.can_drill, area.width) {
+        block = block.title_top(ctrls.into_line(hovered_hdr.as_ref(), Alignment::Right));
+    }
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.height >= 2 && inner.width >= 18 {
+        render_inspector_body(frame, inner, insp, app.no_cost);
+    }
+}
+
+/// Render the Pace / Forecast tile (or Selected-Row Inspector when a table row is selected),
+/// suppressing duplicate rhythm stats when the inline 24×7 Profile tile is already visible.
+pub fn render_pace_forecast_with_options(
+    frame: &mut Frame,
+    area: Rect,
+    app: &App,
+    _hovered: bool,
+    inline_profile_visible: bool,
+) {
+    if let Some(insp) = selected_inspector(app) {
+        render_inspector_tile(frame, area, app, &insp);
+        return;
+    }
+
     let pace_hovered = matches!(
         app.hovered,
         Some(
@@ -1630,34 +2388,46 @@ pub fn render_pace_forecast(frame: &mut Frame, area: Rect, app: &App, _hovered: 
     apply_row_hover_bg(&mut row2, app.hovered == Some(HoverTarget::PaceStreak));
     lines.push(Line::from(row2));
 
-    // Row 3: Peak hour + weekday share + median/p90 session cost -> clicks to Fullscreen 24×7 Profile
+    // Row 3: Either Avg/req economics (when inline 24×7 Profile shows Peak/Wkday/p50/p90)
+    // or Peak hour + weekday share + median/p90 session cost -> clicks to Fullscreen 24×7 Profile.
     if inner.height >= 3 {
-        let peak = app
-            .bento
-            .peak_hour
-            .map_or_else(|| "—".to_string(), |h| format!("{h:02}:00"));
-        let mut spans = vec![
-            Span::styled("Peak ", theme::text_dim()),
-            Span::styled(peak, theme::text_bold()),
-            Span::styled(
-                format!(" · Wkday {:.0}%", app.bento.weekday_share_pct),
-                theme::text_dim(),
-            ),
-        ];
-        if !app.no_cost && app.bento.session_count > 0 && inner.width >= 34 {
-            let sess_stats = if inner.width >= 44 && app.bento.p90_session_cost > 0.0 {
-                format!(
-                    " · p50 {} p90 {}",
-                    format_cost(app.bento.median_session_cost),
-                    format_cost(app.bento.p90_session_cost)
-                )
+        if inline_profile_visible {
+            if let Some(line) = pace_row5_line(app) {
+                lines.push(line);
             } else {
-                format!(" · p50 {}", format_cost(app.bento.median_session_cost))
-            };
-            spans.push(Span::styled(sess_stats, theme::text_dim()));
+                lines.push(Line::from(Span::styled(
+                    "No requests in scope",
+                    theme::text_dim(),
+                )));
+            }
+        } else {
+            let peak = app
+                .bento
+                .peak_hour
+                .map_or_else(|| "—".to_string(), |h| format!("{h:02}:00"));
+            let mut spans = vec![
+                Span::styled("Peak ", theme::text_dim()),
+                Span::styled(peak, theme::text_bold()),
+                Span::styled(
+                    format!(" · Wkday {:.0}%", app.bento.weekday_share_pct),
+                    theme::text_dim(),
+                ),
+            ];
+            if !app.no_cost && app.bento.session_count > 0 && inner.width >= 34 {
+                let sess_stats = if inner.width >= 44 && app.bento.p90_session_cost > 0.0 {
+                    format!(
+                        " · p50 {} p90 {}",
+                        format_cost(app.bento.median_session_cost),
+                        format_cost(app.bento.p90_session_cost)
+                    )
+                } else {
+                    format!(" · p50 {}", format_cost(app.bento.median_session_cost))
+                };
+                spans.push(Span::styled(sess_stats, theme::text_dim()));
+            }
+            apply_row_hover_bg(&mut spans, app.hovered == Some(HoverTarget::PacePeak));
+            lines.push(Line::from(spans));
         }
-        apply_row_hover_bg(&mut spans, app.hovered == Some(HoverTarget::PacePeak));
-        lines.push(Line::from(spans));
     }
 
     // Row 4: Deterministic insight callout
@@ -1672,9 +2442,14 @@ pub fn render_pace_forecast(frame: &mut Frame, area: Rect, app: &App, _hovered: 
         ]));
     }
 
-    // Row 5 (when tall in sidebar): Per-request economics (unique to Pace & Forecast)
+    // Row 5 (when tall in sidebar): compact Session count/avg when inline profile is open, else Avg/req
     if inner.height >= 5 {
-        if let Some(line) = pace_row5_line(app) {
+        let row5 = if inline_profile_visible {
+            pace_compact_sessions_line(app)
+        } else {
+            pace_row5_line(app)
+        };
+        if let Some(line) = row5 {
             lines.push(line);
         }
     }
@@ -1682,9 +2457,39 @@ pub fn render_pace_forecast(frame: &mut Frame, area: Rect, app: &App, _hovered: 
     frame.render_widget(Paragraph::new(lines), inner);
 }
 
-/// Resolve a left click inside the Pace & Forecast tile.
+/// Resolve a left click inside the Pace & Forecast tile (default options).
+#[cfg(test)]
 #[must_use]
 pub(crate) fn pace_hit(area: Rect, app: &App, col: u16, row: u16) -> Option<BentoClick> {
+    pace_hit_with_options(area, app, col, row, false)
+}
+
+/// Resolve a left click inside the Pace / Forecast or Selected-Row Inspector tile.
+#[must_use]
+pub(crate) fn pace_hit_with_options(
+    area: Rect,
+    app: &App,
+    col: u16,
+    row: u16,
+    inline_profile_visible: bool,
+) -> Option<BentoClick> {
+    if !rect_contains(area, col, row) {
+        return None;
+    }
+    if let Some(insp) = selected_inspector(app) {
+        if let Some(ctrls) = (row == area.y)
+            .then(|| inspector_pace_controls_builder(insp.can_drill, area.width))
+            .flatten()
+        {
+            return match ctrls.hit_at(block_top_title_area(area), Alignment::Right, col, row) {
+                Some(InspectorHeaderAction::Drill) => Some(BentoClick::DrillSelected),
+                Some(InspectorHeaderAction::Clear) => Some(BentoClick::ClearSelection),
+                None => None,
+            };
+        }
+        return None;
+    }
+
     let inner = Block::default().borders(Borders::ALL).inner(area);
     if !rect_contains(inner, col, row) || inner.height < 2 || inner.width < 18 {
         return None;
@@ -1698,22 +2503,37 @@ pub(crate) fn pace_hit(area: Rect, app: &App, col: u16, row: u16) -> Option<Bent
         };
     }
     if inner.height == 2 && inner.width >= 60 {
-        return (rel_row == 1)
+        return (!inline_profile_visible && rel_row == 1)
             .then_some(BentoClick::OpenFullscreen(FullscreenView::ActivityProfile));
     }
     if rel_row == 1 {
         return Some(BentoClick::OpenFullscreen(FullscreenView::Heatmap));
     }
-    if inner.height >= 3 && rel_row == 2 {
+    if !inline_profile_visible && inner.height >= 3 && rel_row == 2 {
         return Some(BentoClick::OpenFullscreen(FullscreenView::ActivityProfile));
     }
     None
 }
 
-/// Resolve pointer hover inside the Pace & Forecast tile (`None` on borders/static rows).
+/// Resolve pointer hover inside the Pace & Forecast tile (default options).
+#[cfg(test)]
 #[must_use]
 pub(crate) fn pace_hover(area: Rect, app: &App, col: u16, row: u16) -> Option<HoverTarget> {
-    match pace_hit(area, app, col, row) {
+    pace_hover_with_options(area, app, col, row, false)
+}
+
+/// Resolve pointer hover inside the Pace / Forecast or Selected-Row Inspector tile.
+#[must_use]
+pub(crate) fn pace_hover_with_options(
+    area: Rect,
+    app: &App,
+    col: u16,
+    row: u16,
+    inline_profile_visible: bool,
+) -> Option<HoverTarget> {
+    match pace_hit_with_options(area, app, col, row, inline_profile_visible) {
+        Some(BentoClick::DrillSelected) => Some(HoverTarget::InspectorDrill),
+        Some(BentoClick::ClearSelection) => Some(HoverTarget::InspectorClear),
         Some(BentoClick::OpenBudgetSettings) => Some(HoverTarget::PaceBudget),
         Some(BentoClick::ShowSessionsView) => Some(HoverTarget::PaceSessions),
         Some(BentoClick::OpenFullscreen(FullscreenView::Heatmap)) => Some(HoverTarget::PaceStreak),
@@ -1732,7 +2552,17 @@ enum VelocityHeaderAction {
     Expand,
 }
 
-fn velocity_tabs_builder(app: &App) -> LineBuilder<VelocityHeaderAction> {
+fn today_velocity_layout(inner_width: usize) -> (usize, bool) {
+    if inner_width >= 24 + Y_AXIS_GUTTER_WIDTH {
+        (Y_AXIS_GUTTER_WIDTH, false)
+    } else if inner_width >= 24 {
+        (0, false)
+    } else {
+        (y_axis_gutter_width(inner_width, 12), true)
+    }
+}
+
+fn velocity_tabs_builder(app: &App, tile_width: u16) -> LineBuilder<VelocityHeaderAction> {
     let active_tab = Style::default()
         .fg(theme::accent())
         .bg(theme::bg())
@@ -1749,7 +2579,11 @@ fn velocity_tabs_builder(app: &App) -> LineBuilder<VelocityHeaderAction> {
         inactive_tab
     };
     let mut b = LineBuilder::new();
-    b.push_raw(" ", inactive_tab);
+    if tile_width >= 30 {
+        b.push_raw(" [2] ", inactive_tab);
+    } else {
+        b.push_raw(" ", inactive_tab);
+    }
     b.push_action(
         "Today",
         today_style,
@@ -1789,7 +2623,8 @@ pub fn render_velocity(frame: &mut Frame, area: Rect, app: &App, hovered: bool) 
         _ => None,
     };
 
-    let title = velocity_tabs_builder(app).into_line(hovered_hdr.as_ref(), Alignment::Left);
+    let title =
+        velocity_tabs_builder(app, area.width).into_line(hovered_hdr.as_ref(), Alignment::Left);
     let mut block = Block::default()
         .borders(Borders::ALL)
         .border_type(ratatui::widgets::BorderType::Rounded)
@@ -1813,23 +2648,151 @@ pub fn render_velocity(frame: &mut Frame, area: Rect, app: &App, hovered: bool) 
     }
 }
 
+fn append_footer_provider_legend<'a>(
+    spans: &mut Vec<Span<'static>>,
+    inner_width: usize,
+    providers: impl Iterator<Item = Option<&'a str>>,
+) {
+    let used_w: usize = spans.iter().map(Span::width).sum();
+    let rem_w = inner_width.saturating_sub(used_w + 3);
+    if rem_w < 14 {
+        return;
+    }
+    let legend = dominant_provider_legend_spans(providers, 3, rem_w);
+    if !legend.is_empty() {
+        spans.push(Span::styled(" · ", theme::text_dim()));
+        spans.extend(legend);
+    }
+}
+
+fn today_velocity_values(app: &App, use_tokens: bool, paired_2h: bool) -> Vec<(f64, Color)> {
+    if paired_2h {
+        (0..12)
+            .map(|b| {
+                let h0 = b * 2;
+                let h1 = h0 + 1;
+                let val = if use_tokens {
+                    (app.bento.today_hourly_tokens[h0] + app.bento.today_hourly_tokens[h1]) as f64
+                } else {
+                    app.bento.today_hourly_cost[h0] + app.bento.today_hourly_cost[h1]
+                };
+                let pick = if use_tokens {
+                    if app.bento.today_hourly_tokens[h0] >= app.bento.today_hourly_tokens[h1] {
+                        h0
+                    } else {
+                        h1
+                    }
+                } else if app.bento.today_hourly_cost[h0] >= app.bento.today_hourly_cost[h1] {
+                    h0
+                } else {
+                    h1
+                };
+                let color = match app.bento.today_hourly_dominant[pick].as_deref() {
+                    Some(prov) => theme::provider_color(prov),
+                    None => theme::cyan(),
+                };
+                (val, color)
+            })
+            .collect()
+    } else {
+        (0..24)
+            .map(|h| {
+                let val = if use_tokens {
+                    app.bento.today_hourly_tokens[h] as f64
+                } else {
+                    app.bento.today_hourly_cost[h]
+                };
+                let color = match app.bento.today_hourly_dominant[h].as_deref() {
+                    Some(prov) => theme::provider_color(prov),
+                    None => theme::cyan(),
+                };
+                (val, color)
+            })
+            .collect()
+    }
+}
+
+fn today_velocity_footer(
+    app: &App,
+    values: &[(f64, Color)],
+    hovered_slot: Option<usize>,
+    paired_2h: bool,
+    inner_width: usize,
+) -> Line<'static> {
+    if let Some(slot) = hovered_slot.filter(|&s| s < values.len()) {
+        let (lbl, tok, cost) = if paired_2h {
+            let h0 = slot * 2;
+            let h1 = h0 + 1;
+            (
+                format!("{h0:02}–{h1:02}h · "),
+                app.bento.today_hourly_tokens[h0] + app.bento.today_hourly_tokens[h1],
+                app.bento.today_hourly_cost[h0] + app.bento.today_hourly_cost[h1],
+            )
+        } else {
+            (
+                format!("{slot:02}:00 · "),
+                app.bento.today_hourly_tokens[slot],
+                app.bento.today_hourly_cost[slot],
+            )
+        };
+        let metric = if app.no_cost || cost <= 0.0 {
+            format!("{} tok", format_tokens_short(tok))
+        } else {
+            format!("{} ({} tok)", format_cost(cost), format_tokens_short(tok))
+        };
+        return Line::from(vec![
+            Span::styled(lbl, theme::text_dim()),
+            Span::styled(metric, theme::text_bold()),
+            Span::styled(" · click to inspect", theme::text_dim()),
+        ]);
+    }
+    let peak_idx = values
+        .iter()
+        .enumerate()
+        .max_by(|(_, (a, _)), (_, (b, _))| a.total_cmp(b))
+        .filter(|(_, &(v, _))| v > 0.0)
+        .map(|(i, _)| i);
+    let peak_str = peak_idx.map_or_else(
+        || "No activity today".to_string(),
+        |idx| {
+            if paired_2h {
+                let h0 = idx * 2;
+                let h1 = h0 + 1;
+                let tok = app.bento.today_hourly_tokens[h0] + app.bento.today_hourly_tokens[h1];
+                let cost = app.bento.today_hourly_cost[h0] + app.bento.today_hourly_cost[h1];
+                let metric = if app.no_cost || cost <= 0.0 {
+                    format_tokens_short(tok)
+                } else {
+                    format_cost(cost)
+                };
+                format!("Peak {h0:02}–{h1:02}h ({metric})")
+            } else {
+                let metric = if app.no_cost || app.bento.today_hourly_cost[idx] <= 0.0 {
+                    format_tokens_short(app.bento.today_hourly_tokens[idx])
+                } else {
+                    format_cost(app.bento.today_hourly_cost[idx])
+                };
+                format!("Peak {idx:02}:00 ({metric})")
+            }
+        },
+    );
+    let mut spans = vec![
+        Span::styled("Today hourly · ", theme::text_dim()),
+        Span::styled(peak_str, theme::text()),
+    ];
+    append_footer_provider_legend(
+        &mut spans,
+        inner_width,
+        app.bento.today_hourly_dominant.iter().map(Option::as_deref),
+    );
+    Line::from(spans)
+}
+
 fn render_today_velocity(frame: &mut Frame, inner: Rect, app: &App) {
     let use_tokens = app.no_cost || !app.bento.today_hourly_cost.iter().any(|&c| c > 0.0);
-    let values: Vec<(f64, Color)> = (0..24)
-        .map(|h| {
-            let val = if use_tokens {
-                app.bento.today_hourly_tokens[h] as f64
-            } else {
-                app.bento.today_hourly_cost[h]
-            };
-            let color = match app.bento.today_hourly_dominant[h].as_deref() {
-                Some(prov) => theme::provider_color(prov),
-                None => theme::cyan(),
-            };
-            (val, color)
-        })
-        .collect();
-
+    let (gutter_w, paired_2h) = today_velocity_layout(usize::from(inner.width));
+    let plot_w = usize::from(inner.width).saturating_sub(gutter_w);
+    let values = today_velocity_values(app, use_tokens, paired_2h);
     let hovered_slot = match app.hovered {
         Some(HoverTarget::VelocityBar(slot)) if app.velocity_mode == VelocityMode::Today => {
             Some(slot)
@@ -1838,68 +2801,99 @@ fn render_today_velocity(frame: &mut Frame, inner: Rect, app: &App) {
     };
 
     let chart_h = usize::from(inner.height.saturating_sub(2)).max(1);
-    let bar_lines = render_vertical_bars_colored(
+    let mut lines = render_vertical_bars_with_y_axis(
         &values,
         usize::from(inner.width),
         chart_h,
+        gutter_w,
+        !use_tokens,
         None,
         hovered_slot,
     );
-
-    let peak_idx = values
-        .iter()
-        .enumerate()
-        .max_by(|(_, (a, _)), (_, (b, _))| a.total_cmp(b))
-        .filter(|(_, &(v, _))| v > 0.0)
-        .map(|(i, _)| i);
-    let footer_line = if let Some(h) = hovered_slot.filter(|&h| h < 24) {
-        let tok = app.bento.today_hourly_tokens[h];
-        let cost = app.bento.today_hourly_cost[h];
-        let metric = if app.no_cost || cost <= 0.0 {
-            format!("{} tok", format_tokens_short(tok))
-        } else {
-            format!("{} ({} tok)", format_cost(cost), format_tokens_short(tok))
-        };
-        Line::from(vec![
-            Span::styled(format!("{h:02}:00 · "), theme::text_dim()),
-            Span::styled(metric, theme::text_bold()),
-            Span::styled(" · click to inspect", theme::text_dim()),
-        ])
+    let x_ticks: &[&str] = if plot_w >= 20 {
+        &["00h", "06h", "12h", "18h", "23h"]
     } else {
-        let peak_str = peak_idx.map_or_else(
-            || "No activity today".to_string(),
-            |h| {
-                let metric = if app.no_cost || app.bento.today_hourly_cost[h] <= 0.0 {
-                    format_tokens_short(app.bento.today_hourly_tokens[h])
-                } else {
-                    format_cost(app.bento.today_hourly_cost[h])
-                };
-                format!("Peak {h:02}:00 ({metric})")
-            },
-        );
-        Line::from(vec![
-            Span::styled("Today hourly · ", theme::text_dim()),
-            Span::styled(peak_str, theme::text()),
-        ])
+        &["00h", "12h", "23h"]
     };
-
-    let mut lines = bar_lines;
     lines.push(Line::from(Span::styled(
-        axis_labels(
-            usize::from(inner.width),
-            &["00h", "06h", "12h", "18h", "23h"],
-        ),
+        format!("{}{}", " ".repeat(gutter_w), axis_labels(plot_w, x_ticks)),
         theme::text_dim(),
     )));
     if inner.height >= 4 {
-        lines.push(footer_line);
+        lines.push(today_velocity_footer(
+            app,
+            &values,
+            hovered_slot,
+            paired_2h,
+            usize::from(inner.width),
+        ));
     }
     frame.render_widget(Paragraph::new(lines), inner);
+}
+
+fn daily_trend_footer(
+    trend: &[DailyTrendPoint],
+    hovered_slot: Option<usize>,
+    use_tokens: bool,
+    inner_width: usize,
+) -> Line<'static> {
+    if let Some(point) = hovered_slot.and_then(|idx| trend.get(idx)) {
+        let metric = if use_tokens {
+            format!("{} tok", format_tokens_short(point.tokens))
+        } else {
+            format!(
+                "{} ({} tok)",
+                format_cost(point.cost),
+                format_tokens_short(point.tokens)
+            )
+        };
+        return Line::from(vec![
+            Span::styled(
+                format!("{} · ", point.date.format("%b %d")),
+                theme::text_dim(),
+            ),
+            Span::styled(metric, theme::text_bold()),
+            Span::styled(" · click to filter", theme::text_dim()),
+        ]);
+    }
+    let peak = trend
+        .iter()
+        .max_by(|a, b| {
+            if use_tokens {
+                a.tokens.cmp(&b.tokens)
+            } else {
+                a.cost.total_cmp(&b.cost)
+            }
+        })
+        .filter(|d| d.tokens > 0);
+    let summary = peak.map_or_else(
+        || "No activity in last 14d".to_string(),
+        |d| {
+            let val = if use_tokens {
+                format_tokens_short(d.tokens)
+            } else {
+                format_cost(d.cost)
+            };
+            format!("Peak {} ({val})", d.date.format("%b %d"))
+        },
+    );
+    let mut spans = vec![
+        Span::styled("Last 14d · ", theme::text_dim()),
+        Span::styled(summary, theme::text()),
+    ];
+    append_footer_provider_legend(
+        &mut spans,
+        inner_width,
+        trend.iter().map(|d| d.dominant_provider.as_deref()),
+    );
+    Line::from(spans)
 }
 
 fn render_daily_trend(frame: &mut Frame, inner: Rect, app: &App) {
     let trend = &app.bento.daily_trend;
     let use_tokens = app.no_cost || !trend.iter().any(|d| d.cost > 0.0);
+    let gutter_w = y_axis_gutter_width(usize::from(inner.width), 14);
+    let plot_w = usize::from(inner.width).saturating_sub(gutter_w);
     let values: Vec<(f64, Color)> = trend
         .iter()
         .map(|d| {
@@ -1924,10 +2918,12 @@ fn render_daily_trend(frame: &mut Frame, inner: Rect, app: &App) {
     };
 
     let chart_h = usize::from(inner.height.saturating_sub(2)).max(1);
-    let bar_lines = render_vertical_bars_colored(
+    let mut lines = render_vertical_bars_with_y_axis(
         &values,
         usize::from(inner.width),
         chart_h,
+        gutter_w,
+        !use_tokens,
         selected_idx,
         hovered_slot,
     );
@@ -1941,60 +2937,21 @@ fn render_daily_trend(frame: &mut Frame, inner: Rect, app: &App) {
     let last_lbl = trend
         .last()
         .map_or_else(String::new, |d| d.date.format("%b %d").to_string());
-
-    let footer_line = if let Some(point) = hovered_slot.and_then(|idx| trend.get(idx)) {
-        let metric = if use_tokens {
-            format!("{} tok", format_tokens_short(point.tokens))
-        } else {
-            format!(
-                "{} ({} tok)",
-                format_cost(point.cost),
-                format_tokens_short(point.tokens)
-            )
-        };
-        Line::from(vec![
-            Span::styled(
-                format!("{} · ", point.date.format("%b %d")),
-                theme::text_dim(),
-            ),
-            Span::styled(metric, theme::text_bold()),
-            Span::styled(" · click to filter", theme::text_dim()),
-        ])
-    } else {
-        let peak = trend
-            .iter()
-            .max_by(|a, b| {
-                if use_tokens {
-                    a.tokens.cmp(&b.tokens)
-                } else {
-                    a.cost.total_cmp(&b.cost)
-                }
-            })
-            .filter(|d| d.tokens > 0);
-        let summary = peak.map_or_else(
-            || "No activity in last 14d".to_string(),
-            |d| {
-                let val = if use_tokens {
-                    format_tokens_short(d.tokens)
-                } else {
-                    format_cost(d.cost)
-                };
-                format!("Peak {} ({val})", d.date.format("%b %d"))
-            },
-        );
-        Line::from(vec![
-            Span::styled("Last 14d · ", theme::text_dim()),
-            Span::styled(summary, theme::text()),
-        ])
-    };
-
-    let mut lines = bar_lines;
     lines.push(Line::from(Span::styled(
-        axis_labels(usize::from(inner.width), &[&first_lbl, &mid_lbl, &last_lbl]),
+        format!(
+            "{}{}",
+            " ".repeat(gutter_w),
+            axis_labels(plot_w, &[&first_lbl, &mid_lbl, &last_lbl])
+        ),
         theme::text_dim(),
     )));
     if inner.height >= 4 {
-        lines.push(footer_line);
+        lines.push(daily_trend_footer(
+            trend,
+            hovered_slot,
+            use_tokens,
+            usize::from(inner.width),
+        ));
     }
     frame.render_widget(Paragraph::new(lines), inner);
 }
@@ -2030,30 +2987,35 @@ pub(crate) use axis_labels as axis_labels_pub;
 fn velocity_bar_slot(area: Rect, app: &App, col: u16, row: u16) -> Option<usize> {
     let inner = Block::default().borders(Borders::ALL).inner(area);
     let chart_h = inner.height.saturating_sub(2).max(1);
-    if inner.height < 3
-        || inner.width < 20
-        || !rect_contains(Rect::new(inner.x, inner.y, inner.width, chart_h), col, row)
-    {
+    if inner.height < 3 || inner.width < 20 {
         return None;
     }
-    let count = match app.velocity_mode {
+    let (gutter_w, count) = match app.velocity_mode {
         VelocityMode::Today => {
             let has_data = app.bento.today_hourly_tokens.iter().any(|&t| t > 0)
                 || app.bento.today_hourly_cost.iter().any(|&c| c > 0.0);
             if !has_data {
                 return None;
             }
-            24
+            let (gw, paired_2h) = today_velocity_layout(usize::from(inner.width));
+            (gw, if paired_2h { 12 } else { 24 })
         }
         VelocityMode::Daily14d => {
             if app.bento.daily_trend.iter().all(|d| d.tokens == 0) {
                 return None;
             }
-            app.bento.daily_trend.len()
+            let gw = y_axis_gutter_width(usize::from(inner.width), 14);
+            (gw, app.bento.daily_trend.len())
         }
     };
-    let rel_x = usize::from(col - inner.x);
-    vertical_bar_slot_at(usize::from(inner.width), count, rel_x)
+    let gutter_u16 = u16::try_from(gutter_w).unwrap_or(u16::MAX);
+    let plot_x = inner.x.saturating_add(gutter_u16);
+    let plot_w = inner.width.saturating_sub(gutter_u16);
+    if plot_w == 0 || !rect_contains(Rect::new(plot_x, inner.y, plot_w, chart_h), col, row) {
+        return None;
+    }
+    let rel_x = usize::from(col - plot_x);
+    vertical_bar_slot_at(usize::from(plot_w), count, rel_x)
 }
 
 /// Resolve a left click inside the Velocity tile (`Today`, `14d Trend`, `[↗]`, or a chart bar).
@@ -2079,7 +3041,7 @@ pub(crate) fn velocity_hit(area: Rect, app: &App, col: u16, row: u16) -> Option<
             });
         }
         if let Some(VelocityHeaderAction::Mode(mode)) =
-            velocity_tabs_builder(app).hit_at(title_area, Alignment::Left, col, row)
+            velocity_tabs_builder(app, area.width).hit_at(title_area, Alignment::Left, col, row)
         {
             return Some(BentoClick::SetVelocityMode(mode));
         }
@@ -2092,10 +3054,14 @@ pub(crate) fn velocity_hit(area: Rect, app: &App, col: u16, row: u16) -> Option<
                 .daily_trend
                 .get(slot)
                 .map(|p| BentoClick::SelectDate(p.date)),
-            VelocityMode::Today => Some(BentoClick::OpenSpikeChart {
-                mode: SpikeViewMode::HourlyToday,
-                pinned_bucket: Some(slot),
-            }),
+            VelocityMode::Today => {
+                let inner_w = usize::from(area.width.saturating_sub(2));
+                let (_, paired_2h) = today_velocity_layout(inner_w);
+                Some(BentoClick::OpenSpikeChart {
+                    mode: SpikeViewMode::HourlyToday,
+                    pinned_bucket: Some(if paired_2h { slot * 2 } else { slot }),
+                })
+            }
         };
     }
     None
@@ -2117,7 +3083,7 @@ pub(crate) fn velocity_hover(area: Rect, app: &App, col: u16, row: u16) -> Optio
             return Some(HoverTarget::VelocityExpand);
         }
         if let Some(VelocityHeaderAction::Mode(mode)) =
-            velocity_tabs_builder(app).hit_at(title_area, Alignment::Left, col, row)
+            velocity_tabs_builder(app, area.width).hit_at(title_area, Alignment::Left, col, row)
         {
             return Some(HoverTarget::VelocityTab(mode));
         }
@@ -2137,12 +3103,6 @@ enum BottomRightHeaderAction {
     Expand,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum BottomRightFooterAction {
-    ShowSessions,
-    OpenFullscreen(FullscreenView),
-}
-
 #[must_use]
 fn effective_bottom_right_mode(
     mode: BottomRightMode,
@@ -2158,6 +3118,7 @@ fn effective_bottom_right_mode(
 fn bottom_right_tabs_builder(
     effective_mode: BottomRightMode,
     inline_profile_visible: bool,
+    tile_width: u16,
 ) -> LineBuilder<BottomRightHeaderAction> {
     let active_tab = Style::default()
         .fg(theme::accent())
@@ -2172,7 +3133,12 @@ fn bottom_right_tabs_builder(
         }
     };
     let mut b = LineBuilder::new();
-    b.push_raw(" ", inactive_tab);
+    let badge_min_w = if inline_profile_visible { 36 } else { 42 };
+    if tile_width >= badge_min_w {
+        b.push_raw(" [3] ", inactive_tab);
+    } else {
+        b.push_raw(" ", inactive_tab);
+    }
     let sess_style = style_for(BottomRightMode::Sessions);
     b.push_action(
         "Top Sessions",
@@ -2256,7 +3222,7 @@ pub fn render_bottom_right_with_options(
         _ => None,
     };
 
-    let tabs = bottom_right_tabs_builder(effective_mode, inline_profile_visible);
+    let tabs = bottom_right_tabs_builder(effective_mode, inline_profile_visible, area.width);
     let tabs_w = tabs.width();
     let title = tabs.into_line(hovered_hdr.as_ref(), Alignment::Left);
     let mut block = Block::default()
@@ -2280,42 +3246,6 @@ pub fn render_bottom_right_with_options(
         BottomRightMode::Heatmap => render_mini_heatmap(frame, inner, app),
         BottomRightMode::Rhythm24x7 => render_mini_rhythm(frame, inner, app),
     }
-}
-
-fn top_sessions_shown(total_sessions: usize, inner_height: u16) -> usize {
-    let max_rows = if inner_height >= 6 {
-        usize::from(inner_height.saturating_sub(1))
-    } else {
-        usize::from(inner_height)
-    };
-    total_sessions.min(max_rows)
-}
-
-fn top_sessions_footer_builder(
-    total_sessions: usize,
-    total_height: u16,
-) -> Option<LineBuilder<BottomRightFooterAction>> {
-    if total_sessions == 0 || total_height < 2 {
-        return None;
-    }
-    let shown = top_sessions_shown(total_sessions, total_height);
-    if shown >= usize::from(total_height) {
-        return None;
-    }
-    let dim = theme::text_dim();
-    let pill = Style::default()
-        .fg(theme::accent())
-        .bg(theme::bg())
-        .add_modifier(Modifier::BOLD);
-    let mut b = LineBuilder::new();
-    b.push_raw("Open full Sessions tab ", dim);
-    b.push_action(
-        "[View all →]",
-        pill,
-        default_hover_style(pill),
-        BottomRightFooterAction::ShowSessions,
-    );
-    Some(b)
 }
 
 struct TopSessionRowLayout {
@@ -2453,7 +3383,7 @@ fn render_top_sessions(frame: &mut Frame, inner: Rect, app: &App) {
         _ => None,
     };
 
-    let shown = top_sessions_shown(sessions.len(), inner.height);
+    let shown = top_sessions_visible_rows(sessions.len(), inner.height);
     let scroll = app
         .top_sessions_scroll
         .min(sessions.len().saturating_sub(shown));
@@ -2474,17 +3404,8 @@ fn render_top_sessions(frame: &mut Frame, inner: Rect, app: &App) {
         })
         .collect();
 
-    if let Some(footer_b) = top_sessions_footer_builder(sessions.len(), inner.height) {
-        while lines.len() + 1 < usize::from(inner.height) {
-            lines.push(Line::default());
-        }
-        let hovered_footer = match app.hovered {
-            Some(HoverTarget::BottomRightExpandFooter) => {
-                Some(BottomRightFooterAction::ShowSessions)
-            }
-            _ => None,
-        };
-        lines.push(footer_b.into_line(hovered_footer.as_ref(), Alignment::Left));
+    if let Some(overflow_line) = overflow_scroll_hint(sessions.len(), shown, scroll) {
+        lines.push(overflow_line);
     }
 
     frame.render_widget(Paragraph::new(lines), inner);
@@ -2546,18 +3467,12 @@ fn mini_heatmap_window(today: NaiveDate, inner_width: u16) -> (usize, NaiveDate)
     (weeks, display_start)
 }
 
-fn mini_heatmap_footer_builder(
+fn mini_heatmap_footer_line(
     weeks: usize,
     active_days: usize,
     hovered_cell_day: Option<(NaiveDate, Option<&HeatmapDay>)>,
     no_cost: bool,
-) -> LineBuilder<BottomRightFooterAction> {
-    let dim = theme::text_dim();
-    let pill = Style::default()
-        .fg(theme::accent())
-        .bg(theme::bg())
-        .add_modifier(Modifier::BOLD);
-    let mut b = LineBuilder::new();
+) -> Line<'static> {
     if let Some((date, day_opt)) = hovered_cell_day {
         let detail = match day_opt.filter(|d| d.total_tokens > 0) {
             Some(day) => {
@@ -2578,19 +3493,13 @@ fn mini_heatmap_footer_builder(
             }
             None => format!("{} · no activity", date.format("%b %d")),
         };
-        b.push_raw(detail, theme::text());
+        Line::from(Span::styled(detail, theme::text()))
     } else {
-        b.push_raw(format!("Last {weeks}w · "), dim);
-        b.push_raw(format!("{active_days} active days"), theme::text_bold());
+        Line::from(vec![
+            Span::styled(format!("Last {weeks}w · "), theme::text_dim()),
+            Span::styled(format!("{active_days} active days"), theme::text_bold()),
+        ])
     }
-    b.push_raw("  ", dim);
-    b.push_action(
-        "[Full ↗]",
-        pill,
-        default_hover_style(pill),
-        BottomRightFooterAction::OpenFullscreen(FullscreenView::Heatmap),
-    );
-    b
 }
 
 fn render_mini_heatmap(frame: &mut Frame, inner: Rect, app: &App) {
@@ -2650,50 +3559,41 @@ fn render_mini_heatmap(frame: &mut Frame, inner: Rect, app: &App) {
                 + Duration::days(d as i64);
             (cell_date <= today).then(|| (cell_date, day_map.get(&cell_date).copied()))
         });
-        let hovered_footer = match app.hovered {
-            Some(HoverTarget::BottomRightExpandFooter) => Some(
-                BottomRightFooterAction::OpenFullscreen(FullscreenView::Heatmap),
-            ),
-            _ => None,
-        };
-        let footer_b =
-            mini_heatmap_footer_builder(weeks, active_days, hovered_cell_day, app.no_cost);
-        lines.push(footer_b.into_line(hovered_footer.as_ref(), Alignment::Left));
+        lines.push(mini_heatmap_footer_line(
+            weeks,
+            active_days,
+            hovered_cell_day,
+            app.no_cost,
+        ));
     }
     frame.render_widget(Paragraph::new(lines), inner);
 }
 
-fn mini_rhythm_footer_builder(
+fn mini_rhythm_footer_line(
     peak_hour: Option<u8>,
     weekday_share_pct: f64,
     hovered_cell: Option<(usize, usize, u64)>,
-) -> LineBuilder<BottomRightFooterAction> {
-    let dim = theme::text_dim();
-    let pill = Style::default()
-        .fg(theme::accent())
-        .bg(theme::bg())
-        .add_modifier(Modifier::BOLD);
-    let mut b = LineBuilder::new();
+) -> Line<'static> {
     if let Some((day_idx, hour_idx, tok)) = hovered_cell {
         let day_lbl = WEEKDAY_LABELS.get(day_idx).copied().unwrap_or("Day");
-        b.push_raw(format!("{day_lbl} {hour_idx:02}:00 · "), theme::text_dim());
-        b.push_raw(
-            format!("{} tok  ", format_tokens_short(tok)),
-            theme::text_bold(),
-        );
+        Line::from(vec![
+            Span::styled(format!("{day_lbl} {hour_idx:02}:00 · "), theme::text_dim()),
+            Span::styled(
+                format!("{} tok", format_tokens_short(tok)),
+                theme::text_bold(),
+            ),
+        ])
     } else {
         let peak = peak_hour.map_or_else(|| "—".to_string(), |h| format!("{h:02}:00"));
-        b.push_raw("00..23 · Peak ", dim);
-        b.push_raw(peak, theme::text_bold());
-        b.push_raw(format!(" · Wkday {weekday_share_pct:.0}%  "), dim);
+        Line::from(vec![
+            Span::styled("00..23 · Peak ", theme::text_dim()),
+            Span::styled(peak, theme::text_bold()),
+            Span::styled(
+                format!(" · Wkday {weekday_share_pct:.0}%"),
+                theme::text_dim(),
+            ),
+        ])
     }
-    b.push_action(
-        "[Full ↗]",
-        pill,
-        default_hover_style(pill),
-        BottomRightFooterAction::OpenFullscreen(FullscreenView::ActivityProfile),
-    );
-    b
 }
 
 fn render_mini_rhythm(frame: &mut Frame, inner: Rect, app: &App) {
@@ -2748,73 +3648,14 @@ fn render_mini_rhythm(frame: &mut Frame, inner: Rect, app: &App) {
         while lines.len() + 1 < max_rows {
             lines.push(Line::default());
         }
-        let hovered_footer = match app.hovered {
-            Some(HoverTarget::BottomRightExpandFooter) => Some(
-                BottomRightFooterAction::OpenFullscreen(FullscreenView::ActivityProfile),
-            ),
-            _ => None,
-        };
         let hovered_detail = hovered_cell.map(|(d, h)| (d, h, matrix[d][h]));
-        let footer_b = mini_rhythm_footer_builder(peak_hour, weekday_share_pct, hovered_detail);
-        lines.push(footer_b.into_line(hovered_footer.as_ref(), Alignment::Left));
+        lines.push(mini_rhythm_footer_line(
+            peak_hour,
+            weekday_share_pct,
+            hovered_detail,
+        ));
     }
     frame.render_widget(Paragraph::new(lines), inner);
-}
-
-fn bottom_right_footer_hit(
-    inner: Rect,
-    app: &App,
-    effective_mode: BottomRightMode,
-    col: u16,
-    row: u16,
-) -> Option<BottomRightFooterAction> {
-    if inner.height < 2 {
-        return None;
-    }
-    let footer_row = inner.y + inner.height - 1;
-    if row != footer_row {
-        return None;
-    }
-    let footer_rect = Rect::new(inner.x, footer_row, inner.width, 1);
-    match effective_mode {
-        BottomRightMode::Sessions => {
-            let builder = top_sessions_footer_builder(app.bento.top_sessions.len(), inner.height)?;
-            builder.hit_at(footer_rect, Alignment::Left, col, row)
-        }
-        BottomRightMode::Heatmap => {
-            if inner.height < 8 {
-                return None;
-            }
-            let today = bento_today(app);
-            let days = mini_heatmap_days(app);
-            let (weeks, display_start) = mini_heatmap_window(today, inner.width);
-            let active_days = days
-                .iter()
-                .filter(|d| d.date >= display_start && d.date <= today && d.total_tokens > 0)
-                .count();
-            mini_heatmap_footer_builder(weeks, active_days, None, app.no_cost).hit_at(
-                footer_rect,
-                Alignment::Left,
-                col,
-                row,
-            )
-        }
-        BottomRightMode::Rhythm24x7 => {
-            if inner.height < 8 {
-                return None;
-            }
-            let (peak_hour, weekday_share_pct) = match app.activity_profile.as_ref() {
-                Some(p) => (p.peak_hour, p.weekday_share_pct),
-                None => (app.bento.peak_hour, app.bento.weekday_share_pct),
-            };
-            mini_rhythm_footer_builder(peak_hour, weekday_share_pct, None).hit_at(
-                footer_rect,
-                Alignment::Left,
-                col,
-                row,
-            )
-        }
-    }
 }
 
 /// Resolve a left click inside the bottom-right tile (tabs, expand pills, session rows, or grid cells).
@@ -2839,7 +3680,7 @@ pub(crate) fn bottom_right_hit_with_options(
     let effective_mode = effective_bottom_right_mode(app.bottom_right_mode, inline_profile_visible);
     if row == area.y {
         let title_area = block_top_title_area(area);
-        let tabs = bottom_right_tabs_builder(effective_mode, inline_profile_visible);
+        let tabs = bottom_right_tabs_builder(effective_mode, inline_profile_visible, area.width);
         if let Some(expand_b) =
             bottom_right_expand_builder(effective_mode, area.width, tabs.width())
         {
@@ -2868,21 +3709,15 @@ pub(crate) fn bottom_right_hit_with_options(
     if !rect_contains(inner, col, row) || inner.height < 2 || inner.width < 20 {
         return None;
     }
-    if let Some(footer_act) = bottom_right_footer_hit(inner, app, effective_mode, col, row) {
-        return Some(match footer_act {
-            BottomRightFooterAction::ShowSessions => BentoClick::ShowSessionsView,
-            BottomRightFooterAction::OpenFullscreen(view) => BentoClick::OpenFullscreen(view),
-        });
-    }
 
     match effective_mode {
         BottomRightMode::Sessions => {
-            let shown = top_sessions_shown(app.bento.top_sessions.len(), inner.height);
+            let shown = top_sessions_visible_rows(app.bento.top_sessions.len(), inner.height);
             let scroll = app
                 .top_sessions_scroll
                 .min(app.bento.top_sessions.len().saturating_sub(shown));
             let vis_idx = usize::from(row - inner.y);
-            if vis_idx < shown {
+            if vis_idx < shown && scroll.saturating_add(vis_idx) < app.bento.top_sessions.len() {
                 return Some(BentoClick::OpenSession(scroll.saturating_add(vis_idx)));
             }
         }
@@ -2933,7 +3768,7 @@ pub(crate) fn bottom_right_hover_with_options(
     let effective_mode = effective_bottom_right_mode(app.bottom_right_mode, inline_profile_visible);
     if row == area.y {
         let title_area = block_top_title_area(area);
-        let tabs = bottom_right_tabs_builder(effective_mode, inline_profile_visible);
+        let tabs = bottom_right_tabs_builder(effective_mode, inline_profile_visible, area.width);
         if let Some(expand_b) =
             bottom_right_expand_builder(effective_mode, area.width, tabs.width())
         {
@@ -2954,20 +3789,16 @@ pub(crate) fn bottom_right_hover_with_options(
 
     let inner = Block::default().borders(Borders::ALL).inner(area);
     if rect_contains(inner, col, row) && inner.height >= 2 && inner.width >= 20 {
-        if bottom_right_footer_hit(inner, app, effective_mode, col, row).is_some() {
-            return Some(HoverTarget::BottomRightExpandFooter);
-        }
         match effective_mode {
             BottomRightMode::Sessions => {
-                let shown = top_sessions_shown(app.bento.top_sessions.len(), inner.height);
+                let shown = top_sessions_visible_rows(app.bento.top_sessions.len(), inner.height);
                 let scroll = app
                     .top_sessions_scroll
                     .min(app.bento.top_sessions.len().saturating_sub(shown));
                 let vis_idx = usize::from(row - inner.y);
-                if vis_idx < shown {
-                    return Some(HoverTarget::BottomRightSession(
-                        scroll.saturating_add(vis_idx),
-                    ));
+                let idx = scroll.saturating_add(vis_idx);
+                if vis_idx < shown && idx < app.bento.top_sessions.len() {
+                    return Some(HoverTarget::BottomRightSession(idx));
                 }
             }
             BottomRightMode::Heatmap => {
@@ -3017,17 +3848,30 @@ struct InlineProfileSnapshot<'a> {
     p90_cost: f64,
     avg_tokens: u64,
     active_streak_days: u32,
-    top_apis: Vec<(String, f64)>,
+    /// `(filter_query, display_label, share_pct)`
+    share_items: Vec<(String, String, f64)>,
 }
 
-fn inline_profile_snapshot(app: &App) -> InlineProfileSnapshot<'_> {
-    if let Some(profile) = app.activity_profile.as_ref() {
-        let top_apis = profile
-            .providers
+fn inline_profile_snapshot(app: &App, complementary_clients: bool) -> InlineProfileSnapshot<'_> {
+    let client_share_items = || -> Vec<(String, String, f64)> {
+        app.bento
+            .clients
             .iter()
             .take(6)
-            .map(|p| (p.name.clone(), p.share_pct))
-            .collect();
+            .map(|c| (c.filter_query.clone(), c.label.clone(), c.share_pct))
+            .collect()
+    };
+    if let Some(profile) = app.activity_profile.as_ref() {
+        let share_items = if complementary_clients {
+            client_share_items()
+        } else {
+            profile
+                .providers
+                .iter()
+                .take(6)
+                .map(|p| (p.name.clone(), p.name.clone(), p.share_pct))
+                .collect()
+        };
         return InlineProfileSnapshot {
             matrix: &profile.matrix,
             peak_hour: profile.peak_hour,
@@ -3040,7 +3884,7 @@ fn inline_profile_snapshot(app: &App) -> InlineProfileSnapshot<'_> {
             p90_cost: profile.session_shape.p90_cost,
             avg_tokens: profile.session_shape.avg_tokens,
             active_streak_days: app.bento.active_streak_days,
-            top_apis,
+            share_items,
         };
     }
 
@@ -3049,13 +3893,16 @@ fn inline_profile_snapshot(app: &App) -> InlineProfileSnapshot<'_> {
     } else {
         0.0
     };
-    let top_apis = app
-        .bento
-        .api_providers
-        .iter()
-        .take(6)
-        .map(|p| (p.label.clone(), p.share_pct))
-        .collect();
+    let share_items = if complementary_clients {
+        client_share_items()
+    } else {
+        app.bento
+            .api_providers
+            .iter()
+            .take(6)
+            .map(|p| (p.filter_query.clone(), p.label.clone(), p.share_pct))
+            .collect()
+    };
     InlineProfileSnapshot {
         matrix: &app.bento.rhythm_matrix,
         peak_hour: app.bento.peak_hour,
@@ -3068,7 +3915,7 @@ fn inline_profile_snapshot(app: &App) -> InlineProfileSnapshot<'_> {
         p90_cost: app.bento.p90_session_cost,
         avg_tokens: app.bento.avg_session_tokens,
         active_streak_days: app.bento.active_streak_days,
-        top_apis,
+        share_items,
     }
 }
 
@@ -3187,7 +4034,21 @@ fn inline_profile_matrix_cell(
 }
 
 /// Render the toggleable inline 24×7 Activity Profile & Session Shape Bento tile.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn render_inline_profile(frame: &mut Frame, area: Rect, app: &App, hovered: bool) {
+    render_inline_profile_with_options(frame, area, app, hovered, false, false);
+}
+
+/// Render the toggleable inline 24×7 Activity Profile & Session Shape Bento tile while
+/// avoiding duplicate Streak or Breakdown data already visible on the dashboard.
+pub fn render_inline_profile_with_options(
+    frame: &mut Frame,
+    area: Rect,
+    app: &App,
+    hovered: bool,
+    pace_visible: bool,
+    complementary_clients: bool,
+) {
     let hovered_ctrl = match app.hovered {
         Some(HoverTarget::ProfileControl(ctrl)) => Some(ctrl),
         _ => None,
@@ -3219,7 +4080,7 @@ pub fn render_inline_profile(frame: &mut Frame, area: Rect, app: &App, hovered: 
         return;
     };
 
-    let snap = inline_profile_snapshot(app);
+    let snap = inline_profile_snapshot(app, complementary_clients);
     render_inline_profile_matrix(
         frame,
         sections.matrix,
@@ -3237,8 +4098,10 @@ pub fn render_inline_profile(frame: &mut Frame, area: Rect, app: &App, hovered: 
             &snap,
             InlineProfileStatsOpts {
                 no_cost: app.no_cost,
-                include_top_api_line: sections.show_top_api_line,
+                include_top_share_line: sections.show_top_api_line,
+                complementary_clients,
                 include_rhythm_line: sections.matrix.height < 9,
+                hide_streak: pace_visible,
                 hovered: stats_hovered,
             },
         );
@@ -3247,11 +4110,12 @@ pub fn render_inline_profile(frame: &mut Frame, area: Rect, app: &App, hovered: 
         render_vertical_divider(frame, div2);
     }
     if let Some(api_area) = sections.api {
-        render_inline_profile_apis(
+        render_inline_profile_shares(
             frame,
             api_area,
             &snap,
-            app.api_filter.as_deref(),
+            app,
+            complementary_clients,
             hovered_api,
         );
     }
@@ -3362,8 +4226,10 @@ fn render_inline_profile_matrix(
 #[derive(Clone, Copy)]
 struct InlineProfileStatsOpts {
     no_cost: bool,
-    include_top_api_line: bool,
+    include_top_share_line: bool,
+    complementary_clients: bool,
     include_rhythm_line: bool,
+    hide_streak: bool,
     hovered: bool,
 }
 
@@ -3460,7 +4326,7 @@ fn render_inline_profile_stats(
         lines.push(Line::from(rhythm_spans));
     }
 
-    if lines.len() < max_rows && snap.active_streak_days > 0 {
+    if !opts.hide_streak && lines.len() < max_rows && snap.active_streak_days > 0 {
         lines.push(Line::from(vec![
             Span::styled("Streak    ", theme::text_dim()),
             Span::styled(
@@ -3470,17 +4336,22 @@ fn render_inline_profile_stats(
         ]));
     }
 
-    if opts.include_top_api_line && lines.len() < max_rows && !snap.top_apis.is_empty() {
+    if opts.include_top_share_line && lines.len() < max_rows && !snap.share_items.is_empty() {
+        let prefix = if opts.complementary_clients {
+            "Clients "
+        } else {
+            "APIs "
+        };
         let summary: String = snap
-            .top_apis
+            .share_items
             .iter()
             .take(3)
-            .map(|(name, pct)| format!("{name} {pct:.0}%"))
+            .map(|(_, label, pct)| format!("{label} {pct:.0}%"))
             .collect::<Vec<_>>()
             .join(" · ");
-        let max_w = usize::from(area.width).saturating_sub(6);
+        let max_w = usize::from(area.width).saturating_sub(prefix.chars().count() + 1);
         lines.push(Line::from(vec![
-            Span::styled("APIs ", theme::text_dim()),
+            Span::styled(prefix, theme::text_dim()),
             Span::styled(truncate_str(&summary, max_w), theme::text()),
         ]));
     }
@@ -3488,19 +4359,30 @@ fn render_inline_profile_stats(
     frame.render_widget(Paragraph::new(lines), area);
 }
 
-fn render_inline_profile_apis(
+fn render_inline_profile_shares(
     frame: &mut Frame,
     area: Rect,
     snap: &InlineProfileSnapshot<'_>,
-    active_api_filter: Option<&str>,
+    app: &App,
+    complementary_clients: bool,
     hovered_row: Option<usize>,
 ) {
     let max_rows = usize::from(area.height);
     let mut lines: Vec<Line> = Vec::with_capacity(max_rows);
-    lines.push(Line::from(Span::styled("API Share", theme::header())));
+    let title = if complementary_clients {
+        "Client Share"
+    } else {
+        "API Share"
+    };
+    lines.push(Line::from(Span::styled(title, theme::header())));
 
-    if snap.top_apis.is_empty() {
-        lines.push(Line::from(Span::styled("No API data", theme::text_dim())));
+    if snap.share_items.is_empty() {
+        let empty_msg = if complementary_clients {
+            "No client data"
+        } else {
+            "No API data"
+        };
+        lines.push(Line::from(Span::styled(empty_msg, theme::text_dim())));
         frame.render_widget(Paragraph::new(lines), area);
         return;
     }
@@ -3510,27 +4392,39 @@ fn render_inline_profile_apis(
     let pct_w = 5_usize;
     let bar_w = total_w.saturating_sub(label_w + pct_w + 2);
 
-    for (idx, (name, share_pct)) in snap
-        .top_apis
+    for (idx, (query, label_raw, share_pct)) in snap
+        .share_items
         .iter()
         .take(max_rows.saturating_sub(1))
         .enumerate()
     {
-        let is_filtered = active_api_filter.is_some_and(|f| f.eq_ignore_ascii_case(name));
-        let is_dimmed = active_api_filter.is_some() && !is_filtered;
+        let (is_filtered, is_dimmed) = if complementary_clients {
+            (
+                !app.disabled_providers.is_empty() && app.provider_enabled(query),
+                !app.provider_enabled(query),
+            )
+        } else {
+            let filtered = app
+                .api_filter
+                .as_deref()
+                .is_some_and(|f| f.eq_ignore_ascii_case(query));
+            (filtered, app.api_filter.is_some() && !filtered)
+        };
         let row_bg = if hovered_row == Some(idx) {
             theme::surface_hover()
         } else {
             theme::bg()
         };
-        let label = truncate_str(name, label_w);
+        let label = truncate_str(label_raw, label_w);
         let filled = ((share_pct / 100.0) * (bar_w as f64)).round() as usize;
         let filled = filled.min(bar_w);
         let empty = bar_w.saturating_sub(filled);
         let bar_color = if is_dimmed {
             theme::dim()
+        } else if complementary_clients {
+            breakdown_bar_color(idx)
         } else {
-            theme::provider_color(name)
+            theme::provider_color(label_raw)
         };
         let name_style = if is_filtered {
             Style::default()
@@ -3587,20 +4481,38 @@ pub(crate) fn profile_hit(area: Rect, col: u16, row: u16) -> Option<BentoClick> 
     }
 }
 
-/// Resolve a left click anywhere inside the inline Activity Profile tile.
+/// Resolve a left click anywhere inside the inline Activity Profile tile (default API Share mode).
+#[cfg(test)]
 #[must_use]
 pub(crate) fn profile_hit_at(area: Rect, app: &App, col: u16, row: u16) -> Option<BentoClick> {
+    profile_hit_at_with_options(area, app, col, row, false)
+}
+
+/// Resolve a left click inside the inline Activity Profile tile with complementary Breakdown mode.
+#[must_use]
+pub(crate) fn profile_hit_at_with_options(
+    area: Rect,
+    app: &App,
+    col: u16,
+    row: u16,
+    complementary_clients: bool,
+) -> Option<BentoClick> {
     if let Some(ctrl_click) = profile_hit(area, col, row) {
         return Some(ctrl_click);
     }
     let sections = inline_profile_sections(area)?;
-    if let Some(api_area) = sections.api {
-        if rect_contains(api_area, col, row) && row > api_area.y {
-            let idx = usize::from(row - api_area.y - 1);
-            let snap = inline_profile_snapshot(app);
-            if let Some((name, _)) = snap.top_apis.get(idx) {
-                return Some(BentoClick::ToggleApiFilter(name.clone()));
-            }
+    if let Some(api_area) = sections
+        .api
+        .filter(|&a| rect_contains(a, col, row) && row > a.y)
+    {
+        let idx = usize::from(row - api_area.y - 1);
+        let snap = inline_profile_snapshot(app, complementary_clients);
+        if let Some((query, _, _)) = snap.share_items.get(idx) {
+            return Some(if complementary_clients {
+                BentoClick::ToggleClientSolo(query.clone())
+            } else {
+                BentoClick::ToggleApiFilter(query.clone())
+            });
         }
     }
     if rect_contains(sections.matrix, col, row) {
@@ -3612,30 +4524,47 @@ pub(crate) fn profile_hit_at(area: Rect, app: &App, col: u16, row: u16) -> Optio
     None
 }
 
-/// Resolve pointer hover inside the inline Activity Profile tile.
+/// Resolve pointer hover inside the inline Activity Profile tile (default API Share mode).
+#[cfg(test)]
 #[must_use]
 pub(crate) fn profile_hover_at(area: Rect, app: &App, col: u16, row: u16) -> Option<HoverTarget> {
+    profile_hover_at_with_options(area, app, col, row, false)
+}
+
+/// Resolve pointer hover inside the inline Activity Profile tile with complementary Breakdown mode.
+#[must_use]
+pub(crate) fn profile_hover_at_with_options(
+    area: Rect,
+    app: &App,
+    col: u16,
+    row: u16,
+    complementary_clients: bool,
+) -> Option<HoverTarget> {
     if !rect_contains(area, col, row) {
         return None;
     }
-    if row == area.y && area.width >= 36 {
-        if let Some(ctrl) = profile_controls_builder().hit_at(
-            block_top_title_area(area),
-            Alignment::Right,
-            col,
-            row,
-        ) {
-            return Some(HoverTarget::ProfileControl(ctrl));
-        }
+    if let Some(ctrl) = (row == area.y && area.width >= 36)
+        .then(|| {
+            profile_controls_builder().hit_at(
+                block_top_title_area(area),
+                Alignment::Right,
+                col,
+                row,
+            )
+        })
+        .flatten()
+    {
+        return Some(HoverTarget::ProfileControl(ctrl));
     }
     if let Some(sections) = inline_profile_sections(area) {
-        if let Some(api_area) = sections.api {
-            if rect_contains(api_area, col, row) && row > api_area.y {
-                let idx = usize::from(row - api_area.y - 1);
-                let snap = inline_profile_snapshot(app);
-                if idx < snap.top_apis.len() {
-                    return Some(HoverTarget::ProfileApiRow(idx));
-                }
+        if let Some(api_area) = sections
+            .api
+            .filter(|&a| rect_contains(a, col, row) && row > a.y)
+        {
+            let idx = usize::from(row - api_area.y - 1);
+            let snap = inline_profile_snapshot(app, complementary_clients);
+            if idx < snap.share_items.len() {
+                return Some(HoverTarget::ProfileApiRow(idx));
             }
         }
         if let Some((d, h)) =
@@ -3863,11 +4792,11 @@ mod tests {
 
         let area = Rect::new(0, 0, 44, 8);
         assert_eq!(
-            breakdown_hit(area, &app, 4, 0),
+            breakdown_hit(area, &app, 8, 0),
             Some(BentoClick::SetBreakdownMode(BreakdownMode::Clients))
         );
         assert_eq!(
-            breakdown_hit(area, &app, 14, 0),
+            breakdown_hit(area, &app, 17, 0),
             Some(BentoClick::SetBreakdownMode(BreakdownMode::ApiProviders))
         );
         assert!(matches!(
@@ -3877,11 +4806,11 @@ mod tests {
 
         let vel = Rect::new(0, 0, 58, 10);
         assert_eq!(
-            velocity_hit(vel, &app, 3, 0),
+            velocity_hit(vel, &app, 8, 0),
             Some(BentoClick::SetVelocityMode(VelocityMode::Today))
         );
         assert_eq!(
-            velocity_hit(vel, &app, 12, 0),
+            velocity_hit(vel, &app, 18, 0),
             Some(BentoClick::SetVelocityMode(VelocityMode::Daily14d))
         );
         assert_eq!(
@@ -3893,7 +4822,7 @@ mod tests {
         );
         app.velocity_mode = VelocityMode::Daily14d;
         assert!(matches!(
-            velocity_hit(vel, &app, 8, 3),
+            velocity_hit(vel, &app, 20, 3),
             Some(BentoClick::SelectDate(_))
         ));
         app.velocity_mode = VelocityMode::Today;
@@ -3934,10 +4863,9 @@ mod tests {
             Some(BentoClick::OpenSession(0))
         );
         let br_footer: String = (0..58).map(|x| buf[(x, 8)].symbol()).collect();
-        let view_all_x = col_of(&br_footer, "[View all →]") + 2;
-        assert_eq!(
-            bottom_right_hit(br, &app, view_all_x, 8),
-            Some(BentoClick::ShowSessionsView)
+        assert!(
+            !br_footer.contains("[View all →]"),
+            "duplicate footer expand pill must be removed: {br_footer:?}"
         );
 
         app.bottom_right_mode = BottomRightMode::Heatmap;
@@ -3948,9 +4876,13 @@ mod tests {
         let heat_top: String = (0..58).map(|x| buf[(x, 0)].symbol()).collect();
         assert!(heat_top.contains("[Full ↗]"));
         let heat_footer: String = (0..58).map(|x| buf[(x, 8)].symbol()).collect();
-        let full_footer_x = col_of(&heat_footer, "[Full ↗]") + 2;
+        assert!(
+            !heat_footer.contains("[Full ↗]"),
+            "duplicate footer expand pill must be removed: {heat_footer:?}"
+        );
+        let heat_x = col_of(&heat_top, "[Full ↗]") + 2;
         assert_eq!(
-            bottom_right_hit(br, &app, full_footer_x, 8),
+            bottom_right_hit(br, &app, heat_x, 0),
             Some(BentoClick::OpenFullscreen(FullscreenView::Heatmap))
         );
         assert!(matches!(
@@ -4254,23 +5186,25 @@ mod tests {
         let footer_row: String = (0..58).map(|x| buf[(x, 10)].symbol()).collect();
         let hdr_x =
             u16::try_from(top_row[..top_row.find("[All ↗]").unwrap()].chars().count()).unwrap() + 2;
-        let ftr_x = u16::try_from(
-            footer_row[..footer_row.find("[View all →]").unwrap()]
-                .chars()
-                .count(),
-        )
-        .unwrap()
-            + 2;
+        assert!(
+            footer_row.contains("more"),
+            "overflowing sessions should show a '+N more' hint: {footer_row:?}"
+        );
+        assert!(!footer_row.contains("[View all →]"));
         assert_eq!(
             bottom_right_hover_with_options(br_tall, &app, hdr_x, 0, false),
             Some(HoverTarget::BottomRightExpandHeader)
         );
         assert_eq!(
-            bottom_right_hover_with_options(br_tall, &app, ftr_x, 10, false),
-            Some(HoverTarget::BottomRightExpandFooter)
+            bottom_right_hover_with_options(br_tall, &app, 8, 10, false),
+            Some(HoverTarget::Tile(BentoTileId::BottomRight))
         );
         assert_eq!(
-            bottom_right_hit_with_options(br_tall, &app, ftr_x, 10, false),
+            bottom_right_hit_with_options(br_tall, &app, 8, 10, false),
+            None
+        );
+        assert_eq!(
+            bottom_right_hit_with_options(br_tall, &app, hdr_x, 0, false),
             Some(BentoClick::ShowSessionsView)
         );
 
@@ -4382,5 +5316,162 @@ mod tests {
         assert!(narrow_legend.contains("C.R"), "{narrow_legend}");
         assert!(narrow_legend.contains("C.W"), "{narrow_legend}");
         assert!(narrow_legend.contains("Th"), "{narrow_legend}");
+    }
+
+    fn row_text(buf: &ratatui::buffer::Buffer, y: u16, width: u16) -> String {
+        (0..width).map(|x| buf[(x, y)].symbol()).collect()
+    }
+
+    fn col_in(row: &str, needle: &str) -> u16 {
+        let idx = row
+            .find(needle)
+            .unwrap_or_else(|| panic!("missing {needle:?} in {row:?}"));
+        u16::try_from(row[..idx].chars().count()).unwrap()
+    }
+
+    #[test]
+    fn wave4_selection_inspector_swaps_mix_and_pace_tiles_and_clears() {
+        let _guard = theme::TEST_THEME_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        theme::set_theme(crate::config::TuiTheme::Dark);
+        let mut app = App::new_sample(&Config::default(), Scope::Month);
+        let mix = Rect::new(0, 0, 44, 7);
+        let pace = Rect::new(0, 0, 44, 7);
+        let mut terminal = Terminal::new(TestBackend::new(44, 7)).unwrap();
+
+        // Scope-wide tiles without a selection.
+        terminal
+            .draw(|f| render_cache_mix(f, mix, &app, false))
+            .unwrap();
+        assert!(row_text(terminal.backend().buffer(), 0, 44).contains("Cache & Token Mix"));
+        assert_eq!(cache_mix_hit(mix, &app, 40, 0), None);
+        assert!(!row_text(terminal.backend().buffer(), 3, 44).contains("/req"));
+
+        // Selecting a row switches both tiles into inspector mode.
+        app.selected_row = Some(0);
+        terminal
+            .draw(|f| render_cache_mix(f, mix, &app, false))
+            .unwrap();
+        let top = row_text(terminal.backend().buffer(), 0, 44);
+        assert!(top.contains("Mix ·"), "{top:?}");
+        assert!(top.contains("[×]"), "{top:?}");
+        let clear_x = col_in(&top, "[×]") + 1;
+        assert_eq!(
+            cache_mix_hit(mix, &app, clear_x, 0),
+            Some(BentoClick::ClearSelection)
+        );
+        assert_eq!(
+            cache_mix_hover(mix, &app, clear_x, 0),
+            Some(HoverTarget::InspectorClear)
+        );
+
+        terminal
+            .draw(|f| render_pace_forecast_with_options(f, pace, &app, false, false))
+            .unwrap();
+        let ptop = row_text(terminal.backend().buffer(), 0, 44);
+        assert!(ptop.contains("Inspect · "), "{ptop:?}");
+        assert!(ptop.contains("[Drill ↗]"), "{ptop:?}");
+        let drill_x = col_in(&ptop, "[Drill ↗]") + 2;
+        let pclear_x = col_in(&ptop, "[×]") + 1;
+        assert_eq!(
+            pace_hit_with_options(pace, &app, drill_x, 0, false),
+            Some(BentoClick::DrillSelected)
+        );
+        assert_eq!(
+            pace_hit_with_options(pace, &app, pclear_x, 0, false),
+            Some(BentoClick::ClearSelection)
+        );
+        // Body rows never trigger scope-wide Pace actions while inspecting.
+        assert_eq!(pace_hit_with_options(pace, &app, 6, 1, false), None);
+
+        // Inspector also works on Sessions and History tabs.
+        use crossterm::event::{KeyCode, KeyEvent};
+        let press = |app: &mut App, c: char| {
+            app.handle_key_for_test(KeyEvent::from(KeyCode::Char(c)));
+        };
+        press(&mut app, 'e');
+        assert!(app.show_sessions);
+        app.selected_row = Some(0);
+        assert_eq!(selected_inspector(&app).map(|i| i.kind), Some("Session"));
+        press(&mut app, 'e');
+        press(&mut app, 'h');
+        assert!(app.show_history);
+        app.selected_row = Some(0);
+        assert!(matches!(
+            selected_inspector(&app).map(|i| i.kind),
+            Some("Day" | "Week")
+        ));
+        press(&mut app, 'h');
+
+        // Clearing restores scope-wide tiles.
+        app.selected_row = None;
+        assert!(selected_inspector(&app).is_none());
+    }
+
+    #[test]
+    fn wave4_breakdown_overflow_slot_badges_and_velocity_pairing() {
+        let _guard = theme::TEST_THEME_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        theme::set_theme(crate::config::TuiTheme::Dark);
+        let mut app = App::new_sample(&Config::default(), Scope::Month);
+        let template = app.bento.clients[0].clone();
+        while app.bento.clients.len() < 6 {
+            let mut item = template.clone();
+            item.filter_query = format!("{}-{}", template.filter_query, app.bento.clients.len());
+            item.label = format!("{}-{}", template.label, app.bento.clients.len());
+            app.bento.clients.push(item);
+        }
+        assert_eq!(breakdown_visible_rows(6, 3), 2);
+        assert_eq!(breakdown_visible_rows(2, 3), 3);
+        assert_eq!(top_sessions_visible_rows(12, 8), 7);
+
+        let area = Rect::new(0, 0, 44, 5);
+        let mut terminal = Terminal::new(TestBackend::new(44, 5)).unwrap();
+        terminal
+            .draw(|f| render_breakdown(f, area, &app, false))
+            .unwrap();
+        let buf = terminal.backend().buffer();
+        assert!(row_text(buf, 0, 44).contains("[1]"));
+        assert!(row_text(buf, 3, 44).contains("more"));
+        // Overflow row is not a clickable client row.
+        assert_eq!(breakdown_hit(area, &app, 6, 3), None);
+        assert!(matches!(
+            breakdown_hit(area, &app, 6, 2),
+            Some(BentoClick::ToggleClientSolo(_))
+        ));
+
+        // Velocity and Bottom-Right carry [2] / [3] slot badges.
+        let vel = Rect::new(0, 0, 58, 10);
+        let mut vt = Terminal::new(TestBackend::new(58, 10)).unwrap();
+        vt.draw(|f| render_velocity(f, vel, &app, false)).unwrap();
+        assert!(row_text(vt.backend().buffer(), 0, 58).contains("[2]"));
+        vt.draw(|f| render_bottom_right(f, vel, &app, false))
+            .unwrap();
+        assert!(row_text(vt.backend().buffer(), 0, 58).contains("[3]"));
+
+        // Narrow Today velocity pairs hours into 12 two-hour bars with no clipping.
+        assert_eq!(today_velocity_layout(22).1, true);
+        assert_eq!(today_velocity_layout(24), (0, false));
+        assert_eq!(today_velocity_layout(31), (Y_AXIS_GUTTER_WIDTH, false));
+        let narrow = Rect::new(0, 0, 24, 10);
+        let mut nt = Terminal::new(TestBackend::new(24, 10)).unwrap();
+        nt.draw(|f| render_velocity(f, narrow, &app, false))
+            .unwrap();
+        assert!(matches!(
+            velocity_hit(narrow, &app, 12, 2),
+            Some(BentoClick::OpenSpikeChart {
+                mode: SpikeViewMode::HourlyToday,
+                pinned_bucket: Some(p),
+            }) if p % 2 == 0
+        ));
+
+        // Wide Velocity renders a Y-axis gutter that ignores clicks.
+        let wide = Rect::new(0, 0, 60, 10);
+        let mut wt = Terminal::new(TestBackend::new(60, 10)).unwrap();
+        wt.draw(|f| render_velocity(f, wide, &app, false)).unwrap();
+        assert!(row_text(wt.backend().buffer(), 1, 60).contains('│'));
+        assert_eq!(velocity_hit(wide, &app, 3, 2), None);
     }
 }

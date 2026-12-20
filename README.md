@@ -163,6 +163,9 @@ tokemon budget
 # (Codex from its local session logs, Antigravity via the `agy` CLI)
 tokemon quota
 tokemon quota --json
+tokemon quota status
+tokemon quota login               # sign in via provider CLI (or `:login` inside `tokemon top`)
+tokemon quota login --no-browser  # print sign-in URL and paste auth code
 
 # Per-session cost breakdown
 tokemon sessions

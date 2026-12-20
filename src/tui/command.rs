@@ -1,5 +1,6 @@
 use crate::config::TuiTheme;
 use crate::currency;
+use crate::quota::QuotaAuthProvider;
 use crate::tui::app::Scope;
 use crate::update::{SemVer, UpdateOptions};
 
@@ -19,6 +20,18 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
         aliases: &["check-update", "upgrade"],
         usage: ":update [check|apply|dismiss|vX.Y.Z|--prerelease|--force]",
         summary: "Check for, dismiss, or install tokemon updates",
+    },
+    CommandSpec {
+        name: "login",
+        aliases: &["auth", "signin"],
+        usage: ":login [antigravity|codex|--no-browser|status]",
+        summary: "Sign in to subscription quota CLI (e.g. Antigravity)",
+    },
+    CommandSpec {
+        name: "quota",
+        aliases: &["limits"],
+        usage: ":quota [login|status|--no-browser]",
+        summary: "Open subscription quota tab or check/set up CLI login",
     },
     CommandSpec {
         name: "restart",
@@ -141,6 +154,12 @@ pub(crate) enum ParsedCommand {
     },
     UpdateCheck,
     UpdateDismiss,
+    QuotaLogin {
+        provider: Option<QuotaAuthProvider>,
+        no_browser: bool,
+    },
+    QuotaStatus,
+    ShowQuotaTab,
     Restart,
     Refresh,
     Reparse,
@@ -167,6 +186,8 @@ const VIEW_ARGS: &[&str] = &[
 ];
 const THEME_ARGS: &[&str] = &["dark", "light", "colorblind"];
 const UPDATE_ARGS: &[&str] = &["check", "apply", "dismiss", "--prerelease", "--force"];
+const LOGIN_ARGS: &[&str] = &["antigravity", "codex", "--no-browser", "status"];
+const QUOTA_ARGS: &[&str] = &["login", "status", "--no-browser"];
 
 /// Find a command spec by canonical name or alias (case-insensitive).
 #[must_use]
@@ -198,6 +219,8 @@ pub(crate) fn parse_command(input: &str) -> Result<ParsedCommand, String> {
                 Err("Usage: :check-update (takes no arguments)".to_string())
             }
         }
+        "login" | "auth" | "signin" => parse_login_args(&rest),
+        "quota" | "limits" => parse_quota_args(&rest),
         "restart" => expect_no_args(":restart", &rest, ParsedCommand::Restart),
         "refresh" | "reload" => expect_no_args(":refresh", &rest, ParsedCommand::Refresh),
         "reparse" => expect_no_args(":reparse", &rest, ParsedCommand::Reparse),
@@ -228,6 +251,57 @@ fn expect_no_args(name: &str, rest: &[&str], cmd: ParsedCommand) -> Result<Parse
         Ok(cmd)
     } else {
         Err(format!("Usage: {name}"))
+    }
+}
+
+fn parse_login_args(rest: &[&str]) -> Result<ParsedCommand, String> {
+    let mut provider: Option<QuotaAuthProvider> = None;
+    let mut no_browser = false;
+    let mut status = false;
+
+    for &raw in rest {
+        match raw.to_ascii_lowercase().as_str() {
+            "--no-browser" => no_browser = true,
+            "status" | "--status" => status = true,
+            other => {
+                if provider.is_some() {
+                    return Err(
+                        "Specify at most one provider for :login (antigravity or codex)"
+                            .to_string(),
+                    );
+                }
+                provider = Some(other.parse::<QuotaAuthProvider>()?);
+            }
+        }
+    }
+
+    if status {
+        if no_browser {
+            return Err(":login status cannot be combined with --no-browser".to_string());
+        }
+        return Ok(ParsedCommand::QuotaStatus);
+    }
+
+    Ok(ParsedCommand::QuotaLogin {
+        provider,
+        no_browser,
+    })
+}
+
+fn parse_quota_args(rest: &[&str]) -> Result<ParsedCommand, String> {
+    let Some((&first, tail)) = rest.split_first() else {
+        return Ok(ParsedCommand::ShowQuotaTab);
+    };
+    match first.to_ascii_lowercase().as_str() {
+        "login" | "auth" | "signin" => parse_login_args(tail),
+        "status" | "--status" => {
+            if tail.is_empty() {
+                Ok(ParsedCommand::QuotaStatus)
+            } else {
+                Err("Usage: :quota status".to_string())
+            }
+        }
+        _ => parse_login_args(rest),
     }
 }
 
@@ -412,7 +486,7 @@ pub(crate) fn autocomplete_hint(input: &str) -> Option<(String, &'static str)> {
     if trimmed_start.is_empty() {
         return Some((
             String::new(),
-            "type update, restart, currency, theme, scope, view, doctor, help · Tab",
+            "type update, login, restart, currency, theme, scope, view, doctor, help · Tab",
         ));
     }
 
@@ -514,6 +588,8 @@ fn split_cmd_and_arg(trimmed: &str) -> Option<(&str, &str)> {
 fn arg_candidates(canonical: &str) -> &'static [&'static str] {
     match canonical {
         "update" => UPDATE_ARGS,
+        "login" => LOGIN_ARGS,
+        "quota" => QUOTA_ARGS,
         "scope" => SCOPE_ARGS,
         "view" => VIEW_ARGS,
         "theme" => THEME_ARGS,
@@ -632,5 +708,46 @@ mod tests {
             complete_input("theme dark"),
             Some("theme light".to_string())
         );
+        assert_eq!(complete_input("lo"), Some("login".to_string()));
+        assert_eq!(
+            complete_input("login a"),
+            Some("login antigravity".to_string())
+        );
+    }
+
+    #[test]
+    fn parses_login_and_quota_commands() {
+        assert_eq!(
+            parse_command(":login").unwrap(),
+            ParsedCommand::QuotaLogin {
+                provider: None,
+                no_browser: false,
+            }
+        );
+        assert_eq!(
+            parse_command("auth agy --no-browser").unwrap(),
+            ParsedCommand::QuotaLogin {
+                provider: Some(QuotaAuthProvider::Antigravity),
+                no_browser: true,
+            }
+        );
+        assert_eq!(
+            parse_command("login status").unwrap(),
+            ParsedCommand::QuotaStatus
+        );
+        assert_eq!(parse_command("quota").unwrap(), ParsedCommand::ShowQuotaTab);
+        assert_eq!(
+            parse_command("quota login codex").unwrap(),
+            ParsedCommand::QuotaLogin {
+                provider: Some(QuotaAuthProvider::Codex),
+                no_browser: false,
+            }
+        );
+        assert_eq!(
+            parse_command("quota status").unwrap(),
+            ParsedCommand::QuotaStatus
+        );
+        assert!(parse_command("login antigravity codex").is_err());
+        assert!(parse_command("login status --no-browser").is_err());
     }
 }

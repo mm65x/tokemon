@@ -43,6 +43,15 @@ impl QuotaWindow {
         }
     }
 
+    /// Sort key placing shortest rolling window first (`5h` -> `week` -> `other`).
+    const fn sort_rank(self) -> u8 {
+        match self {
+            Self::FiveHour => 0,
+            Self::Weekly => 1,
+            Self::Other => 2,
+        }
+    }
+
     fn from_minutes(minutes: u64) -> Self {
         match minutes {
             300 => Self::FiveHour,
@@ -286,6 +295,7 @@ fn codex_group_from_rate_limits(limits: &Value) -> Option<QuotaGroup> {
     if buckets.is_empty() {
         return None;
     }
+    sort_buckets(&mut buckets);
     let name = limits
         .get("limit_name")
         .and_then(Value::as_str)
@@ -420,6 +430,8 @@ pub fn parse_agy_usage(output: &str, observed_at: DateTime<Utc>) -> Result<Quota
                         .collect()
                 });
         if !buckets.is_empty() {
+            let mut buckets = buckets;
+            sort_buckets(&mut buckets);
             out.push(QuotaGroup { name, buckets });
         }
     }
@@ -838,15 +850,20 @@ pub fn sample_report(now: DateTime<Utc>) -> QuotaReport {
     }
 }
 
-/// One display row: a bucket together with its owner.
+/// One display row: a bucket together with its provider and group label.
 #[derive(Debug, Clone, PartialEq)]
 pub struct QuotaRow {
+    pub provider: String,
     pub label: String,
     pub window: QuotaWindow,
     pub view: BucketView,
 }
 
-/// Flatten a report into display rows (one per bucket).
+fn sort_buckets(buckets: &mut [QuotaBucket]) {
+    buckets.sort_by_key(|b| (b.window.sort_rank(), b.reset_at));
+}
+
+/// Flatten a report into display rows (one per bucket), ordered shortest window first within each group.
 #[must_use]
 pub fn rows(report: &QuotaReport, now: DateTime<Utc>) -> Vec<QuotaRow> {
     let mut out = Vec::new();
@@ -858,8 +875,11 @@ pub fn rows(report: &QuotaReport, now: DateTime<Utc>) -> Vec<QuotaRow> {
             } else {
                 snap.display_name.clone()
             };
-            for bucket in &group.buckets {
+            let mut buckets: Vec<&QuotaBucket> = group.buckets.iter().collect();
+            buckets.sort_by_key(|b| (b.window.sort_rank(), b.reset_at));
+            for bucket in buckets {
                 out.push(QuotaRow {
+                    provider: snap.display_name.clone(),
                     label: owner.clone(),
                     window: bucket.window,
                     view: bucket.view_at(now),
@@ -890,7 +910,9 @@ pub fn format_text(report: &QuotaReport, now: DateTime<Utc>) -> String {
             if snap.groups.len() > 1 {
                 let _ = writeln!(s, "  {}", group.name);
             }
-            for bucket in &group.buckets {
+            let mut buckets: Vec<&QuotaBucket> = group.buckets.iter().collect();
+            buckets.sort_by_key(|b| (b.window.sort_rank(), b.reset_at));
+            for bucket in buckets {
                 let v = bucket.view_at(now);
                 let reset = match (v.resets_in, v.reset_since_observed) {
                     (Some(d), _) => format!("resets in {}", format_reset_in(d)),
@@ -931,8 +953,9 @@ mod tests {
         let snap = parse_agy_usage(json, ts("2026-12-19T22:00:00Z")).unwrap();
         assert_eq!(snap.source, "antigravity");
         assert_eq!(snap.groups.len(), 2);
-        assert_eq!(snap.groups[0].buckets[0].window, QuotaWindow::Weekly);
-        assert_eq!(snap.groups[0].buckets[1].window, QuotaWindow::FiveHour);
+        // Normalized shortest window first even when the raw JSON lists weekly before 5h.
+        assert_eq!(snap.groups[0].buckets[0].window, QuotaWindow::FiveHour);
+        assert_eq!(snap.groups[0].buckets[1].window, QuotaWindow::Weekly);
         assert!((snap.groups[1].buckets[0].remaining_fraction - 0.54).abs() < 1e-9);
 
         // Trailing noise lines before the JSON line are tolerated.

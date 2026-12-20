@@ -1861,6 +1861,28 @@ fn quota_remaining_color(fraction: f64) -> Color {
     }
 }
 
+fn format_quota_row_label(row: &crate::quota::QuotaRow, label_w: usize) -> String {
+    if row.provider.eq_ignore_ascii_case(&row.label) {
+        return row.label.clone();
+    }
+    let full = format!("{} · {}", row.provider, row.label);
+    if full.chars().count() <= label_w {
+        return full;
+    }
+    let short_provider = if row.provider.eq_ignore_ascii_case("antigravity") {
+        "AGY"
+    } else {
+        row.provider.as_str()
+    };
+    let compact_group = row
+        .label
+        .replace(" and ", "/")
+        .trim_end_matches(" models")
+        .trim_end_matches(" Models")
+        .to_string();
+    format!("{short_provider} · {compact_group}")
+}
+
 fn quota_row_line(row: &crate::quota::QuotaRow, total_w: usize, label_w: usize) -> Line<'static> {
     let view = row.view;
     let color = quota_remaining_color(view.remaining_fraction);
@@ -1872,9 +1894,10 @@ fn quota_row_line(row: &crate::quota::QuotaRow, total_w: usize, label_w: usize) 
     let fixed = label_w + 1 + 4 + 1 + 1 + 4 + 1 + 6;
     let bar_w = total_w.saturating_sub(fixed);
     let filled = ((view.remaining_fraction * bar_w as f64).round() as usize).min(bar_w);
+    let display_label = format_quota_row_label(row, label_w);
     let mut spans = vec![
         Span::styled(
-            format!("{:<label_w$}", truncate_str(&row.label, label_w)),
+            format!("{:<label_w$}", truncate_str(&display_label, label_w)),
             theme::text(),
         ),
         Span::styled(format!(" {:<4}", row.window.short()), theme::text_dim()),
@@ -1993,7 +2016,11 @@ fn render_quota_rows(frame: &mut Frame, inner: Rect, app: &App) {
     let rows_budget_h = quota_rows_budget_height(&app.quota, inner.height);
     let max_rows = breakdown_visible_rows(rows.len(), rows_budget_h);
     let scroll = app.quota_scroll.min(rows.len().saturating_sub(max_rows));
-    let label_w = (total_w / 3).clamp(10, 16);
+    let label_w = if total_w >= 64 {
+        (total_w / 2).clamp(16, 36)
+    } else {
+        (total_w / 3).clamp(12, 16)
+    };
     let mut lines: Vec<Line> = rows
         .iter()
         .skip(scroll)
@@ -5818,9 +5845,39 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         assert!(body.contains("Codex"), "{body}");
-        assert!(body.contains("Gemini Models"), "{body}");
+        assert!(body.contains("AGY · Gemini"), "{body}");
+        assert!(body.contains("AGY · Claude/GPT"), "{body}");
         assert!(body.contains("48%"), "{body}");
         assert!(body.contains("5h") && body.contains("week"), "{body}");
+        // Shortest timescale (5h) precedes weekly for every group.
+        let gem_5h = body
+            .lines()
+            .position(|l| l.contains("AGY · Gemini") && l.contains("5h"))
+            .expect("gemini 5h");
+        let gem_wk = body
+            .lines()
+            .position(|l| l.contains("AGY · Gemini") && l.contains("week"))
+            .expect("gemini week");
+        assert!(gem_5h < gem_wk, "{body}");
+
+        // Wide panes show the full provider name (`Antigravity · Gemini Models`).
+        let wide_area = Rect::new(0, 0, 82, 10);
+        let mut wide_term = Terminal::new(TestBackend::new(82, 10)).unwrap();
+        wide_term
+            .draw(|f| render_quota_tile(f, wide_area, &app, false))
+            .unwrap();
+        let wide_body: String = (1..9)
+            .map(|y| row_text(wide_term.backend().buffer(), y, 82))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            wide_body.contains("Antigravity · Gemini Models"),
+            "{wide_body}"
+        );
+        assert!(
+            wide_body.contains("Antigravity · Claude and GPT"),
+            "{wide_body}"
+        );
         assert_eq!(quota_hit(area, &app, 46, 0), Some(BentoClick::RefreshQuota));
         // Quota rows are informational: clicking them never filters anything.
         assert_eq!(quota_hit(area, &app, 6, 1), None);

@@ -338,6 +338,7 @@ fn build_table_header(cols: ColumnSet, app: &App) -> Row<'static> {
 
 /// Render the main usage detail table, optionally showing a clickable `[Profile]` toggle pill
 /// (`Some(true)` = inline profile currently visible, `Some(false)` = available but hidden).
+#[allow(clippy::too_many_lines)]
 pub(crate) fn render_with_profile_tab(
     frame: &mut Frame,
     area: Rect,
@@ -349,10 +350,19 @@ pub(crate) fn render_with_profile_tab(
     let offset = usize::from(app.scroll_offset).min(data_row_count.saturating_sub(1));
     let visible_end = offset.saturating_add(body_height).min(data_row_count);
 
+    let table_focused = app.focused_pane == Some(crate::config::BentoPane::UsageTable);
+    let border_style = if table_focused {
+        Style::default()
+            .fg(theme::accent())
+            .bg(theme::bg())
+            .add_modifier(Modifier::BOLD)
+    } else {
+        theme::border()
+    };
     let mut block = Block::default()
         .borders(Borders::ALL)
         .border_type(ratatui::widgets::BorderType::Rounded)
-        .border_style(theme::border())
+        .border_style(border_style)
         .style(theme::text());
 
     block = apply_top_titles(block, area, app, profile_tab);

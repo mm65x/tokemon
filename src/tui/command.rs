@@ -1,4 +1,4 @@
-use crate::config::TuiTheme;
+use crate::config::{BentoPane, TuiTheme};
 use crate::currency;
 use crate::quota::QuotaAuthProvider;
 use crate::tui::app::Scope;
@@ -30,8 +30,80 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         name: "quota",
         aliases: &["limits"],
-        usage: ":quota [login|status|--no-browser]",
-        summary: "Open subscription quota tab or check/set up CLI login",
+        usage: ":quota [refresh|login|status|--no-browser]",
+        summary: "Focus Quota pane, refresh live limits, or manage login",
+    },
+    CommandSpec {
+        name: "focus",
+        aliases: &["pane"],
+        usage: ":focus <table|cache|breakdown|quota|pace|velocity|sessions|profile>",
+        summary: "Move focus to a specific dashboard pane (or press Tab)",
+    },
+    CommandSpec {
+        name: "layout",
+        aliases: &["panes", "arrange"],
+        usage: ":layout [edit|stack|reset]",
+        summary: "Rearrange, toggle, or stack dashboard panes freely",
+    },
+    CommandSpec {
+        name: "table",
+        aliases: &["models"],
+        usage: ":table",
+        summary: "Focus the main usage table (Models)",
+    },
+    CommandSpec {
+        name: "history",
+        aliases: &[],
+        usage: ":history",
+        summary: "Focus the usage table on the History tab",
+    },
+    CommandSpec {
+        name: "sessions",
+        aliases: &[],
+        usage: ":sessions",
+        summary: "Focus the usage table on the Sessions tab",
+    },
+    CommandSpec {
+        name: "cache",
+        aliases: &["mix"],
+        usage: ":cache",
+        summary: "Focus the Cache & Token Mix pane",
+    },
+    CommandSpec {
+        name: "breakdown",
+        aliases: &["clients", "apis"],
+        usage: ":breakdown [clients|apis]",
+        summary: "Focus the Breakdown pane (Clients or APIs)",
+    },
+    CommandSpec {
+        name: "pace",
+        aliases: &["forecast"],
+        usage: ":pace",
+        summary: "Focus the Pace & Forecast pane",
+    },
+    CommandSpec {
+        name: "velocity",
+        aliases: &["chart", "spikes"],
+        usage: ":velocity [today|14d]",
+        summary: "Focus the Velocity chart pane",
+    },
+    CommandSpec {
+        name: "heatmap",
+        aliases: &[],
+        usage: ":heatmap [full]",
+        summary: "Focus the mini Heatmap pane (or open fullscreen)",
+    },
+    CommandSpec {
+        name: "rhythm",
+        aliases: &["24x7"],
+        usage: ":rhythm",
+        summary: "Focus the 24×7 Rhythm pane",
+    },
+    CommandSpec {
+        name: "profile",
+        aliases: &[],
+        usage: ":profile [full|hide]",
+        summary: "Show and focus the inline 24×7 Activity Profile pane",
     },
     CommandSpec {
         name: "restart",
@@ -159,7 +231,22 @@ pub(crate) enum ParsedCommand {
         no_browser: bool,
     },
     QuotaStatus,
+    QuotaRefresh,
     ShowQuotaTab,
+    FocusPane(BentoPane),
+    LayoutEdit,
+    LayoutStackAll,
+    LayoutReset,
+    FocusBreakdown(Option<crate::config::BreakdownMode>),
+    FocusVelocity(Option<crate::config::VelocityMode>),
+    FocusHeatmap {
+        fullscreen: bool,
+    },
+    FocusRhythm,
+    FocusProfile {
+        fullscreen: bool,
+        hide: bool,
+    },
     Restart,
     Refresh,
     Reparse,
@@ -187,7 +274,21 @@ const VIEW_ARGS: &[&str] = &[
 const THEME_ARGS: &[&str] = &["dark", "light", "colorblind"];
 const UPDATE_ARGS: &[&str] = &["check", "apply", "dismiss", "--prerelease", "--force"];
 const LOGIN_ARGS: &[&str] = &["antigravity", "codex", "--no-browser", "status"];
-const QUOTA_ARGS: &[&str] = &["login", "status", "--no-browser"];
+const QUOTA_ARGS: &[&str] = &["refresh", "login", "status", "--no-browser"];
+const PANE_ARGS: &[&str] = &[
+    "table",
+    "cache",
+    "breakdown",
+    "quota",
+    "pace",
+    "velocity",
+    "sessions",
+    "profile",
+];
+const LAYOUT_ARGS: &[&str] = &["edit", "stack", "reset"];
+const BREAKDOWN_ARGS: &[&str] = &["clients", "apis"];
+const VELOCITY_ARGS: &[&str] = &["today", "14d"];
+const PROFILE_ARGS: &[&str] = &["full", "hide"];
 
 /// Find a command spec by canonical name or alias (case-insensitive).
 #[must_use]
@@ -221,6 +322,40 @@ pub(crate) fn parse_command(input: &str) -> Result<ParsedCommand, String> {
         }
         "login" | "auth" | "signin" => parse_login_args(&rest),
         "quota" | "limits" => parse_quota_args(&rest),
+        "focus" | "pane" => parse_focus_args(&rest),
+        "layout" | "panes" | "arrange" => parse_layout_args(&rest),
+        "table" | "models" => {
+            expect_no_args(":table", &rest, ParsedCommand::View(ViewTarget::Models))
+        }
+        "history" => expect_no_args(":history", &rest, ParsedCommand::View(ViewTarget::History)),
+        "sessions" => expect_no_args(
+            ":sessions",
+            &rest,
+            ParsedCommand::View(ViewTarget::Sessions),
+        ),
+        "cache" | "mix" => expect_no_args(
+            ":cache",
+            &rest,
+            ParsedCommand::FocusPane(BentoPane::CacheMix),
+        ),
+        "clients" => expect_no_args(
+            ":clients",
+            &rest,
+            ParsedCommand::FocusBreakdown(Some(crate::config::BreakdownMode::Clients)),
+        ),
+        "apis" => expect_no_args(
+            ":apis",
+            &rest,
+            ParsedCommand::FocusBreakdown(Some(crate::config::BreakdownMode::ApiProviders)),
+        ),
+        "breakdown" => parse_breakdown_args(&rest),
+        "pace" | "forecast" => {
+            expect_no_args(":pace", &rest, ParsedCommand::FocusPane(BentoPane::Pace))
+        }
+        "velocity" | "chart" | "spikes" => parse_velocity_args(&rest),
+        "heatmap" => parse_heatmap_args(&rest),
+        "rhythm" | "24x7" => expect_no_args(":rhythm", &rest, ParsedCommand::FocusRhythm),
+        "profile" => parse_profile_args(&rest),
         "restart" => expect_no_args(":restart", &rest, ParsedCommand::Restart),
         "refresh" | "reload" => expect_no_args(":refresh", &rest, ParsedCommand::Refresh),
         "reparse" => expect_no_args(":reparse", &rest, ParsedCommand::Reparse),
@@ -294,6 +429,13 @@ fn parse_quota_args(rest: &[&str]) -> Result<ParsedCommand, String> {
     };
     match first.to_ascii_lowercase().as_str() {
         "login" | "auth" | "signin" => parse_login_args(tail),
+        "refresh" | "reload" => {
+            if tail.is_empty() {
+                Ok(ParsedCommand::QuotaRefresh)
+            } else {
+                Err("Usage: :quota refresh".to_string())
+            }
+        }
         "status" | "--status" => {
             if tail.is_empty() {
                 Ok(ParsedCommand::QuotaStatus)
@@ -302,6 +444,96 @@ fn parse_quota_args(rest: &[&str]) -> Result<ParsedCommand, String> {
             }
         }
         _ => parse_login_args(rest),
+    }
+}
+
+fn parse_focus_args(rest: &[&str]) -> Result<ParsedCommand, String> {
+    if rest.len() != 1 {
+        return Err(
+            "Usage: :focus <table|cache|breakdown|quota|pace|velocity|sessions|profile>"
+                .to_string(),
+        );
+    }
+    rest[0]
+        .parse::<BentoPane>()
+        .map(ParsedCommand::FocusPane)
+        .map_err(str::to_string)
+}
+
+fn parse_layout_args(rest: &[&str]) -> Result<ParsedCommand, String> {
+    match rest {
+        [] | ["edit"] => Ok(ParsedCommand::LayoutEdit),
+        [arg] => match arg.to_ascii_lowercase().as_str() {
+            "edit" | "open" => Ok(ParsedCommand::LayoutEdit),
+            "stack" | "full" | "vertical" => Ok(ParsedCommand::LayoutStackAll),
+            "reset" | "default" => Ok(ParsedCommand::LayoutReset),
+            other => Err(format!(
+                "Unknown :layout argument '{other}'. Expected edit, stack, or reset"
+            )),
+        },
+        _ => Err("Usage: :layout [edit|stack|reset]".to_string()),
+    }
+}
+
+fn parse_breakdown_args(rest: &[&str]) -> Result<ParsedCommand, String> {
+    match rest {
+        [] => Ok(ParsedCommand::FocusBreakdown(None)),
+        [arg] => match arg.to_ascii_lowercase().as_str() {
+            "clients" => Ok(ParsedCommand::FocusBreakdown(Some(
+                crate::config::BreakdownMode::Clients,
+            ))),
+            "apis" | "api" | "api_providers" => Ok(ParsedCommand::FocusBreakdown(Some(
+                crate::config::BreakdownMode::ApiProviders,
+            ))),
+            _ => Err("Usage: :breakdown [clients|apis]".to_string()),
+        },
+        _ => Err("Usage: :breakdown [clients|apis]".to_string()),
+    }
+}
+
+fn parse_velocity_args(rest: &[&str]) -> Result<ParsedCommand, String> {
+    match rest {
+        [] => Ok(ParsedCommand::FocusVelocity(None)),
+        [arg] => match arg.to_ascii_lowercase().as_str() {
+            "today" => Ok(ParsedCommand::FocusVelocity(Some(
+                crate::config::VelocityMode::Today,
+            ))),
+            "14d" | "trend" | "daily" => Ok(ParsedCommand::FocusVelocity(Some(
+                crate::config::VelocityMode::Daily14d,
+            ))),
+            _ => Err("Usage: :velocity [today|14d]".to_string()),
+        },
+        _ => Err("Usage: :velocity [today|14d]".to_string()),
+    }
+}
+
+fn parse_heatmap_args(rest: &[&str]) -> Result<ParsedCommand, String> {
+    match rest {
+        [] => Ok(ParsedCommand::FocusHeatmap { fullscreen: false }),
+        [arg] if arg.eq_ignore_ascii_case("full") => {
+            Ok(ParsedCommand::FocusHeatmap { fullscreen: true })
+        }
+        _ => Err("Usage: :heatmap [full]".to_string()),
+    }
+}
+
+fn parse_profile_args(rest: &[&str]) -> Result<ParsedCommand, String> {
+    match rest {
+        [] => Ok(ParsedCommand::FocusProfile {
+            fullscreen: false,
+            hide: false,
+        }),
+        [arg] if arg.eq_ignore_ascii_case("full") => Ok(ParsedCommand::FocusProfile {
+            fullscreen: true,
+            hide: false,
+        }),
+        [arg] if arg.eq_ignore_ascii_case("hide") || arg.eq_ignore_ascii_case("off") => {
+            Ok(ParsedCommand::FocusProfile {
+                fullscreen: false,
+                hide: true,
+            })
+        }
+        _ => Err("Usage: :profile [full|hide]".to_string()),
     }
 }
 
@@ -590,6 +822,11 @@ fn arg_candidates(canonical: &str) -> &'static [&'static str] {
         "update" => UPDATE_ARGS,
         "login" => LOGIN_ARGS,
         "quota" => QUOTA_ARGS,
+        "focus" => PANE_ARGS,
+        "layout" => LAYOUT_ARGS,
+        "breakdown" => BREAKDOWN_ARGS,
+        "velocity" => VELOCITY_ARGS,
+        "profile" => PROFILE_ARGS,
         "scope" => SCOPE_ARGS,
         "view" => VIEW_ARGS,
         "theme" => THEME_ARGS,
@@ -749,5 +986,55 @@ mod tests {
         );
         assert!(parse_command("login antigravity codex").is_err());
         assert!(parse_command("login status --no-browser").is_err());
+        assert_eq!(
+            parse_command("quota refresh").unwrap(),
+            ParsedCommand::QuotaRefresh
+        );
+        assert_eq!(
+            parse_command("focus quota").unwrap(),
+            ParsedCommand::FocusPane(BentoPane::Quota)
+        );
+        assert_eq!(
+            parse_command("cache").unwrap(),
+            ParsedCommand::FocusPane(BentoPane::CacheMix)
+        );
+        assert_eq!(
+            parse_command("pace").unwrap(),
+            ParsedCommand::FocusPane(BentoPane::Pace)
+        );
+        assert_eq!(
+            parse_command("breakdown apis").unwrap(),
+            ParsedCommand::FocusBreakdown(Some(crate::config::BreakdownMode::ApiProviders))
+        );
+        assert_eq!(
+            parse_command("velocity 14d").unwrap(),
+            ParsedCommand::FocusVelocity(Some(crate::config::VelocityMode::Daily14d))
+        );
+        assert_eq!(
+            parse_command("heatmap").unwrap(),
+            ParsedCommand::FocusHeatmap { fullscreen: false }
+        );
+        assert_eq!(
+            parse_command("heatmap full").unwrap(),
+            ParsedCommand::FocusHeatmap { fullscreen: true }
+        );
+        assert_eq!(parse_command("rhythm").unwrap(), ParsedCommand::FocusRhythm);
+        assert_eq!(
+            parse_command("profile").unwrap(),
+            ParsedCommand::FocusProfile {
+                fullscreen: false,
+                hide: false,
+            }
+        );
+        assert_eq!(
+            parse_command("layout stack").unwrap(),
+            ParsedCommand::LayoutStackAll
+        );
+        assert_eq!(
+            parse_command("layout reset").unwrap(),
+            ParsedCommand::LayoutReset
+        );
+        assert_eq!(complete_input("fo"), Some("focus".to_string()));
+        assert_eq!(complete_input("focus q"), Some("focus quota".to_string()));
     }
 }

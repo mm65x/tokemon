@@ -7,8 +7,9 @@
 //! * **Codex** writes a `rate_limits` snapshot into its own session logs on
 //!   every request, so the latest snapshot can be read locally and offline.
 //! * **Antigravity** exposes its quota through its official CLI
-//!   (`agy -p "/usage" --output-format json`), which uses its own sign-in.
+//!   (`agy login --status` and `agy usage --json`), which uses its own sign-in.
 
+use std::fmt::Write as _;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -132,6 +133,113 @@ pub struct QuotaReport {
     /// Non-fatal problems (missing CLI, timeout, unparsable output).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub errors: Vec<String>,
+}
+
+impl QuotaReport {
+    /// Whether any quota snapshot or actionable provider status/error was collected.
+    #[must_use]
+    pub fn has_content(&self) -> bool {
+        !self.snapshots.is_empty() || !self.errors.is_empty()
+    }
+
+    /// Return the provider whose error message indicates interactive sign-in is required.
+    #[must_use]
+    pub fn login_needed_provider(&self) -> Option<QuotaAuthProvider> {
+        for err in &self.errors {
+            if err.contains("sign-in required") {
+                if err.starts_with("Antigravity:") {
+                    return Some(QuotaAuthProvider::Antigravity);
+                }
+                if err.starts_with("Codex:") {
+                    return Some(QuotaAuthProvider::Codex);
+                }
+            }
+        }
+        None
+    }
+}
+
+/// Supported subscription quota provider for auth inspection and CLI sign-in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuotaAuthProvider {
+    Antigravity,
+    Codex,
+}
+
+impl QuotaAuthProvider {
+    /// Canonical lowercase identifier.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Antigravity => "antigravity",
+            Self::Codex => "codex",
+        }
+    }
+
+    /// Human-readable display label.
+    #[must_use]
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::Antigravity => "Antigravity",
+            Self::Codex => "Codex",
+        }
+    }
+
+    /// Official CLI binary name used for interactive login.
+    #[must_use]
+    pub const fn cli_binary(self) -> &'static str {
+        match self {
+            Self::Antigravity => "agy",
+            Self::Codex => "codex",
+        }
+    }
+}
+
+impl std::fmt::Display for QuotaAuthProvider {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for QuotaAuthProvider {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "antigravity" | "agy" => Ok(Self::Antigravity),
+            "codex" | "openai" => Ok(Self::Codex),
+            other => Err(format!(
+                "Unknown quota provider '{other}'. Expected `antigravity` (`agy`) or `codex`"
+            )),
+        }
+    }
+}
+
+/// High-level authentication / detection state for a subscription quota source.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuotaAuthState {
+    /// Signed in via provider CLI.
+    SignedIn,
+    /// Provider CLI is installed, but interactive sign-in is required.
+    SignInRequired,
+    /// Quota is available directly from local session logs without CLI login.
+    LocalLogsActive,
+    /// Neither provider CLI nor local session quota logs were detected.
+    NotDetected,
+}
+
+/// Status of one subscription quota source's CLI and authentication state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuotaAuthStatus {
+    pub provider: QuotaAuthProvider,
+    pub display_name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cli_path: Option<String>,
+    pub state: QuotaAuthState,
+    pub supports_cli_login: bool,
+    pub detail: String,
 }
 
 /// Format a remaining duration compactly, e.g. `4h39m`, `6d23h`, `12m`.
@@ -333,31 +441,56 @@ fn find_in_path(program: &str) -> Option<PathBuf> {
 }
 
 /// Check `agy login --status` so we never trigger an interactive browser login flow.
-fn agy_is_signed_in(agy: &Path) -> bool {
+fn agy_login_status(agy: &Path) -> (bool, String) {
     let Ok(mut child) = Command::new(agy)
         .args(["login", "--status"])
         .current_dir(std::env::temp_dir())
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
         .spawn()
     else {
-        return false;
+        return (false, "failed to launch `agy login --status`".to_string());
     };
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         match child.try_wait() {
-            Ok(Some(status)) => return status.success(),
+            Ok(Some(status)) => {
+                let mut text = String::new();
+                if let Some(mut out) = child.stdout.take() {
+                    let _ = out.read_to_string(&mut text);
+                }
+                if text.trim().is_empty() {
+                    if let Some(mut err) = child.stderr.take() {
+                        let _ = err.read_to_string(&mut text);
+                    }
+                }
+                let first_line = text.lines().next().unwrap_or("").trim().to_string();
+                let detail = if first_line.is_empty() {
+                    if status.success() {
+                        "Signed in".to_string()
+                    } else {
+                        AGY_SIGN_IN_MESSAGE.to_string()
+                    }
+                } else {
+                    first_line
+                };
+                return (status.success(), detail);
+            }
             Ok(None) => {}
-            Err(_) => return false,
+            Err(e) => return (false, format!("agy wait failed: {e}")),
         }
         if Instant::now() >= deadline {
             let _ = child.kill();
             let _ = child.wait();
-            return false;
+            return (false, "`agy login --status` timed out".to_string());
         }
         std::thread::sleep(Duration::from_millis(50));
     }
+}
+
+fn agy_is_signed_in(agy: &Path) -> bool {
+    agy_login_status(agy).0
 }
 
 /// Ask the installed `agy` CLI for the current Antigravity quota.
@@ -439,11 +572,183 @@ pub fn fetch_antigravity() -> Result<QuotaSnapshot, String> {
     parse_agy_usage(&output, Utc::now())
 }
 
-const AGY_SIGN_IN_MESSAGE: &str = "sign-in required (run `agy` once to log in)";
+const AGY_SIGN_IN_MESSAGE: &str = "sign-in required (run `tokemon quota login` or `:login`)";
 
 /// Whether `agy` output is an interactive login prompt instead of usage data.
 fn needs_sign_in(output: &str) -> bool {
     output.contains("Authentication required")
+}
+
+// ── Auth Status & Interactive Login ──────────────────────────────────────
+
+/// Inspect CLI installation and authentication status for supported quota providers.
+#[must_use]
+pub fn auth_statuses() -> Vec<QuotaAuthStatus> {
+    let has_codex_logs = codex_snapshot(&codex_home_dir()).is_some();
+    let codex_cli = if is_sandboxed() {
+        None
+    } else {
+        find_in_path(QuotaAuthProvider::Codex.cli_binary())
+    };
+    let (codex_state, codex_detail) = match (has_codex_logs, codex_cli.is_some()) {
+        (true, _) => (
+            QuotaAuthState::LocalLogsActive,
+            format!(
+                "Quota active from local session logs ({})",
+                codex_home_dir().join("sessions").display()
+            ),
+        ),
+        (false, true) => (
+            QuotaAuthState::SignInRequired,
+            "No local session quota logs yet; run `tokemon quota login codex` or start a Codex session".to_string(),
+        ),
+        (false, false) => (
+            QuotaAuthState::NotDetected,
+            "No ~/.codex/sessions logs or `codex` CLI detected".to_string(),
+        ),
+    };
+    let codex_status = QuotaAuthStatus {
+        provider: QuotaAuthProvider::Codex,
+        display_name: QuotaAuthProvider::Codex.display_name().to_string(),
+        cli_path: codex_cli.as_ref().map(|p| p.display().to_string()),
+        state: codex_state,
+        supports_cli_login: codex_cli.is_some(),
+        detail: codex_detail,
+    };
+
+    let agy_cli = if is_sandboxed() {
+        None
+    } else {
+        find_in_path(QuotaAuthProvider::Antigravity.cli_binary())
+    };
+    let agy_status = if let Some(ref agy) = agy_cli {
+        let (signed_in, detail) = agy_login_status(agy);
+        QuotaAuthStatus {
+            provider: QuotaAuthProvider::Antigravity,
+            display_name: QuotaAuthProvider::Antigravity.display_name().to_string(),
+            cli_path: Some(agy.display().to_string()),
+            state: if signed_in {
+                QuotaAuthState::SignedIn
+            } else {
+                QuotaAuthState::SignInRequired
+            },
+            supports_cli_login: true,
+            detail,
+        }
+    } else {
+        QuotaAuthStatus {
+            provider: QuotaAuthProvider::Antigravity,
+            display_name: QuotaAuthProvider::Antigravity.display_name().to_string(),
+            cli_path: None,
+            state: QuotaAuthState::NotDetected,
+            supports_cli_login: false,
+            detail: "`agy` CLI not found on PATH".to_string(),
+        }
+    };
+
+    vec![codex_status, agy_status]
+}
+
+/// Format [`QuotaAuthStatus`] entries as human-readable terminal text.
+#[must_use]
+pub fn format_auth_statuses(statuses: &[QuotaAuthStatus]) -> String {
+    let mut out = String::new();
+    for s in statuses {
+        let badge = match s.state {
+            QuotaAuthState::SignedIn => "signed in",
+            QuotaAuthState::SignInRequired => "sign-in required",
+            QuotaAuthState::LocalLogsActive => "active (local logs)",
+            QuotaAuthState::NotDetected => "not detected",
+        };
+        let _ = writeln!(out, "{:<13} [{badge}]  {}", s.display_name, s.detail);
+    }
+    out
+}
+
+/// Choose which provider `tokemon quota login` should target when omitted on the CLI.
+///
+/// # Errors
+/// Returns a descriptive error when no installed subscription CLI supports interactive login.
+pub fn select_login_target(
+    statuses: &[QuotaAuthStatus],
+    explicit: Option<QuotaAuthProvider>,
+) -> Result<QuotaAuthProvider, String> {
+    if let Some(p) = explicit {
+        return Ok(p);
+    }
+    if let Some(needs_auth) = statuses
+        .iter()
+        .find(|s| s.supports_cli_login && s.state == QuotaAuthState::SignInRequired)
+    {
+        return Ok(needs_auth.provider);
+    }
+    if let Some(installed) = statuses.iter().find(|s| s.supports_cli_login) {
+        return Ok(installed.provider);
+    }
+    Err(
+        "No supported subscription CLI found on PATH (install `agy` for Antigravity; Codex quota is read automatically from ~/.codex/sessions)".to_string(),
+    )
+}
+
+/// Delegate interactive login directly to the official provider CLI (`agy login` or `codex login`),
+/// inheriting the user's terminal without intercepting or storing credentials.
+///
+/// # Errors
+/// Returns an error when sandboxed, when the provider CLI is not installed, or when login fails.
+pub fn run_login(explicit: Option<QuotaAuthProvider>, no_browser: bool) -> anyhow::Result<()> {
+    if is_sandboxed() {
+        anyhow::bail!("`tokemon quota login` is disabled when TOKEMON_HOME sandbox is active");
+    }
+    let statuses = auth_statuses();
+    let target = select_login_target(&statuses, explicit).map_err(anyhow::Error::msg)?;
+    match target {
+        QuotaAuthProvider::Antigravity => {
+            let agy = find_in_path("agy")
+                .ok_or_else(|| anyhow::anyhow!("`agy` CLI not found on PATH"))?;
+            let mut args = vec!["login"];
+            if no_browser {
+                args.push("--no-browser");
+            }
+            println!("Launching `agy {}`...", args.join(" "));
+            let status = Command::new(agy)
+                .args(&args)
+                .stdin(Stdio::inherit())
+                .stdout(Stdio::inherit())
+                .stderr(Stdio::inherit())
+                .status()?;
+            if !status.success() {
+                anyhow::bail!("`agy login` exited with {status}");
+            }
+            println!("Antigravity sign-in complete.");
+            Ok(())
+        }
+        QuotaAuthProvider::Codex => {
+            if let Some(codex) = find_in_path("codex") {
+                println!("Launching `codex login`...");
+                let status = Command::new(codex)
+                    .arg("login")
+                    .stdin(Stdio::inherit())
+                    .stdout(Stdio::inherit())
+                    .stderr(Stdio::inherit())
+                    .status()?;
+                if !status.success() {
+                    anyhow::bail!("`codex login` exited with {status}");
+                }
+                println!("Codex sign-in complete.");
+                Ok(())
+            } else if codex_snapshot(&codex_home_dir()).is_some() {
+                println!(
+                    "Codex quota is already active from local session logs ({}); no separate CLI login is needed.",
+                    codex_home_dir().join("sessions").display()
+                );
+                Ok(())
+            } else {
+                anyhow::bail!(
+                    "`codex` CLI not found on PATH and no ~/.codex/sessions logs detected"
+                );
+            }
+        }
+    }
 }
 
 // ── Collection ───────────────────────────────────────────────────────────
@@ -567,8 +872,6 @@ pub fn rows(report: &QuotaReport, now: DateTime<Utc>) -> Vec<QuotaRow> {
 /// Render a human-readable text report.
 #[must_use]
 pub fn format_text(report: &QuotaReport, now: DateTime<Utc>) -> String {
-    use std::fmt::Write as _;
-
     if report.snapshots.is_empty() {
         let mut s = String::from(
             "No subscription quota detected.\n\
@@ -726,5 +1029,75 @@ mod tests {
         assert!(text.contains("48% left"));
         assert!(format_text(&QuotaReport::default(), now).contains("No subscription quota"));
         assert_eq!(rows(&report, now).len(), 6);
+    }
+
+    #[test]
+    fn auth_provider_parsing_status_formatting_and_login_target_selection() {
+        assert_eq!(
+            "antigravity".parse::<QuotaAuthProvider>(),
+            Ok(QuotaAuthProvider::Antigravity)
+        );
+        assert_eq!(
+            "AGY".parse::<QuotaAuthProvider>(),
+            Ok(QuotaAuthProvider::Antigravity)
+        );
+        assert_eq!(
+            "codex".parse::<QuotaAuthProvider>(),
+            Ok(QuotaAuthProvider::Codex)
+        );
+        assert_eq!(
+            "openai".parse::<QuotaAuthProvider>(),
+            Ok(QuotaAuthProvider::Codex)
+        );
+        assert!("unknown".parse::<QuotaAuthProvider>().is_err());
+
+        let empty = QuotaReport::default();
+        assert!(!empty.has_content());
+        assert_eq!(empty.login_needed_provider(), None);
+
+        let err_only = QuotaReport {
+            snapshots: Vec::new(),
+            errors: vec![format!("Antigravity: {AGY_SIGN_IN_MESSAGE}")],
+        };
+        assert!(err_only.has_content());
+        assert_eq!(
+            err_only.login_needed_provider(),
+            Some(QuotaAuthProvider::Antigravity)
+        );
+
+        let statuses = vec![
+            QuotaAuthStatus {
+                provider: QuotaAuthProvider::Codex,
+                display_name: "Codex".to_string(),
+                cli_path: None,
+                state: QuotaAuthState::LocalLogsActive,
+                supports_cli_login: false,
+                detail: "Quota active from local session logs".to_string(),
+            },
+            QuotaAuthStatus {
+                provider: QuotaAuthProvider::Antigravity,
+                display_name: "Antigravity".to_string(),
+                cli_path: Some("/usr/local/bin/agy".to_string()),
+                state: QuotaAuthState::SignInRequired,
+                supports_cli_login: true,
+                detail: AGY_SIGN_IN_MESSAGE.to_string(),
+            },
+        ];
+        assert_eq!(
+            select_login_target(&statuses, None),
+            Ok(QuotaAuthProvider::Antigravity)
+        );
+        assert_eq!(
+            select_login_target(&statuses, Some(QuotaAuthProvider::Codex)),
+            Ok(QuotaAuthProvider::Codex)
+        );
+        let rendered = format_auth_statuses(&statuses);
+        assert!(rendered.contains("Codex"));
+        assert!(rendered.contains("[active (local logs)]"));
+        assert!(rendered.contains("Antigravity"));
+        assert!(rendered.contains("[sign-in required]"));
+
+        let none_installed = vec![statuses[0].clone()];
+        assert!(select_login_target(&none_installed, None).is_err());
     }
 }

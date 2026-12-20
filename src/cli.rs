@@ -206,8 +206,12 @@ pub enum Commands {
     },
     /// Show budget progress against configured limits
     Budget,
-    /// Show remaining subscription quota (5-hour and weekly limits) for detected tools
-    Quota,
+    /// Show remaining subscription quota (5-hour and weekly limits) or sign in to quota CLIs
+    Quota {
+        /// Optional quota subcommand (`login` or `status`)
+        #[command(subcommand)]
+        command: Option<QuotaCommands>,
+    },
     /// List auto-detected providers on this machine
     Discover,
     /// Run diagnostic checks on provider paths, pricing catalog, retention, and totals
@@ -347,6 +351,25 @@ pub enum Commands {
     Estimate(EstimateArgs),
     /// Reconcile local tracked usage against a provider billing/usage CSV export
     Reconcile(ReconcileArgs),
+}
+
+/// Subcommands under `tokemon quota`.
+#[derive(Subcommand, Debug, Clone, PartialEq, Eq)]
+pub enum QuotaCommands {
+    /// Sign in to a subscription provider CLI (e.g. Antigravity `agy login`)
+    Login {
+        /// Provider to sign in to (`antigravity` / `agy`, or `codex`); auto-selects when omitted
+        #[arg(value_name = "PROVIDER")]
+        provider: Option<String>,
+        /// Print the sign-in URL and paste the authorization code instead of opening a browser
+        #[arg(long)]
+        no_browser: bool,
+        /// Only inspect current CLI sign-in status without launching an interactive login
+        #[arg(long)]
+        status: bool,
+    },
+    /// Inspect CLI installation and authentication status for quota providers
+    Status,
 }
 
 /// Output format for `tokemon tail`.
@@ -951,5 +974,40 @@ mod tests {
             _ => panic!("expected reconcile command"),
         }
         assert!(Cli::try_parse_from(["tokemon", "reconcile", "a.csv", "--file", "b.csv"]).is_err());
+    }
+
+    #[test]
+    fn cli_parses_quota_and_login_subcommands() {
+        let plain = Cli::try_parse_from(["tokemon", "quota"]).expect("parse quota");
+        assert!(matches!(plain.command, Commands::Quota { command: None }));
+
+        let status = Cli::try_parse_from(["tokemon", "--json", "quota", "status"])
+            .expect("parse quota status");
+        assert!(status.json);
+        assert!(matches!(
+            status.command,
+            Commands::Quota {
+                command: Some(QuotaCommands::Status)
+            }
+        ));
+
+        let login =
+            Cli::try_parse_from(["tokemon", "quota", "login", "antigravity", "--no-browser"])
+                .expect("parse quota login");
+        match login.command {
+            Commands::Quota {
+                command:
+                    Some(QuotaCommands::Login {
+                        provider,
+                        no_browser,
+                        status,
+                    }),
+            } => {
+                assert_eq!(provider.as_deref(), Some("antigravity"));
+                assert!(no_browser);
+                assert!(!status);
+            }
+            _ => panic!("expected quota login command"),
+        }
     }
 }

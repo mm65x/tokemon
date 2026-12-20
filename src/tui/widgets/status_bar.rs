@@ -551,20 +551,27 @@ fn render_command_bar(frame: &mut Frame, area: Rect, app: &App) {
     }
 
     let trimmed = app.command_text.trim();
-    let dynamic_desc: String =
-        if matches!(trimmed.to_ascii_lowercase().as_str(), "update" | "upgrade") {
-            match app.available_update.as_ref().filter(|u| u.update_available) {
-                Some(info) => format!(
-                    "Enter to update v{} → v{} ({}) · or check / dismiss · Esc cancel",
-                    info.current_version,
-                    info.latest_version,
-                    info.install_method.as_str()
-                ),
-                None => base_desc.to_string(),
-            }
-        } else {
-            base_desc.to_string()
-        };
+    let lower_trimmed = trimmed.to_ascii_lowercase();
+    let dynamic_desc: String = if matches!(lower_trimmed.as_str(), "update" | "upgrade") {
+        match app.available_update.as_ref().filter(|u| u.update_available) {
+            Some(info) => format!(
+                "Enter to update v{} → v{} ({}) · or check / dismiss · Esc cancel",
+                info.current_version,
+                info.latest_version,
+                info.install_method.as_str()
+            ),
+            None => base_desc.to_string(),
+        }
+    } else if lower_trimmed == "login"
+        || lower_trimmed.starts_with("login ")
+        || lower_trimmed == "quota login"
+        || lower_trimmed.starts_with("quota login ")
+    {
+        "Enter to sign in via provider CLI (add --no-browser to paste code) · Esc cancel"
+            .to_string()
+    } else {
+        base_desc.to_string()
+    };
 
     let prefix_hint = "  — ";
     let prefix_w = Span::raw(prefix_hint).width();

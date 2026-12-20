@@ -76,7 +76,7 @@ const HELP_BINDINGS: &[(&str, &str)] = &[
     ("1 / 2 / 3", "Cycle bento tile views"),
     ("z", "Toggle multi-tile bento / zen mode"),
     ("h/j/k/l", "Move cursor in heatmap (or click)"),
-    ("/ / :", "Filter or :cmd (:update, :theme)"),
+    ("/ / :", "Filter or :cmd (:update, :login, :theme)"),
     ("j/k / ↑/↓", "Move selection / scroll table"),
     ("P / x", "Cycle theme / export view to JSON"),
     ("Mouse", "Click cards/tabs/tiles/bars, scroll"),

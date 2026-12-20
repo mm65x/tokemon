@@ -93,6 +93,7 @@ pub(crate) enum BentoClick {
     ToggleClientSolo(String),
     ToggleApiFilter(String),
     ClearBreakdownFilter,
+    OpenQuotaLogin(Option<crate::quota::QuotaAuthProvider>),
     SortTable(SortColumn),
     SetVelocityMode(VelocityMode),
     SetBottomRightMode(BottomRightMode),
@@ -1557,7 +1558,7 @@ fn breakdown_header_builder(app: &App, tile_width: u16) -> LineBuilder<Breakdown
         default_hover_style(apis_style),
         BreakdownHeaderAction::Mode(BreakdownMode::ApiProviders),
     );
-    if !app.quota.snapshots.is_empty() || app.breakdown_mode == BreakdownMode::Quota {
+    if app.quota.has_content() || app.breakdown_mode == BreakdownMode::Quota {
         let quota_style = if app.breakdown_mode == BreakdownMode::Quota {
             active_tab
         } else {
@@ -1903,28 +1904,98 @@ fn quota_row_line(row: &crate::quota::QuotaRow, total_w: usize, label_w: usize) 
     Line::from(spans)
 }
 
+/// Height budget for quota rows after reserving 1 line for a status/login error row.
+#[must_use]
+pub(crate) fn quota_rows_budget_height(
+    report: &crate::quota::QuotaReport,
+    inner_height: u16,
+) -> u16 {
+    if report.errors.is_empty() || inner_height < 2 {
+        inner_height
+    } else {
+        inner_height - 1
+    }
+}
+
+/// Relative row index inside `inner` of the clickable quota sign-in prompt, if rendered.
+fn quota_login_rel_row(
+    app: &App,
+    inner_height: u16,
+) -> Option<(usize, crate::quota::QuotaAuthProvider)> {
+    if app.breakdown_mode != BreakdownMode::Quota || inner_height < 2 {
+        return None;
+    }
+    let provider = app.quota.login_needed_provider()?;
+    let row_count = crate::quota::rows(&app.quota, chrono::Utc::now()).len();
+    let rel_row = row_count.max(1).min(usize::from(inner_height - 1));
+    Some((rel_row, provider))
+}
+
+fn format_quota_error_line(
+    err: &str,
+    login_provider: Option<crate::quota::QuotaAuthProvider>,
+    hovered: bool,
+    total_w: usize,
+) -> Line<'static> {
+    let text = if let Some(p) = login_provider {
+        let full = format!("! {}: sign-in required (click or :login)", p.display_name());
+        if full.chars().count() <= total_w {
+            full
+        } else {
+            format!("! {}: sign in (:login)", p.display_name())
+        }
+    } else if err.starts_with('!') {
+        err.to_string()
+    } else {
+        format!("! {err}")
+    };
+    let clipped = truncate_str(&text, total_w);
+    let padded = format!("{clipped:<total_w$}");
+    let style = if hovered {
+        Style::default()
+            .fg(theme::fg_bright())
+            .bg(theme::surface_hover())
+            .add_modifier(Modifier::BOLD)
+    } else if login_provider.is_some() {
+        Style::default()
+            .fg(theme::yellow())
+            .bg(theme::bg())
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(theme::yellow()).bg(theme::bg())
+    };
+    Line::from(Span::styled(padded, style))
+}
+
 /// Render the subscription quota rows (percent of each limit window left).
 fn render_quota_rows(frame: &mut Frame, inner: Rect, app: &App) {
     let rows = crate::quota::rows(&app.quota, chrono::Utc::now());
+    let total_w = usize::from(inner.width);
+    let login_provider = app.quota.login_needed_provider();
+    let login_hovered = matches!(app.hovered, Some(HoverTarget::BreakdownLogin));
     if rows.is_empty() {
         let mut lines = vec![Line::from(Span::styled(
             "No subscription quota detected",
             theme::text_dim(),
         ))];
-        if let Some(err) = app.quota.errors.first() {
-            lines.push(Line::from(Span::styled(
-                truncate_str(err, usize::from(inner.width)),
-                theme::text_dim(),
-            )));
+        if inner.height >= 2 {
+            if let Some(err) = app.quota.errors.first() {
+                lines.push(format_quota_error_line(
+                    err,
+                    login_provider,
+                    login_hovered,
+                    total_w,
+                ));
+            }
         }
         frame.render_widget(Paragraph::new(lines), inner);
         return;
     }
-    let max_rows = breakdown_visible_rows(rows.len(), inner.height);
+    let rows_budget_h = quota_rows_budget_height(&app.quota, inner.height);
+    let max_rows = breakdown_visible_rows(rows.len(), rows_budget_h);
     let scroll = app
         .breakdown_scroll
         .min(rows.len().saturating_sub(max_rows));
-    let total_w = usize::from(inner.width);
     let label_w = (total_w / 3).clamp(10, 16);
     let mut lines: Vec<Line> = rows
         .iter()
@@ -1932,15 +2003,20 @@ fn render_quota_rows(frame: &mut Frame, inner: Rect, app: &App) {
         .take(max_rows)
         .map(|row| quota_row_line(row, total_w, label_w))
         .collect();
-    if let Some(overflow_line) = overflow_scroll_hint(rows.len(), max_rows, scroll) {
-        lines.push(overflow_line);
-    } else if lines.len() < usize::from(inner.height) {
+    if lines.len() < usize::from(rows_budget_h) {
+        if let Some(overflow_line) = overflow_scroll_hint(rows.len(), max_rows, scroll) {
+            lines.push(overflow_line);
+        }
+    }
+    if lines.len() < usize::from(inner.height) {
         // Surface partial failures (for example an expired Antigravity sign-in).
         if let Some(err) = app.quota.errors.first() {
-            lines.push(Line::from(Span::styled(
-                truncate_str(&format!("! {err}"), total_w),
-                Style::default().fg(theme::yellow()).bg(theme::bg()),
-            )));
+            lines.push(format_quota_error_line(
+                err,
+                login_provider,
+                login_hovered,
+                total_w,
+            ));
         }
     }
     frame.render_widget(Paragraph::new(lines), inner);
@@ -1972,9 +2048,14 @@ pub(crate) fn breakdown_hit(area: Rect, app: &App, col: u16, row: u16) -> Option
     }
     let inner = Block::default().borders(Borders::ALL).inner(area);
     if rect_contains(inner, col, row) && inner.height > 0 && inner.width >= 18 {
+        let rel_row = usize::from(row - inner.y);
+        if let Some((login_row, provider)) = quota_login_rel_row(app, inner.height) {
+            if rel_row == login_row {
+                return Some(BentoClick::OpenQuotaLogin(Some(provider)));
+            }
+        }
         let items = active_breakdown_items(app);
         let max_rows = breakdown_visible_rows(items.len(), inner.height);
-        let rel_row = usize::from(row - inner.y);
         if rel_row >= max_rows {
             return None;
         }
@@ -2022,9 +2103,14 @@ pub(crate) fn breakdown_hover(area: Rect, app: &App, col: u16, row: u16) -> Opti
     }
     let inner = Block::default().borders(Borders::ALL).inner(area);
     if rect_contains(inner, col, row) && inner.height > 0 && inner.width >= 18 {
+        let rel_row = usize::from(row - inner.y);
+        if let Some((login_row, _)) = quota_login_rel_row(app, inner.height) {
+            if rel_row == login_row {
+                return Some(HoverTarget::BreakdownLogin);
+            }
+        }
         let items = active_breakdown_items(app);
         let max_rows = breakdown_visible_rows(items.len(), inner.height);
-        let rel_row = usize::from(row - inner.y);
         if rel_row < max_rows {
             let scroll = app
                 .breakdown_scroll
@@ -5661,6 +5747,32 @@ mod tests {
             .draw(|f| render_breakdown(f, area, &bare, false))
             .unwrap();
         assert!(row_text(terminal.backend().buffer(), 1, 50).contains("No subscription quota"));
+
+        // A signed-out CLI (errors without snapshots) still exposes the Quota tab and a clickable login row.
+        let mut signed_out = App::new_sample(&Config::default(), Scope::Month);
+        signed_out.quota = crate::quota::QuotaReport {
+            snapshots: Vec::new(),
+            errors: vec![
+                "Antigravity: sign-in required (run `tokemon quota login` or `:login`)".to_string(),
+            ],
+        };
+        press1(&mut signed_out);
+        press1(&mut signed_out);
+        assert_eq!(signed_out.breakdown_mode, BreakdownMode::Quota);
+        terminal
+            .draw(|f| render_breakdown(f, area, &signed_out, false))
+            .unwrap();
+        assert!(row_text(terminal.backend().buffer(), 2, 50).contains(":login"));
+        assert_eq!(
+            breakdown_hover(area, &signed_out, 6, 2),
+            Some(HoverTarget::BreakdownLogin)
+        );
+        assert_eq!(
+            breakdown_hit(area, &signed_out, 6, 2),
+            Some(BentoClick::OpenQuotaLogin(Some(
+                crate::quota::QuotaAuthProvider::Antigravity
+            )))
+        );
 
         assert_eq!("quota".parse::<BreakdownMode>(), Ok(BreakdownMode::Quota));
         assert_eq!(BreakdownMode::Quota.to_string(), "quota");

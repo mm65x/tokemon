@@ -33,6 +33,7 @@ mod mcp;
 mod pacemaker;
 mod paths;
 mod pipeline;
+mod quota;
 mod reconcile;
 mod render;
 mod rollup;
@@ -47,7 +48,7 @@ mod update;
 use cache::Cache;
 use cli::{
     Cli, CliOutputFormat, Commands, ConfigCommands, EstimateArgs, Frequency, McpCommands,
-    OutputFormat, ReconcileArgs, SourceCommands,
+    OutputFormat, QuotaCommands, ReconcileArgs, SourceCommands,
 };
 use config::{Config, TimezoneMode};
 use pipeline::load_and_price;
@@ -110,6 +111,7 @@ fn main() -> anyhow::Result<()> {
             Ok(())
         }
         Commands::Budget => cmd_budget(&cli, &config),
+        Commands::Quota { command } => cmd_quota(&cli, &config, command.as_ref()),
         Commands::Sessions { top } => cmd_sessions(&cli, &config, *top),
         Commands::Prune { before } => cmd_prune(*before),
         Commands::Export { output } => cmd_export(&cli, &config, output.as_deref()),
@@ -230,6 +232,65 @@ fn cmd_doctor(cli: &Cli, config: &Config) -> anyhow::Result<()> {
         println!("{}", doctor::format_doctor_text(&report));
     }
     Ok(())
+}
+
+fn cmd_quota(cli: &Cli, config: &Config, command: Option<&QuotaCommands>) -> anyhow::Result<()> {
+    match command {
+        None => {
+            let report = quota::collect(quota::CollectOptions {
+                include_antigravity: !(cli.offline || config.offline),
+            });
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                print!("{}", quota::format_text(&report, Utc::now()));
+            }
+            Ok(())
+        }
+        Some(
+            QuotaCommands::Status
+            | QuotaCommands::Login {
+                status: true,
+                provider: None,
+                ..
+            },
+        ) => {
+            let statuses = quota::auth_statuses();
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&statuses)?);
+            } else {
+                print!("{}", quota::format_auth_statuses(&statuses));
+            }
+            Ok(())
+        }
+        Some(QuotaCommands::Login {
+            provider,
+            no_browser,
+            status,
+        }) => {
+            let target = provider
+                .as_deref()
+                .map(str::parse::<quota::QuotaAuthProvider>)
+                .transpose()
+                .map_err(anyhow::Error::msg)?;
+            if *status {
+                let statuses: Vec<_> = quota::auth_statuses()
+                    .into_iter()
+                    .filter(|s| target.is_none_or(|t| s.provider == t))
+                    .collect();
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&statuses)?);
+                } else {
+                    print!("{}", quota::format_auth_statuses(&statuses));
+                }
+                return Ok(());
+            }
+            if cli.offline || config.offline {
+                anyhow::bail!("Cannot run `tokemon quota login` while --offline is enabled");
+            }
+            quota::run_login(target, *no_browser)
+        }
+    }
 }
 
 fn cmd_init() -> anyhow::Result<()> {

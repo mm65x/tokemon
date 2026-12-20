@@ -137,7 +137,8 @@ impl State {
             Event::Tick
             | Event::DataChanged
             | Event::Warning(_)
-            | Event::UpdateCheckFinished { .. } => {}
+            | Event::UpdateCheckFinished { .. }
+            | Event::QuotaUpdated(_) => {}
         }
     }
 

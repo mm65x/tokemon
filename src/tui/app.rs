@@ -326,6 +326,7 @@ pub(crate) enum HoverTarget {
     BreakdownTab(BreakdownMode),
     BreakdownClear,
     BreakdownRow(usize),
+    BreakdownLogin,
     PaceBudget,
     PaceSessions,
     PaceStreak,
@@ -658,6 +659,8 @@ pub struct App {
     pub bottom_right_mode: BottomRightMode,
     /// Precomputed multi-tile analytics backing the adaptive Bento dashboard.
     pub bento: BentoData,
+    /// Latest subscription quota (5-hour / weekly limits) for detected tools.
+    pub(crate) quota: crate::quota::QuotaReport,
     /// Last unfiltered table data-row count, kept stable during active filtering so
     /// reflowed tiles below the table never jump out from under the cursor.
     unfiltered_table_rows: usize,
@@ -847,6 +850,7 @@ impl App {
             velocity_mode: config.bento.velocity,
             bottom_right_mode: config.bento.bottom_right,
             bento: BentoData::default(),
+            quota: crate::quota::QuotaReport::default(),
             unfiltered_table_rows: 0,
             show_settings: false,
             config_only: false,
@@ -942,6 +946,7 @@ impl App {
         );
         let mut app = Self::empty_state(config, initial_scope, true);
         app.sample_anchor = Some(anchor);
+        app.quota = crate::quota::sample_report(anchor);
         app.rebuild_sample_records();
         app.recompute_cards();
         app.recompute_detail();
@@ -1075,6 +1080,14 @@ impl App {
             }
             Event::UpdateCheckFinished { result, explicit } => {
                 self.handle_update_check_finished(result, *explicit)
+            }
+            Event::QuotaUpdated(report) => {
+                if self.sample_mode || self.quota == *report {
+                    return false;
+                }
+                self.quota = report.clone();
+                self.dirty = true;
+                true
             }
             Event::Resize(_, _) => {
                 self.hovered = None;
@@ -1255,11 +1268,18 @@ impl App {
                 let total = match self.breakdown_mode {
                     BreakdownMode::Clients => self.bento.clients.len(),
                     BreakdownMode::ApiProviders => self.bento.api_providers.len(),
+                    BreakdownMode::Quota => {
+                        crate::quota::rows(&self.quota, chrono::Utc::now()).len()
+                    }
                 };
-                let max_rows = super::widgets::bento::breakdown_visible_rows(
-                    total,
-                    rect.height.saturating_sub(2),
-                );
+                let inner_h = rect.height.saturating_sub(2);
+                let budget_h = match self.breakdown_mode {
+                    BreakdownMode::Quota => {
+                        super::widgets::bento::quota_rows_budget_height(&self.quota, inner_h)
+                    }
+                    BreakdownMode::Clients | BreakdownMode::ApiProviders => inner_h,
+                };
+                let max_rows = super::widgets::bento::breakdown_visible_rows(total, budget_h);
                 let max_scroll = total.saturating_sub(max_rows);
                 let next = if up {
                     self.breakdown_scroll.saturating_sub(1)
@@ -2606,14 +2626,17 @@ impl App {
     }
 
     fn cycle_breakdown_mode(&mut self) -> bool {
+        let has_quota = self.quota.has_content();
         self.breakdown_mode = match self.breakdown_mode {
             BreakdownMode::Clients => BreakdownMode::ApiProviders,
-            BreakdownMode::ApiProviders => BreakdownMode::Clients,
+            BreakdownMode::ApiProviders if has_quota => BreakdownMode::Quota,
+            BreakdownMode::ApiProviders | BreakdownMode::Quota => BreakdownMode::Clients,
         };
         if self.persist_bento_prefs() {
             self.set_notice(match self.breakdown_mode {
                 BreakdownMode::Clients => "Tile [1]: Clients breakdown".to_string(),
                 BreakdownMode::ApiProviders => "Tile [1]: APIs breakdown".to_string(),
+                BreakdownMode::Quota => "Tile [1]: Subscription quota".to_string(),
             });
         }
         true
@@ -2769,6 +2792,7 @@ impl App {
                     true
                 }
             }
+            BreakdownMode::Quota => false,
             BreakdownMode::ApiProviders => {
                 if self.api_filter.take().is_some() {
                     self.selected_row = None;
@@ -2798,6 +2822,13 @@ impl App {
             BentoClick::ToggleClientSolo(provider_id) => self.toggle_client_solo(&provider_id),
             BentoClick::ToggleApiFilter(api_name) => self.apply_api_filter(&api_name),
             BentoClick::ClearBreakdownFilter => self.clear_breakdown_filter(),
+            BentoClick::OpenQuotaLogin(provider) => {
+                let prefill = match provider {
+                    Some(p) => format!("login {p}"),
+                    None => "login".to_string(),
+                };
+                self.open_command_bar(Some(&prefill))
+            }
             BentoClick::SortTable(col) => self.sort_by_column(col),
             BentoClick::OpenBudgetSettings => {
                 let target = self.active_budget_field();
@@ -4429,6 +4460,42 @@ impl App {
             ParsedCommand::UpdateDismiss => {
                 self.update_dismissed = true;
                 self.set_notice("Update badge dismissed for this session".to_string());
+                true
+            }
+            ParsedCommand::QuotaLogin {
+                provider,
+                no_browser,
+            } => {
+                if self.config.offline {
+                    self.set_warning(
+                        "Offline mode is enabled; disable `offline` to run :login".to_string(),
+                    );
+                    return true;
+                }
+                let mut args = vec!["quota".to_string(), "login".to_string()];
+                if let Some(p) = provider {
+                    args.push(p.as_str().to_string());
+                }
+                if no_browser {
+                    args.push("--no-browser".to_string());
+                }
+                self.pending_external_action = Some(ExternalAction::RunCliSubcommand(args));
+                true
+            }
+            ParsedCommand::QuotaStatus => {
+                self.pending_external_action = Some(ExternalAction::RunCliSubcommand(vec![
+                    "quota".to_string(),
+                    "status".to_string(),
+                ]));
+                true
+            }
+            ParsedCommand::ShowQuotaTab => {
+                self.fullscreen = FullscreenView::None;
+                self.bento_enabled = true;
+                self.breakdown_mode = BreakdownMode::Quota;
+                self.breakdown_scroll = 0;
+                let _ = self.persist_bento_prefs();
+                self.set_notice("Tile [1]: Subscription quota".to_string());
                 true
             }
             ParsedCommand::Restart => {
@@ -9065,6 +9132,34 @@ mod tests {
             app.take_pending_external_action(),
             Some(ExternalAction::RunCliSubcommand(ref a)) if a.first().map(String::as_str) == Some("doctor")
         ));
+        app.execute_command(ParsedCommand::ShowQuotaTab);
+        assert_eq!(app.breakdown_mode, BreakdownMode::Quota);
+        app.execute_command(ParsedCommand::QuotaLogin {
+            provider: Some(crate::quota::QuotaAuthProvider::Antigravity),
+            no_browser: true,
+        });
+        assert!(matches!(
+            app.take_pending_external_action(),
+            Some(ExternalAction::RunCliSubcommand(ref a))
+                if a == &vec![
+                    "quota".to_string(),
+                    "login".to_string(),
+                    "antigravity".to_string(),
+                    "--no-browser".to_string()
+                ]
+        ));
+        app.execute_command(ParsedCommand::QuotaStatus);
+        assert!(matches!(
+            app.take_pending_external_action(),
+            Some(ExternalAction::RunCliSubcommand(ref a))
+                if a == &vec!["quota".to_string(), "status".to_string()]
+        ));
+        app.handle_bento_click(BentoClick::OpenQuotaLogin(Some(
+            crate::quota::QuotaAuthProvider::Antigravity,
+        )));
+        assert!(app.command_active);
+        assert_eq!(app.command_text, "login antigravity");
+        assert!(app.handle_key_in(KeyEvent::from(KeyCode::Esc), area));
         app.execute_command(ParsedCommand::Restart);
         assert!(matches!(
             app.take_pending_external_action(),

@@ -129,6 +129,11 @@ async fn run_async(
         spawn_update_check(events.sender(), false, false);
     }
 
+    // Poll subscription quota (Codex logs are local; Antigravity needs network).
+    if !sample && !config_only {
+        spawn_quota_poll(events.sender(), !(offline || config.offline));
+    }
+
     // Render initial state immediately before waiting on events.
     terminal.draw(|frame| {
         let area = frame.area();
@@ -282,14 +287,47 @@ fn handle_external_action(
             *terminal_area = Rect::from(terminal.size()?);
             app.terminal_area = *terminal_area;
             app.sync_table_viewport(*terminal_area);
+            let is_quota_cmd = args.first().map(String::as_str) == Some("quota");
             match res {
-                Ok(sub) => app.mark_cli_subcommand_finished(&sub),
+                Ok(sub) => {
+                    app.mark_cli_subcommand_finished(&sub);
+                    if is_quota_cmd && !app.sample_mode {
+                        spawn_quota_refresh_once(events.sender(), !app.config.offline);
+                    }
+                }
                 Err(err) => app.handle_update_failed(&err.to_string()),
             }
             events.start();
             Ok(false)
         }
     }
+}
+
+/// How often subscription quota is refreshed while the dashboard is open.
+const QUOTA_POLL_INTERVAL: Duration = Duration::from_secs(120);
+
+fn spawn_quota_poll(tx: tokio::sync::mpsc::UnboundedSender<Event>, include_antigravity: bool) {
+    std::thread::spawn(move || loop {
+        let report = crate::quota::collect(crate::quota::CollectOptions {
+            include_antigravity,
+        });
+        if tx.send(Event::QuotaUpdated(report)).is_err() {
+            break;
+        }
+        std::thread::sleep(QUOTA_POLL_INTERVAL);
+    });
+}
+
+fn spawn_quota_refresh_once(
+    tx: tokio::sync::mpsc::UnboundedSender<Event>,
+    include_antigravity: bool,
+) {
+    std::thread::spawn(move || {
+        let report = crate::quota::collect(crate::quota::CollectOptions {
+            include_antigravity,
+        });
+        let _ = tx.send(Event::QuotaUpdated(report));
+    });
 }
 
 fn spawn_update_check(
@@ -340,9 +378,15 @@ fn run_suspended_update(opts: &crate::update::UpdateOptions) -> SuspendedUpdateA
 
 fn run_suspended_cli_subcommand(args: &[String]) -> anyhow::Result<String> {
     let exe = std::env::current_exe()?;
-    let label = match args.first() {
-        Some(first) => first.clone(),
-        None => "command".to_string(),
+    let label_parts: Vec<&str> = args
+        .iter()
+        .map(String::as_str)
+        .take_while(|a| !a.starts_with('-'))
+        .collect();
+    let label = if label_parts.is_empty() {
+        "command".to_string()
+    } else {
+        label_parts.join(" ")
     };
     let status = std::process::Command::new(&exe)
         .args(args)

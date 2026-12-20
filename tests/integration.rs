@@ -3173,3 +3173,29 @@ date,product,sku,quantity,unit_type,applied_cost_per_quantity,gross_amount,disco
         );
     }
 }
+
+#[test]
+fn test_cli_quota_status_and_login_guards_in_sandbox() {
+    let sandbox = tempfile::tempdir().expect("create sandbox");
+    let home = sandbox.path();
+
+    let status_txt = run_in_sandbox(home, &["quota", "status"]);
+    assert!(status_txt.status.success());
+    let txt = String::from_utf8_lossy(&status_txt.stdout);
+    assert!(
+        txt.contains("Codex") && txt.contains("Antigravity"),
+        "{txt}"
+    );
+
+    let status_json = run_in_sandbox(home, &["--json", "quota", "status"]);
+    assert!(status_json.status.success());
+    let parsed: serde_json::Value =
+        serde_json::from_slice(&status_json.stdout).expect("parse quota status json");
+    assert_eq!(parsed.as_array().map(Vec::len), Some(2));
+
+    // Login refuses cleanly when offline or inside TOKEMON_HOME sandbox.
+    let offline_login = run_in_sandbox(home, &["--offline", "quota", "login"]);
+    assert!(!offline_login.status.success());
+    let sandbox_login = run_in_sandbox(home, &["quota", "login"]);
+    assert!(!sandbox_login.status.success());
+}

@@ -235,7 +235,7 @@ pub fn codex_snapshot(codex_home: &Path) -> Option<QuotaSnapshot> {
                 Some((modified, p))
             })
             .collect();
-    files.sort_by(|a, b| b.0.cmp(&a.0));
+    files.sort_by_key(|entry| std::cmp::Reverse(entry.0));
 
     // Only the newest few files can hold the latest snapshot.
     let mut best: Option<(DateTime<Utc>, Value)> = None;
@@ -286,30 +286,30 @@ pub fn parse_agy_usage(output: &str, observed_at: DateTime<Utc>) -> Result<Quota
             .and_then(Value::as_str)
             .unwrap_or("Models")
             .to_string();
-        let buckets: Vec<QuotaBucket> = group
-            .get("buckets")
-            .and_then(Value::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|b| {
-                        let remaining = b.get("remaining_fraction").and_then(Value::as_f64)?;
-                        let window = QuotaWindow::from_agy(
-                            b.get("window").and_then(Value::as_str).unwrap_or(""),
-                        );
-                        let reset_at = b
-                            .get("reset_time")
-                            .and_then(Value::as_str)
-                            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-                            .map(|d| d.with_timezone(&Utc));
-                        Some(QuotaBucket {
-                            window,
-                            remaining_fraction: remaining.clamp(0.0, 1.0),
-                            reset_at,
+        let buckets: Vec<QuotaBucket> =
+            group
+                .get("buckets")
+                .and_then(Value::as_array)
+                .map_or_else(Vec::new, |arr| {
+                    arr.iter()
+                        .filter_map(|b| {
+                            let remaining = b.get("remaining_fraction").and_then(Value::as_f64)?;
+                            let window = QuotaWindow::from_agy(
+                                b.get("window").and_then(Value::as_str).unwrap_or(""),
+                            );
+                            let reset_at = b
+                                .get("reset_time")
+                                .and_then(Value::as_str)
+                                .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                                .map(|d| d.with_timezone(&Utc));
+                            Some(QuotaBucket {
+                                window,
+                                remaining_fraction: remaining.clamp(0.0, 1.0),
+                                reset_at,
+                            })
                         })
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
+                        .collect()
+                });
         if !buckets.is_empty() {
             out.push(QuotaGroup { name, buckets });
         }
@@ -403,9 +403,10 @@ pub fn fetch_antigravity() -> Result<QuotaSnapshot, String> {
     let stdout_reader = spawn_reader(Box::new(stdout), Arc::clone(&stdout_buf));
     let stderr_reader = spawn_reader(Box::new(stderr), Arc::clone(&stderr_buf));
     let snapshot = |buf: &Arc<Mutex<Vec<u8>>>| {
-        buf.lock()
-            .map(|g| String::from_utf8_lossy(&g).into_owned())
-            .unwrap_or_default()
+        buf.lock().map_or_else(
+            |_| String::new(),
+            |g| String::from_utf8_lossy(&g).into_owned(),
+        )
     };
 
     let deadline = Instant::now() + AGY_TIMEOUT;

@@ -137,6 +137,7 @@ pub struct QuotaReport {
 
 impl QuotaReport {
     /// Whether any quota snapshot or actionable provider status/error was collected.
+    #[cfg_attr(not(test), allow(dead_code))]
     #[must_use]
     pub fn has_content(&self) -> bool {
         !self.snapshots.is_empty() || !self.errors.is_empty()

@@ -350,8 +350,233 @@ impl std::str::FromStr for BottomRightMode {
     }
 }
 
+/// Identifier for a configurable dashboard pane in the Bento layout engine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BentoPane {
+    UsageTable,
+    CacheMix,
+    Breakdown,
+    Quota,
+    Pace,
+    Velocity,
+    BottomRight,
+    Profile,
+}
+
+impl BentoPane {
+    pub const ALL: [Self; 8] = [
+        Self::UsageTable,
+        Self::CacheMix,
+        Self::Breakdown,
+        Self::Quota,
+        Self::Pace,
+        Self::Velocity,
+        Self::BottomRight,
+        Self::Profile,
+    ];
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::UsageTable => "table",
+            Self::CacheMix => "cache",
+            Self::Breakdown => "breakdown",
+            Self::Quota => "quota",
+            Self::Pace => "pace",
+            Self::Velocity => "velocity",
+            Self::BottomRight => "sessions",
+            Self::Profile => "profile",
+        }
+    }
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::UsageTable => "Usage Table",
+            Self::CacheMix => "Cache & Mix",
+            Self::Breakdown => "Breakdown",
+            Self::Quota => "Quota",
+            Self::Pace => "Pace & Forecast",
+            Self::Velocity => "Velocity",
+            Self::BottomRight => "Sessions / Heatmap",
+            Self::Profile => "24×7 Profile",
+        }
+    }
+
+    #[must_use]
+    pub const fn description(self) -> &'static str {
+        match self {
+            Self::UsageTable => "Models, history & sessions table",
+            Self::CacheMix => "Token mix & cache hit ratio",
+            Self::Breakdown => "Clients & APIs share bars",
+            Self::Quota => "Rolling 5h & weekly limits",
+            Self::Pace => "Budget pace & forecast",
+            Self::Velocity => "Spend/token timeline chart",
+            Self::BottomRight => "Top sessions, heatmap & rhythm",
+            Self::Profile => "Inline 24×7 activity heatmap",
+        }
+    }
+}
+
+impl std::fmt::Display for BentoPane {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for BentoPane {
+    type Err = &'static str;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "table" | "usage_table" | "usage-table" | "models" | "history" => Ok(Self::UsageTable),
+            "cache" | "cache_mix" | "cache-mix" | "mix" => Ok(Self::CacheMix),
+            "breakdown" | "clients" | "apis" | "api_providers" => Ok(Self::Breakdown),
+            "quota" | "limits" => Ok(Self::Quota),
+            "pace" | "forecast" => Ok(Self::Pace),
+            "velocity" | "chart" | "timeline" | "spikes" => Ok(Self::Velocity),
+            "sessions" | "bottom_right" | "bottom-right" | "heatmap" | "rhythm" => {
+                Ok(Self::BottomRight)
+            }
+            "profile" | "activity" => Ok(Self::Profile),
+            _ => {
+                Err("expected table, cache, breakdown, quota, pace, velocity, sessions, or profile")
+            }
+        }
+    }
+}
+
+/// Width/stacking mode for a pane in a custom Bento layout.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PaneSpan {
+    /// Pair side-by-side with an adjacent `Auto`/`Half` pane when the terminal is wide enough.
+    #[default]
+    Auto,
+    /// Prefer half-width pairing side-by-side with an adjacent `Half`/`Auto` pane.
+    Half,
+    /// Always occupy the full terminal width (stack vertically even on wide terminals).
+    Full,
+}
+
+impl PaneSpan {
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::Half => "Half",
+            Self::Full => "Full",
+        }
+    }
+
+    #[must_use]
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Auto => Self::Half,
+            Self::Half => Self::Full,
+            Self::Full => Self::Auto,
+        }
+    }
+
+    #[must_use]
+    pub const fn prev(self) -> Self {
+        match self {
+            Self::Auto => Self::Full,
+            Self::Half => Self::Auto,
+            Self::Full => Self::Half,
+        }
+    }
+}
+
+/// One ordered pane entry in a user-customized Bento layout.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BentoPaneSlot {
+    pub pane: BentoPane,
+    pub visible: bool,
+    pub span: PaneSpan,
+}
+
+impl Default for BentoPaneSlot {
+    fn default() -> Self {
+        Self {
+            pane: BentoPane::UsageTable,
+            visible: true,
+            span: PaneSpan::Auto,
+        }
+    }
+}
+
+/// Canonical starting order for the interactive Bento Layout Editor.
+#[must_use]
+pub fn default_bento_layout() -> Vec<BentoPaneSlot> {
+    vec![
+        BentoPaneSlot {
+            pane: BentoPane::UsageTable,
+            visible: true,
+            span: PaneSpan::Full,
+        },
+        BentoPaneSlot {
+            pane: BentoPane::CacheMix,
+            visible: true,
+            span: PaneSpan::Half,
+        },
+        BentoPaneSlot {
+            pane: BentoPane::Breakdown,
+            visible: true,
+            span: PaneSpan::Half,
+        },
+        BentoPaneSlot {
+            pane: BentoPane::Quota,
+            visible: true,
+            span: PaneSpan::Half,
+        },
+        BentoPaneSlot {
+            pane: BentoPane::Pace,
+            visible: true,
+            span: PaneSpan::Half,
+        },
+        BentoPaneSlot {
+            pane: BentoPane::Velocity,
+            visible: true,
+            span: PaneSpan::Half,
+        },
+        BentoPaneSlot {
+            pane: BentoPane::BottomRight,
+            visible: true,
+            span: PaneSpan::Half,
+        },
+        BentoPaneSlot {
+            pane: BentoPane::Profile,
+            visible: false,
+            span: PaneSpan::Full,
+        },
+    ]
+}
+
+/// Normalize a user-provided layout list so every [`BentoPane`] appears exactly once.
+#[must_use]
+pub fn normalized_bento_layout(slots: &[BentoPaneSlot]) -> Vec<BentoPaneSlot> {
+    if slots.is_empty() {
+        return default_bento_layout();
+    }
+    let mut out = Vec::with_capacity(BentoPane::ALL.len());
+    for slot in slots {
+        if !out.iter().any(|s: &BentoPaneSlot| s.pane == slot.pane) {
+            out.push(slot.clone());
+        }
+    }
+    for default_slot in default_bento_layout() {
+        if !out.iter().any(|s| s.pane == default_slot.pane) {
+            out.push(default_slot);
+        }
+    }
+    out
+}
+
 /// Persisted TUI Bento dashboard layout & tile preferences.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct BentoConfig {
     pub enabled: bool,
@@ -359,6 +584,10 @@ pub struct BentoConfig {
     pub breakdown: BreakdownMode,
     pub velocity: VelocityMode,
     pub bottom_right: BottomRightMode,
+    /// Optional free-form pane order, visibility, and row-stacking rules.
+    /// When empty, uses the built-in responsive wide/narrow dashboard layout.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub layout: Vec<BentoPaneSlot>,
 }
 
 impl Default for BentoConfig {
@@ -369,6 +598,7 @@ impl Default for BentoConfig {
             breakdown: BreakdownMode::Clients,
             velocity: VelocityMode::Today,
             bottom_right: BottomRightMode::Sessions,
+            layout: Vec::new(),
         }
     }
 }
@@ -687,7 +917,7 @@ impl Config {
 
     /// Persist only the TUI Bento dashboard layout/mode preferences to disk
     /// without clobbering unrelated settings or ephemeral CLI flags.
-    pub fn save_bento(bento: BentoConfig) -> anyhow::Result<()> {
+    pub fn save_bento(bento: &BentoConfig) -> anyhow::Result<()> {
         save_bento_to_path(&Self::config_path(), bento)
     }
 
@@ -1160,9 +1390,9 @@ fn save_theme_to_path(path: &Path, theme: TuiTheme) -> anyhow::Result<()> {
     write_toml_atomic(path, &document)
 }
 
-fn save_bento_to_path(path: &Path, bento: BentoConfig) -> anyhow::Result<()> {
+fn save_bento_to_path(path: &Path, bento: &BentoConfig) -> anyhow::Result<()> {
     let mut document = load_or_default_toml_doc(path)?;
-    let bento_value = toml::Value::try_from(bento)?;
+    let bento_value = toml::Value::try_from(bento.clone())?;
     if let Some(table) = document.as_table_mut() {
         table.insert("bento".to_string(), bento_value);
     }
@@ -1421,8 +1651,13 @@ mod tests {
             breakdown: BreakdownMode::ApiProviders,
             velocity: VelocityMode::Daily14d,
             bottom_right: BottomRightMode::Heatmap,
+            layout: vec![BentoPaneSlot {
+                pane: BentoPane::Quota,
+                visible: true,
+                span: PaneSpan::Full,
+            }],
         };
-        save_bento_to_path(&path, bento).expect("save bento");
+        save_bento_to_path(&path, &bento).expect("save bento");
 
         let raw = fs::read_to_string(&path).expect("read saved config");
         let doc: toml::Value = toml::from_str(&raw).expect("valid toml");

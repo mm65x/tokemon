@@ -36,6 +36,7 @@ use crate::types::{GroupBy, ModelUsage, PeriodSummary, Record, SessionSummary};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BentoTileId {
     Breakdown,
+    Quota,
     Velocity,
     BottomRight,
     Profile,
@@ -94,6 +95,7 @@ pub(crate) enum BentoClick {
     ToggleApiFilter(String),
     ClearBreakdownFilter,
     OpenQuotaLogin(Option<crate::quota::QuotaAuthProvider>),
+    RefreshQuota,
     SortTable(SortColumn),
     SetVelocityMode(VelocityMode),
     SetBottomRightMode(BottomRightMode),
@@ -1018,7 +1020,16 @@ fn inspector_pace_controls_builder(
 }
 
 fn tile_border_style(hovered: bool) -> Style {
-    if hovered {
+    tile_border_style_focused(hovered, false)
+}
+
+fn tile_border_style_focused(hovered: bool, focused: bool) -> Style {
+    if focused {
+        Style::default()
+            .fg(theme::accent())
+            .bg(theme::bg())
+            .add_modifier(Modifier::BOLD)
+    } else if hovered {
         Style::default().fg(theme::accent()).bg(theme::bg())
     } else {
         theme::border()
@@ -1205,11 +1216,13 @@ pub fn render_cache_mix(frame: &mut Frame, area: Rect, app: &App, _hovered: bool
     } else {
         Line::from(Span::styled(" Cache & Token Mix ", theme::header()))
     };
+    let focused = app.focused_pane == Some(crate::config::BentoPane::CacheMix);
     let mut block = Block::default()
         .borders(Borders::ALL)
         .border_type(ratatui::widgets::BorderType::Rounded)
-        .border_style(tile_border_style(
+        .border_style(tile_border_style_focused(
             hovered_seg.is_some() || hovered_hdr.is_some(),
+            focused,
         ))
         .title(title)
         .style(theme::text());
@@ -1480,7 +1493,6 @@ fn cache_hit_color(mix: &TokenMixMetrics) -> Color {
 
 const CLIENTS_TAB: &str = "Clients";
 const APIS_TAB: &str = "APIs";
-const QUOTA_TAB: &str = "Quota";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BreakdownHeaderAction {
@@ -1558,20 +1570,6 @@ fn breakdown_header_builder(app: &App, tile_width: u16) -> LineBuilder<Breakdown
         default_hover_style(apis_style),
         BreakdownHeaderAction::Mode(BreakdownMode::ApiProviders),
     );
-    if app.quota.has_content() || app.breakdown_mode == BreakdownMode::Quota {
-        let quota_style = if app.breakdown_mode == BreakdownMode::Quota {
-            active_tab
-        } else {
-            inactive_tab
-        };
-        b.push_raw(" │ ", inactive_tab);
-        b.push_action(
-            QUOTA_TAB,
-            quota_style,
-            default_hover_style(quota_style),
-            BreakdownHeaderAction::Mode(BreakdownMode::Quota),
-        );
-    }
     b.push_raw(" ", inactive_tab);
     b
 }
@@ -1625,10 +1623,11 @@ pub fn render_breakdown(frame: &mut Frame, area: Rect, app: &App, hovered: bool)
     };
     let title_builder = breakdown_header_builder(app, area.width);
     let title = title_builder.into_line(hovered_hdr.as_ref(), Alignment::Left);
+    let focused = app.focused_pane == Some(crate::config::BentoPane::Breakdown);
     let mut block = Block::default()
         .borders(Borders::ALL)
         .border_type(ratatui::widgets::BorderType::Rounded)
-        .border_style(tile_border_style(hovered))
+        .border_style(tile_border_style_focused(hovered, focused))
         .title(title)
         .style(theme::text());
     if area.width >= 30 {
@@ -1862,6 +1861,28 @@ fn quota_remaining_color(fraction: f64) -> Color {
     }
 }
 
+fn format_quota_row_label(row: &crate::quota::QuotaRow, label_w: usize) -> String {
+    if row.provider.eq_ignore_ascii_case(&row.label) {
+        return row.label.clone();
+    }
+    let full = format!("{} · {}", row.provider, row.label);
+    if full.chars().count() <= label_w {
+        return full;
+    }
+    let short_provider = if row.provider.eq_ignore_ascii_case("antigravity") {
+        "AGY"
+    } else {
+        row.provider.as_str()
+    };
+    let compact_group = row
+        .label
+        .replace(" and ", "/")
+        .trim_end_matches(" models")
+        .trim_end_matches(" Models")
+        .to_string();
+    format!("{short_provider} · {compact_group}")
+}
+
 fn quota_row_line(row: &crate::quota::QuotaRow, total_w: usize, label_w: usize) -> Line<'static> {
     let view = row.view;
     let color = quota_remaining_color(view.remaining_fraction);
@@ -1873,9 +1894,10 @@ fn quota_row_line(row: &crate::quota::QuotaRow, total_w: usize, label_w: usize) 
     let fixed = label_w + 1 + 4 + 1 + 1 + 4 + 1 + 6;
     let bar_w = total_w.saturating_sub(fixed);
     let filled = ((view.remaining_fraction * bar_w as f64).round() as usize).min(bar_w);
+    let display_label = format_quota_row_label(row, label_w);
     let mut spans = vec![
         Span::styled(
-            format!("{:<label_w$}", truncate_str(&row.label, label_w)),
+            format!("{:<label_w$}", truncate_str(&display_label, label_w)),
             theme::text(),
         ),
         Span::styled(format!(" {:<4}", row.window.short()), theme::text_dim()),
@@ -1993,10 +2015,12 @@ fn render_quota_rows(frame: &mut Frame, inner: Rect, app: &App) {
     }
     let rows_budget_h = quota_rows_budget_height(&app.quota, inner.height);
     let max_rows = breakdown_visible_rows(rows.len(), rows_budget_h);
-    let scroll = app
-        .breakdown_scroll
-        .min(rows.len().saturating_sub(max_rows));
-    let label_w = (total_w / 3).clamp(10, 16);
+    let scroll = app.quota_scroll.min(rows.len().saturating_sub(max_rows));
+    let label_w = if total_w >= 64 {
+        (total_w / 2).clamp(16, 36)
+    } else {
+        (total_w / 3).clamp(12, 16)
+    };
     let mut lines: Vec<Line> = rows
         .iter()
         .skip(scroll)
@@ -2020,6 +2044,101 @@ fn render_quota_rows(frame: &mut Frame, inner: Rect, app: &App) {
         }
     }
     frame.render_widget(Paragraph::new(lines), inner);
+}
+
+fn quota_age_label(updated_at: Option<chrono::DateTime<chrono::Utc>>) -> Option<String> {
+    let ts = updated_at?;
+    let secs = (chrono::Utc::now() - ts).num_seconds().max(0);
+    Some(if secs < 5 {
+        "just now".to_string()
+    } else if secs < 60 {
+        format!("{secs}s ago")
+    } else {
+        let mins = secs / 60;
+        format!("{mins}m ago")
+    })
+}
+
+fn standalone_quota_login_rel_row(
+    app: &App,
+    inner_height: u16,
+) -> Option<(usize, crate::quota::QuotaAuthProvider)> {
+    if inner_height < 2 {
+        return None;
+    }
+    let provider = app.quota.login_needed_provider()?;
+    let row_count = crate::quota::rows(&app.quota, chrono::Utc::now()).len();
+    let rel_row = row_count.max(1).min(usize::from(inner_height - 1));
+    Some((rel_row, provider))
+}
+
+/// Render the standalone Subscription Quota Bento tile with live freshness and clickable login.
+pub fn render_quota_tile(frame: &mut Frame, area: Rect, app: &App, hovered: bool) {
+    let focused = app.focused_pane == Some(crate::config::BentoPane::Quota);
+    let mut title_spans = vec![Span::styled(" Quota ", theme::header())];
+    if area.width >= 28 {
+        if let Some(age) = quota_age_label(app.quota_updated_at) {
+            title_spans.push(Span::styled(format!("· {age} "), theme::text_dim()));
+        }
+    }
+    let mut block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(ratatui::widgets::BorderType::Rounded)
+        .border_style(tile_border_style_focused(hovered, focused))
+        .title(Line::from(title_spans))
+        .style(theme::text());
+    if area.width >= 26 {
+        let right = Line::from(vec![Span::styled(
+            " [↻] ",
+            Style::default().fg(theme::dim()).bg(theme::bg()),
+        )]);
+        block = block.title_top(right.alignment(Alignment::Right));
+    }
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.height == 0 || inner.width < 18 {
+        return;
+    }
+    render_quota_rows(frame, inner, app);
+}
+
+/// Resolve a left click inside the standalone Quota tile (refresh icon or sign-in row).
+#[must_use]
+pub(crate) fn quota_hit(area: Rect, app: &App, col: u16, row: u16) -> Option<BentoClick> {
+    if !rect_contains(area, col, row) {
+        return None;
+    }
+    if row == area.y && area.width >= 26 && col >= area.x + area.width.saturating_sub(7) {
+        return Some(BentoClick::RefreshQuota);
+    }
+    let inner = Block::default().borders(Borders::ALL).inner(area);
+    if rect_contains(inner, col, row) && inner.height > 0 && inner.width >= 18 {
+        let rel_row = usize::from(row - inner.y);
+        if let Some((login_row, provider)) = standalone_quota_login_rel_row(app, inner.height) {
+            if rel_row == login_row {
+                return Some(BentoClick::OpenQuotaLogin(Some(provider)));
+            }
+        }
+    }
+    None
+}
+
+/// Resolve pointer hover inside the standalone Quota tile.
+#[must_use]
+pub(crate) fn quota_hover(area: Rect, app: &App, col: u16, row: u16) -> Option<HoverTarget> {
+    if !rect_contains(area, col, row) {
+        return None;
+    }
+    let inner = Block::default().borders(Borders::ALL).inner(area);
+    if rect_contains(inner, col, row) && inner.height > 0 && inner.width >= 18 {
+        let rel_row = usize::from(row - inner.y);
+        if let Some((login_row, _)) = standalone_quota_login_rel_row(app, inner.height) {
+            if rel_row == login_row {
+                return Some(HoverTarget::BreakdownLogin);
+            }
+        }
+    }
+    Some(HoverTarget::Tile(BentoTileId::Quota))
 }
 
 /// Resolve a left click inside the Breakdown tile (header tabs, clear pill, or filter rows).
@@ -2560,10 +2679,11 @@ pub fn render_pace_forecast_with_options(
                 | HoverTarget::PacePeak
         )
     );
+    let pace_focused = app.focused_pane == Some(crate::config::BentoPane::Pace);
     let block = Block::default()
         .borders(Borders::ALL)
         .border_type(ratatui::widgets::BorderType::Rounded)
-        .border_style(tile_border_style(pace_hovered))
+        .border_style(tile_border_style_focused(pace_hovered, pace_focused))
         .title(Span::styled(" Pace & Forecast ", theme::header()))
         .style(theme::text());
     let inner = block.inner(area);
@@ -2831,10 +2951,11 @@ pub fn render_velocity(frame: &mut Frame, area: Rect, app: &App, hovered: bool) 
 
     let title =
         velocity_tabs_builder(app, area.width).into_line(hovered_hdr.as_ref(), Alignment::Left);
+    let focused = app.focused_pane == Some(crate::config::BentoPane::Velocity);
     let mut block = Block::default()
         .borders(Borders::ALL)
         .border_type(ratatui::widgets::BorderType::Rounded)
-        .border_style(tile_border_style(hovered))
+        .border_style(tile_border_style_focused(hovered, focused))
         .title(title)
         .style(theme::text());
     if area.width >= 26 {
@@ -3431,10 +3552,11 @@ pub fn render_bottom_right_with_options(
     let tabs = bottom_right_tabs_builder(effective_mode, inline_profile_visible, area.width);
     let tabs_w = tabs.width();
     let title = tabs.into_line(hovered_hdr.as_ref(), Alignment::Left);
+    let focused = app.focused_pane == Some(crate::config::BentoPane::BottomRight);
     let mut block = Block::default()
         .borders(Borders::ALL)
         .border_type(ratatui::widgets::BorderType::Rounded)
-        .border_style(tile_border_style(hovered))
+        .border_style(tile_border_style_focused(hovered, focused))
         .title(title)
         .style(theme::text());
     if let Some(expand_b) = bottom_right_expand_builder(effective_mode, area.width, tabs_w) {
@@ -4269,10 +4391,11 @@ pub fn render_inline_profile_with_options(
     };
     let stats_hovered = matches!(app.hovered, Some(HoverTarget::ProfileStats));
 
+    let focused = app.focused_pane == Some(crate::config::BentoPane::Profile);
     let mut block = Block::default()
         .borders(Borders::ALL)
         .border_type(ratatui::widgets::BorderType::Rounded)
-        .border_style(tile_border_style(hovered))
+        .border_style(tile_border_style_focused(hovered, focused))
         .title(Span::styled(" 24×7 Profile ", theme::header()))
         .style(theme::text());
     if area.width >= 36 {
@@ -5699,56 +5822,79 @@ mod tests {
             .draw(|f| render_breakdown(f, area, &app, false))
             .unwrap();
         let top = row_text(terminal.backend().buffer(), 0, 50);
-        assert!(top.contains("Quota"), "{top:?}");
-        let quota_x = col_in(&top, "Quota") + 2;
-        assert_eq!(
-            breakdown_hit(area, &app, quota_x, 0),
-            Some(BentoClick::SetBreakdownMode(BreakdownMode::Quota))
-        );
+        assert!(!top.contains("Quota"), "{top:?}");
 
-        // The `1` hotkey cycles Clients -> APIs -> Quota -> Clients.
+        // The `1` hotkey now cleanly toggles Clients <-> APIs only.
         let press1 = |app: &mut App| {
             app.handle_key_for_test(KeyEvent::from(KeyCode::Char('1')));
         };
         press1(&mut app);
+        assert_eq!(app.breakdown_mode, BreakdownMode::ApiProviders);
         press1(&mut app);
-        assert_eq!(app.breakdown_mode, BreakdownMode::Quota);
+        assert_eq!(app.breakdown_mode, BreakdownMode::Clients);
 
+        // Render the standalone Quota pane directly.
         terminal
-            .draw(|f| render_breakdown(f, area, &app, false))
+            .draw(|f| render_quota_tile(f, area, &app, false))
             .unwrap();
         let buf = terminal.backend().buffer();
+        let hdr = row_text(buf, 0, 50);
+        assert!(hdr.contains("Quota") && hdr.contains("[↻]"), "{hdr:?}");
         let body: String = (1..9)
             .map(|y| row_text(buf, y, 50))
             .collect::<Vec<_>>()
             .join("\n");
         assert!(body.contains("Codex"), "{body}");
-        assert!(body.contains("Gemini Models"), "{body}");
+        assert!(body.contains("AGY · Gemini"), "{body}");
+        assert!(body.contains("AGY · Claude/GPT"), "{body}");
         assert!(body.contains("48%"), "{body}");
         assert!(body.contains("5h") && body.contains("week"), "{body}");
+        // Shortest timescale (5h) precedes weekly for every group.
+        let gem_5h = body
+            .lines()
+            .position(|l| l.contains("AGY · Gemini") && l.contains("5h"))
+            .expect("gemini 5h");
+        let gem_wk = body
+            .lines()
+            .position(|l| l.contains("AGY · Gemini") && l.contains("week"))
+            .expect("gemini week");
+        assert!(gem_5h < gem_wk, "{body}");
+
+        // Wide panes show the full provider name (`Antigravity · Gemini Models`).
+        let wide_area = Rect::new(0, 0, 82, 10);
+        let mut wide_term = Terminal::new(TestBackend::new(82, 10)).unwrap();
+        wide_term
+            .draw(|f| render_quota_tile(f, wide_area, &app, false))
+            .unwrap();
+        let wide_body: String = (1..9)
+            .map(|y| row_text(wide_term.backend().buffer(), y, 82))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            wide_body.contains("Antigravity · Gemini Models"),
+            "{wide_body}"
+        );
+        assert!(
+            wide_body.contains("Antigravity · Claude and GPT"),
+            "{wide_body}"
+        );
+        assert_eq!(quota_hit(area, &app, 46, 0), Some(BentoClick::RefreshQuota));
         // Quota rows are informational: clicking them never filters anything.
-        assert_eq!(breakdown_hit(area, &app, 6, 1), None);
+        assert_eq!(quota_hit(area, &app, 6, 1), None);
         assert!(matches!(
-            breakdown_hover(area, &app, 6, 1),
-            Some(HoverTarget::Tile(BentoTileId::Breakdown))
+            quota_hover(area, &app, 6, 1),
+            Some(HoverTarget::Tile(BentoTileId::Quota))
         ));
 
-        press1(&mut app);
-        assert_eq!(app.breakdown_mode, BreakdownMode::Clients);
-
-        // Without detected quota the hotkey skips the tab and an empty state explains why.
+        // Empty state explains where quota comes from.
         let mut bare = App::new_sample(&Config::default(), Scope::Month);
         bare.quota = crate::quota::QuotaReport::default();
-        press1(&mut bare);
-        press1(&mut bare);
-        assert_eq!(bare.breakdown_mode, BreakdownMode::Clients);
-        bare.breakdown_mode = BreakdownMode::Quota;
         terminal
-            .draw(|f| render_breakdown(f, area, &bare, false))
+            .draw(|f| render_quota_tile(f, area, &bare, false))
             .unwrap();
         assert!(row_text(terminal.backend().buffer(), 1, 50).contains("No subscription quota"));
 
-        // A signed-out CLI (errors without snapshots) still exposes the Quota tab and a clickable login row.
+        // A signed-out CLI exposes a clickable `:login` row in the standalone Quota pane.
         let mut signed_out = App::new_sample(&Config::default(), Scope::Month);
         signed_out.quota = crate::quota::QuotaReport {
             snapshots: Vec::new(),
@@ -5756,19 +5902,16 @@ mod tests {
                 "Antigravity: sign-in required (run `tokemon quota login` or `:login`)".to_string(),
             ],
         };
-        press1(&mut signed_out);
-        press1(&mut signed_out);
-        assert_eq!(signed_out.breakdown_mode, BreakdownMode::Quota);
         terminal
-            .draw(|f| render_breakdown(f, area, &signed_out, false))
+            .draw(|f| render_quota_tile(f, area, &signed_out, false))
             .unwrap();
         assert!(row_text(terminal.backend().buffer(), 2, 50).contains(":login"));
         assert_eq!(
-            breakdown_hover(area, &signed_out, 6, 2),
+            quota_hover(area, &signed_out, 6, 2),
             Some(HoverTarget::BreakdownLogin)
         );
         assert_eq!(
-            breakdown_hit(area, &signed_out, 6, 2),
+            quota_hit(area, &signed_out, 6, 2),
             Some(BentoClick::OpenQuotaLogin(Some(
                 crate::quota::QuotaAuthProvider::Antigravity
             )))

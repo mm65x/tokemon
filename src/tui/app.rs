@@ -661,6 +661,20 @@ pub struct App {
     pub bento: BentoData,
     /// Latest subscription quota (5-hour / weekly limits) for detected tools.
     pub(crate) quota: crate::quota::QuotaReport,
+    /// When the quota report was last refreshed (shown as a live age indicator).
+    pub(crate) quota_updated_at: Option<chrono::DateTime<Utc>>,
+    /// Scroll offset inside the standalone Quota pane.
+    pub(crate) quota_scroll: usize,
+    /// Pending one-shot background quota refresh triggered by user action or file change.
+    pending_quota_refresh: bool,
+    /// Throttle timestamp so bursty file watcher events never spam `agy usage`.
+    last_auto_quota_refresh: Option<Instant>,
+    /// Currently keyboard-focused dashboard pane (`Tab` / `Shift+Tab` / `:focus`).
+    pub(crate) focused_pane: Option<crate::config::BentoPane>,
+    /// Whether the interactive Bento Layout Editor overlay is shown (`:layout` / `L`).
+    pub show_layout_editor: bool,
+    /// Interactive state backing the Bento Layout Editor modal.
+    pub layout_editor_state: super::views::layout_editor::LayoutEditorState,
     /// Last unfiltered table data-row count, kept stable during active filtering so
     /// reflowed tiles below the table never jump out from under the cursor.
     unfiltered_table_rows: usize,
@@ -851,6 +865,13 @@ impl App {
             bottom_right_mode: config.bento.bottom_right,
             bento: BentoData::default(),
             quota: crate::quota::QuotaReport::default(),
+            quota_updated_at: None,
+            quota_scroll: 0,
+            pending_quota_refresh: false,
+            last_auto_quota_refresh: None,
+            focused_pane: None,
+            show_layout_editor: false,
+            layout_editor_state: super::views::layout_editor::LayoutEditorState::default(),
             unfiltered_table_rows: 0,
             show_settings: false,
             config_only: false,
@@ -947,6 +968,7 @@ impl App {
         let mut app = Self::empty_state(config, initial_scope, true);
         app.sample_anchor = Some(anchor);
         app.quota = crate::quota::sample_report(anchor);
+        app.quota_updated_at = Some(anchor);
         app.rebuild_sample_records();
         app.recompute_cards();
         app.recompute_detail();
@@ -1069,6 +1091,8 @@ impl App {
                 let data_changed = self.reload_from_cache();
                 if data_changed {
                     self.refresh_active_visual();
+                    self.refresh_codex_quota_local();
+                    self.request_quota_refresh_throttled();
                 }
                 self.dirty |= data_changed;
                 self.dirty
@@ -1082,10 +1106,11 @@ impl App {
                 self.handle_update_check_finished(result, *explicit)
             }
             Event::QuotaUpdated(report) => {
-                if self.sample_mode || self.quota == *report {
+                if self.sample_mode {
                     return false;
                 }
                 self.quota = report.clone();
+                self.quota_updated_at = Some(Utc::now());
                 self.dirty = true;
                 true
             }
@@ -1203,6 +1228,9 @@ impl App {
         if self.show_help {
             return self.handle_help_mouse(mouse, terminal_area);
         }
+        if self.show_layout_editor {
+            return self.handle_layout_editor_mouse(mouse, terminal_area);
+        }
         if self.filter_active || self.command_active {
             return self.set_hover(None);
         }
@@ -1292,6 +1320,12 @@ impl App {
                     self.breakdown_scroll = next;
                     true
                 }
+            }
+            BentoTileId::Quota => {
+                let Some(rect) = layout.bento_quota else {
+                    return false;
+                };
+                self.scroll_quota_tile(rect, up)
             }
             BentoTileId::BottomRight => {
                 let Some(rect) = layout.bento_bottom_right else {
@@ -2252,6 +2286,11 @@ impl App {
             return self.handle_help_key(key);
         }
 
+        // Bento Layout Editor modal
+        if self.show_layout_editor {
+            return self.handle_layout_editor_key(key);
+        }
+
         // Filter input mode (raw characters, no hotkey normalization)
         if self.filter_active {
             return self.handle_filter_key(key);
@@ -2439,6 +2478,9 @@ impl App {
             KeyCode::Char('1') => self.cycle_breakdown_mode(),
             KeyCode::Char('2') => self.cycle_velocity_mode(),
             KeyCode::Char('3') => self.cycle_bottom_right_mode(),
+            KeyCode::Char('L') => self.open_layout_editor(),
+            KeyCode::Tab => self.cycle_focused_pane(terminal_area, true),
+            KeyCode::BackTab => self.cycle_focused_pane(terminal_area, false),
             KeyCode::Char('z') => {
                 self.bento_enabled = !self.bento_enabled;
                 if self.persist_bento_prefs() {
@@ -2450,8 +2492,20 @@ impl App {
                 }
                 true
             }
-            KeyCode::Char('j') | KeyCode::Down => self.move_selection_down(),
-            KeyCode::Char('k') | KeyCode::Up => self.move_selection_up(),
+            KeyCode::Char('j') | KeyCode::Down => {
+                if self.scroll_focused_bento_pane(terminal_area, false) {
+                    true
+                } else {
+                    self.move_selection_down()
+                }
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                if self.scroll_focused_bento_pane(terminal_area, true) {
+                    true
+                } else {
+                    self.move_selection_up()
+                }
+            }
             KeyCode::PageDown => self.page_selection_down(self.table_body_rows.max(1)),
             KeyCode::PageUp => self.page_selection_up(self.table_body_rows.max(1)),
             KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
@@ -2615,9 +2669,10 @@ impl App {
             breakdown: self.breakdown_mode,
             velocity: self.velocity_mode,
             bottom_right: self.bottom_right_mode,
+            layout: self.config.bento.layout.clone(),
         };
         if self.persist_config {
-            if let Err(err) = Config::save_bento(self.config.bento) {
+            if let Err(err) = Config::save_bento(&self.config.bento) {
                 self.set_warning(format!("Saved layout failed: {err}"));
                 return false;
             }
@@ -2626,10 +2681,8 @@ impl App {
     }
 
     fn cycle_breakdown_mode(&mut self) -> bool {
-        let has_quota = self.quota.has_content();
         self.breakdown_mode = match self.breakdown_mode {
             BreakdownMode::Clients => BreakdownMode::ApiProviders,
-            BreakdownMode::ApiProviders if has_quota => BreakdownMode::Quota,
             BreakdownMode::ApiProviders | BreakdownMode::Quota => BreakdownMode::Clients,
         };
         if self.persist_bento_prefs() {
@@ -2828,6 +2881,10 @@ impl App {
                     None => "login".to_string(),
                 };
                 self.open_command_bar(Some(&prefill))
+            }
+            BentoClick::RefreshQuota => {
+                self.request_quota_refresh_now();
+                true
             }
             BentoClick::SortTable(col) => self.sort_by_column(col),
             BentoClick::OpenBudgetSettings => {
@@ -4293,6 +4350,288 @@ impl App {
         std::mem::replace(&mut self.pending_update_check, false)
     }
 
+    pub(crate) fn take_pending_quota_refresh(&mut self) -> bool {
+        std::mem::replace(&mut self.pending_quota_refresh, false)
+    }
+
+    fn request_quota_refresh_now(&mut self) {
+        self.refresh_codex_quota_local();
+        if self.sample_mode {
+            self.quota_updated_at = Some(Utc::now());
+            self.set_notice("Sample quota refreshed".to_string());
+        } else {
+            self.pending_quota_refresh = true;
+            self.last_auto_quota_refresh = Some(Instant::now());
+            self.set_notice("Refreshing subscription quota…".to_string());
+        }
+    }
+
+    fn request_quota_refresh_throttled(&mut self) {
+        if self.sample_mode {
+            return;
+        }
+        let due = self
+            .last_auto_quota_refresh
+            .is_none_or(|last| last.elapsed() >= std::time::Duration::from_secs(10));
+        if due {
+            self.pending_quota_refresh = true;
+            self.last_auto_quota_refresh = Some(Instant::now());
+        }
+    }
+
+    fn refresh_codex_quota_local(&mut self) {
+        if self.sample_mode || crate::quota::is_sandboxed() {
+            return;
+        }
+        if let Some(snap) = crate::quota::codex_snapshot(&crate::quota::codex_home_dir()) {
+            if let Some(existing) = self
+                .quota
+                .snapshots
+                .iter_mut()
+                .find(|s| s.source == "codex")
+            {
+                if *existing != snap {
+                    *existing = snap;
+                    self.quota_updated_at = Some(Utc::now());
+                    self.dirty = true;
+                }
+            } else {
+                self.quota.snapshots.insert(0, snap);
+                self.quota_updated_at = Some(Utc::now());
+                self.dirty = true;
+            }
+        }
+    }
+
+    fn scroll_quota_tile(&mut self, rect: Rect, up: bool) -> bool {
+        let total = crate::quota::rows(&self.quota, Utc::now()).len();
+        let inner_h = rect.height.saturating_sub(2);
+        let budget_h = super::widgets::bento::quota_rows_budget_height(&self.quota, inner_h);
+        let max_rows = super::widgets::bento::breakdown_visible_rows(total, budget_h);
+        let max_scroll = total.saturating_sub(max_rows);
+        let next = if up {
+            self.quota_scroll.saturating_sub(1)
+        } else {
+            self.quota_scroll.saturating_add(1).min(max_scroll)
+        };
+        if next == self.quota_scroll {
+            false
+        } else {
+            self.quota_scroll = next;
+            true
+        }
+    }
+
+    fn cycle_focused_pane(&mut self, terminal_area: Rect, forward: bool) -> bool {
+        let layout = dashboard::dashboard_layout_for_app(terminal_area, self);
+        let panes = layout.visible_panes(&self.config.bento.layout);
+        if panes.len() <= 1 {
+            self.focused_pane = None;
+            return false;
+        }
+        let cur_idx = self
+            .focused_pane
+            .and_then(|p| panes.iter().position(|&cand| cand == p))
+            .unwrap_or(0);
+        let next_idx = if forward {
+            (cur_idx + 1) % panes.len()
+        } else {
+            (cur_idx + panes.len() - 1) % panes.len()
+        };
+        let next = panes[next_idx];
+        self.focused_pane = Some(next);
+        self.set_notice(format!("Focused: {} (Tab cycle · Esc table)", next.label()));
+        true
+    }
+
+    fn scroll_focused_bento_pane(&mut self, terminal_area: Rect, up: bool) -> bool {
+        let tile = match self.focused_pane {
+            Some(crate::config::BentoPane::Breakdown) => BentoTileId::Breakdown,
+            Some(crate::config::BentoPane::Quota) => BentoTileId::Quota,
+            Some(crate::config::BentoPane::BottomRight)
+                if self.bottom_right_mode == BottomRightMode::Sessions =>
+            {
+                BentoTileId::BottomRight
+            }
+            _ => return false,
+        };
+        self.scroll_bento_tile(tile, up, terminal_area)
+    }
+
+    fn focus_pane_or_enable(&mut self, pane: crate::config::BentoPane) -> bool {
+        self.fullscreen = FullscreenView::None;
+        self.bento_enabled = true;
+        if pane == crate::config::BentoPane::Profile
+            && self.inline_profile_mode == InlineProfileMode::Hidden
+        {
+            self.inline_profile_mode = InlineProfileMode::Shown;
+        }
+        self.focused_pane = Some(pane);
+        let _ = self.persist_bento_prefs();
+        self.set_notice(format!("Focused: {}", pane.label()));
+        true
+    }
+
+    fn open_layout_editor(&mut self) -> bool {
+        self.show_layout_editor = true;
+        self.layout_editor_state =
+            super::views::layout_editor::LayoutEditorState::open_from(&self.config.bento.layout);
+        true
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn handle_layout_editor_key(&mut self, key: KeyEvent) -> bool {
+        let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+        match key.code {
+            KeyCode::Esc => {
+                self.config.bento.layout = self.layout_editor_state.snapshot.clone();
+                self.show_layout_editor = false;
+                self.set_notice("Layout changes discarded".to_string());
+                true
+            }
+            KeyCode::Enter => {
+                self.config.bento.layout = self.layout_editor_state.effective_layout();
+                self.show_layout_editor = false;
+                if self.persist_bento_prefs() {
+                    self.set_notice(if self.config.bento.layout.is_empty() {
+                        "Reset to built-in responsive layout".to_string()
+                    } else {
+                        "Saved custom Bento layout".to_string()
+                    });
+                }
+                true
+            }
+            KeyCode::Char('j') => {
+                self.layout_editor_state.move_cursor(1);
+                true
+            }
+            KeyCode::Char('k') => {
+                self.layout_editor_state.move_cursor(-1);
+                true
+            }
+            KeyCode::Down if !shift => {
+                self.layout_editor_state.move_cursor(1);
+                true
+            }
+            KeyCode::Up if !shift => {
+                self.layout_editor_state.move_cursor(-1);
+                true
+            }
+            KeyCode::Char('J' | 'd') => {
+                if self.layout_editor_state.reorder_selected(false) {
+                    self.config.bento.layout = self.layout_editor_state.effective_layout();
+                    true
+                } else {
+                    false
+                }
+            }
+            KeyCode::Char('K' | 'u') => {
+                if self.layout_editor_state.reorder_selected(true) {
+                    self.config.bento.layout = self.layout_editor_state.effective_layout();
+                    true
+                } else {
+                    false
+                }
+            }
+            KeyCode::Down if shift => {
+                if self.layout_editor_state.reorder_selected(false) {
+                    self.config.bento.layout = self.layout_editor_state.effective_layout();
+                    true
+                } else {
+                    false
+                }
+            }
+            KeyCode::Up if shift => {
+                if self.layout_editor_state.reorder_selected(true) {
+                    self.config.bento.layout = self.layout_editor_state.effective_layout();
+                    true
+                } else {
+                    false
+                }
+            }
+            KeyCode::Char(' ') => {
+                if self.layout_editor_state.toggle_selected_visible() {
+                    self.config.bento.layout = self.layout_editor_state.effective_layout();
+                    true
+                } else {
+                    false
+                }
+            }
+            KeyCode::Right | KeyCode::Tab => {
+                if self.layout_editor_state.cycle_selected_span(true) {
+                    self.config.bento.layout = self.layout_editor_state.effective_layout();
+                    true
+                } else {
+                    false
+                }
+            }
+            KeyCode::Left | KeyCode::BackTab => {
+                if self.layout_editor_state.cycle_selected_span(false) {
+                    self.config.bento.layout = self.layout_editor_state.effective_layout();
+                    true
+                } else {
+                    false
+                }
+            }
+            KeyCode::Char('s') => {
+                self.layout_editor_state.stack_all_full();
+                self.config.bento.layout = self.layout_editor_state.effective_layout();
+                true
+            }
+            KeyCode::Char('r') => {
+                self.layout_editor_state.reset_default();
+                self.config.bento.layout.clear();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn handle_layout_editor_mouse(&mut self, mouse: MouseEvent, area: Rect) -> bool {
+        use super::views::layout_editor::{hit_test, LayoutEditorClick};
+        if !matches!(
+            mouse.kind,
+            crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left)
+        ) {
+            return false;
+        }
+        match hit_test(area, &self.layout_editor_state, mouse.column, mouse.row) {
+            LayoutEditorClick::Outside | LayoutEditorClick::Close => {
+                self.config.bento.layout = self.layout_editor_state.snapshot.clone();
+                self.show_layout_editor = false;
+                true
+            }
+            LayoutEditorClick::Row(idx) => {
+                self.layout_editor_state.selected = idx;
+                true
+            }
+            LayoutEditorClick::ToggleVisible(idx) => {
+                self.layout_editor_state.selected = idx;
+                self.layout_editor_state.toggle_selected_visible();
+                self.config.bento.layout = self.layout_editor_state.effective_layout();
+                true
+            }
+            LayoutEditorClick::CycleSpan(idx) => {
+                self.layout_editor_state.selected = idx;
+                self.layout_editor_state.cycle_selected_span(true);
+                self.config.bento.layout = self.layout_editor_state.effective_layout();
+                true
+            }
+            LayoutEditorClick::MoveUp(idx) => {
+                self.layout_editor_state.selected = idx;
+                self.layout_editor_state.reorder_selected(true);
+                self.config.bento.layout = self.layout_editor_state.effective_layout();
+                true
+            }
+            LayoutEditorClick::MoveDown(idx) => {
+                self.layout_editor_state.selected = idx;
+                self.layout_editor_state.reorder_selected(false);
+                self.config.bento.layout = self.layout_editor_state.effective_layout();
+                true
+            }
+        }
+    }
+
     pub(crate) fn take_pending_external_action(&mut self) -> Option<ExternalAction> {
         self.pending_external_action.take()
     }
@@ -4439,6 +4778,7 @@ impl App {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     fn execute_command(&mut self, cmd: ParsedCommand) -> bool {
         match cmd {
             ParsedCommand::UpdateApply {
@@ -4489,14 +4829,77 @@ impl App {
                 ]));
                 true
             }
-            ParsedCommand::ShowQuotaTab => {
-                self.fullscreen = FullscreenView::None;
-                self.bento_enabled = true;
-                self.breakdown_mode = BreakdownMode::Quota;
-                self.breakdown_scroll = 0;
-                let _ = self.persist_bento_prefs();
-                self.set_notice("Tile [1]: Subscription quota".to_string());
+            ParsedCommand::QuotaRefresh => {
+                self.request_quota_refresh_now();
                 true
+            }
+            ParsedCommand::ShowQuotaTab => {
+                self.focus_pane_or_enable(crate::config::BentoPane::Quota)
+            }
+            ParsedCommand::FocusPane(pane) => self.focus_pane_or_enable(pane),
+            ParsedCommand::LayoutEdit => self.open_layout_editor(),
+            ParsedCommand::LayoutStackAll => {
+                let mut slots = crate::config::normalized_bento_layout(&self.config.bento.layout);
+                for slot in &mut slots {
+                    slot.span = crate::config::PaneSpan::Full;
+                }
+                self.config.bento.layout = slots;
+                self.bento_enabled = true;
+                if self.persist_bento_prefs() {
+                    self.set_notice("Stacked all panes full-width".to_string());
+                }
+                true
+            }
+            ParsedCommand::LayoutReset => {
+                self.config.bento.layout.clear();
+                self.bento_enabled = true;
+                if self.persist_bento_prefs() {
+                    self.set_notice("Reset to built-in responsive layout".to_string());
+                }
+                true
+            }
+            ParsedCommand::FocusBreakdown(mode) => {
+                if let Some(m) = mode {
+                    self.breakdown_mode = m;
+                    self.breakdown_scroll = 0;
+                }
+                self.focus_pane_or_enable(crate::config::BentoPane::Breakdown)
+            }
+            ParsedCommand::FocusVelocity(mode) => {
+                if let Some(m) = mode {
+                    self.velocity_mode = m;
+                }
+                self.focus_pane_or_enable(crate::config::BentoPane::Velocity)
+            }
+            ParsedCommand::FocusHeatmap { fullscreen } => {
+                if fullscreen {
+                    self.open_fullscreen_view(FullscreenView::Heatmap);
+                    true
+                } else {
+                    self.bottom_right_mode = BottomRightMode::Heatmap;
+                    self.focus_pane_or_enable(crate::config::BentoPane::BottomRight)
+                }
+            }
+            ParsedCommand::FocusRhythm => {
+                self.bottom_right_mode = BottomRightMode::Rhythm24x7;
+                self.focus_pane_or_enable(crate::config::BentoPane::BottomRight)
+            }
+            ParsedCommand::FocusProfile { fullscreen, hide } => {
+                if fullscreen {
+                    self.open_fullscreen_view(FullscreenView::ActivityProfile);
+                    true
+                } else if hide {
+                    self.inline_profile_mode = InlineProfileMode::Hidden;
+                    if self.focused_pane == Some(crate::config::BentoPane::Profile) {
+                        self.focused_pane = None;
+                    }
+                    let _ = self.persist_bento_prefs();
+                    self.set_notice("Inline profile hidden".to_string());
+                    true
+                } else {
+                    self.inline_profile_mode = InlineProfileMode::Shown;
+                    self.focus_pane_or_enable(crate::config::BentoPane::Profile)
+                }
             }
             ParsedCommand::Restart => {
                 self.pending_external_action = Some(ExternalAction::Restart);
@@ -4618,6 +5021,8 @@ impl App {
                 }
                 let _ = self.reload_from_cache();
                 self.refresh_active_visual();
+                self.refresh_codex_quota_local();
+                self.pending_quota_refresh = true;
                 self.set_notice(if force_reparse {
                     "Reparsed all sources".to_string()
                 } else {
@@ -9133,7 +9538,31 @@ mod tests {
             Some(ExternalAction::RunCliSubcommand(ref a)) if a.first().map(String::as_str) == Some("doctor")
         ));
         app.execute_command(ParsedCommand::ShowQuotaTab);
-        assert_eq!(app.breakdown_mode, BreakdownMode::Quota);
+        assert_eq!(app.focused_pane, Some(crate::config::BentoPane::Quota));
+        app.execute_command(ParsedCommand::FocusPane(crate::config::BentoPane::Pace));
+        assert_eq!(app.focused_pane, Some(crate::config::BentoPane::Pace));
+        app.execute_command(ParsedCommand::LayoutStackAll);
+        assert!(app
+            .config
+            .bento
+            .layout
+            .iter()
+            .all(|s| s.span == crate::config::PaneSpan::Full));
+        let wide_area = Rect::new(0, 0, 180, 60);
+        let stacked_layout = dashboard::dashboard_layout_for_app(wide_area, &app);
+        // Forced Full stacking places Quota and Breakdown full-width, not side-by-side.
+        let q_rect = stacked_layout.bento_quota.expect("stacked quota pane");
+        assert_eq!(q_rect.width, wide_area.width);
+        app.execute_command(ParsedCommand::LayoutReset);
+        assert!(app.config.bento.layout.is_empty());
+        // Tab / Shift+Tab cycle focus across visible panes cleanly.
+        assert!(app.handle_key_in(KeyEvent::from(KeyCode::Tab), wide_area));
+        let first_focus = app.focused_pane;
+        assert!(first_focus.is_some());
+        assert!(app.handle_key_in(KeyEvent::from(KeyCode::Tab), wide_area));
+        assert_ne!(app.focused_pane, first_focus);
+        assert!(app.handle_key_in(KeyEvent::from(KeyCode::BackTab), wide_area));
+        assert_eq!(app.focused_pane, first_focus);
         app.execute_command(ParsedCommand::QuotaLogin {
             provider: Some(crate::quota::QuotaAuthProvider::Antigravity),
             no_browser: true,

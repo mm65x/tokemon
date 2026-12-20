@@ -174,6 +174,10 @@ async fn run_async(
             spawn_update_check(events.sender(), offline || app.config.offline, true);
         }
 
+        if app.take_pending_quota_refresh() && !sample && !config_only {
+            spawn_quota_refresh_once(events.sender(), !(offline || app.config.offline));
+        }
+
         if let Some(action) = app.take_pending_external_action() {
             if handle_external_action(
                 &mut app,
@@ -304,14 +308,33 @@ fn handle_external_action(
 }
 
 /// How often subscription quota is refreshed while the dashboard is open.
-const QUOTA_POLL_INTERVAL: Duration = Duration::from_secs(120);
+const QUOTA_POLL_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Guard against piling up overlapping `agy usage` calls during bursty file events.
+static QUOTA_REFRESH_IN_FLIGHT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+fn collect_and_send_quota(
+    tx: &tokio::sync::mpsc::UnboundedSender<Event>,
+    include_antigravity: bool,
+) -> bool {
+    use std::sync::atomic::Ordering;
+    if QUOTA_REFRESH_IN_FLIGHT
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return true;
+    }
+    let report = crate::quota::collect(crate::quota::CollectOptions {
+        include_antigravity,
+    });
+    QUOTA_REFRESH_IN_FLIGHT.store(false, Ordering::SeqCst);
+    tx.send(Event::QuotaUpdated(report)).is_ok()
+}
 
 fn spawn_quota_poll(tx: tokio::sync::mpsc::UnboundedSender<Event>, include_antigravity: bool) {
     std::thread::spawn(move || loop {
-        let report = crate::quota::collect(crate::quota::CollectOptions {
-            include_antigravity,
-        });
-        if tx.send(Event::QuotaUpdated(report)).is_err() {
+        if !collect_and_send_quota(&tx, include_antigravity) {
             break;
         }
         std::thread::sleep(QUOTA_POLL_INTERVAL);
@@ -323,10 +346,7 @@ fn spawn_quota_refresh_once(
     include_antigravity: bool,
 ) {
     std::thread::spawn(move || {
-        let report = crate::quota::collect(crate::quota::CollectOptions {
-            include_antigravity,
-        });
-        let _ = tx.send(Event::QuotaUpdated(report));
+        let _ = collect_and_send_quota(&tx, include_antigravity);
     });
 }
 

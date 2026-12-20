@@ -3,9 +3,10 @@ use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::widgets::Block;
 use ratatui::Frame;
 
+use crate::config::{BentoPane, BentoPaneSlot, PaneSpan};
 use crate::tui::app::{App, FullscreenView, HoverTarget};
 use crate::tui::theme;
-use crate::tui::views::{date_range, help, provider_filter, settings};
+use crate::tui::views::{date_range, help, layout_editor, provider_filter, settings};
 use crate::tui::widgets::{
     activity_profile,
     bento::{self, BentoClick, BentoTileId, BottomRightMode, BreakdownMode, InlineProfileMode},
@@ -24,7 +25,7 @@ const INLINE_PROFILE_MIN_WIDTH: u16 = 58;
 const INLINE_PROFILE_MIN_BODY_HEIGHT: u16 = 24;
 const WIDE_AUTO_PROFILE_MIN_BODY_HEIGHT: u16 = 38;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct BentoLayoutHints {
     pub bento_enabled: bool,
     pub filter_strip_visible: bool,
@@ -33,6 +34,10 @@ pub(crate) struct BentoLayoutHints {
     pub table_rows_hint: u16,
     /// Number of rows currently in the Breakdown tile (clients or API providers).
     pub breakdown_items_hint: u16,
+    /// Number of rows + status line currently in the standalone Quota tile.
+    pub quota_items_hint: u16,
+    /// Optional user-customized pane ordering, visibility, and row-stacking rules.
+    pub custom_layout: Vec<BentoPaneSlot>,
 }
 
 impl BentoLayoutHints {
@@ -44,6 +49,8 @@ impl BentoLayoutHints {
             inline_profile: InlineProfileMode::Auto,
             table_rows_hint: 8,
             breakdown_items_hint: 4,
+            quota_items_hint: 0,
+            custom_layout: Vec::new(),
         }
     }
 
@@ -52,17 +59,18 @@ impl BentoLayoutHints {
         let breakdown_items = match app.breakdown_mode {
             BreakdownMode::Clients => app.bento.clients.len(),
             BreakdownMode::ApiProviders => app.bento.api_providers.len(),
-            BreakdownMode::Quota => {
-                crate::quota::rows(&app.quota, chrono::Utc::now()).len()
-                    + usize::from(!app.quota.errors.is_empty())
-            }
+            BreakdownMode::Quota => 0,
         };
+        let quota_items = crate::quota::rows(&app.quota, chrono::Utc::now()).len()
+            + usize::from(!app.quota.errors.is_empty());
         Self {
             bento_enabled: app.bento_enabled,
             filter_strip_visible: filter_strip::has_active_filters(app),
             inline_profile: app.inline_profile_mode,
             table_rows_hint: u16::try_from(app.layout_table_row_hint()).unwrap_or(u16::MAX),
             breakdown_items_hint: u16::try_from(breakdown_items).unwrap_or(u16::MAX),
+            quota_items_hint: u16::try_from(quota_items).unwrap_or(u16::MAX),
+            custom_layout: app.config.bento.layout.clone(),
         }
     }
 }
@@ -118,6 +126,7 @@ pub(crate) struct DashboardLayout {
     pub usage_table: Rect,
     pub bento_cache_mix: Option<Rect>,
     pub bento_breakdown: Option<Rect>,
+    pub bento_quota: Option<Rect>,
     pub bento_pace: Option<Rect>,
     pub bento_velocity: Option<Rect>,
     pub bento_bottom_right: Option<Rect>,
@@ -235,7 +244,7 @@ pub fn render(frame: &mut Frame, app: &App) {
         area,
         app.card_visibility.any_visible(),
         active_budget.is_some(),
-        BentoLayoutHints::from_app(app),
+        &BentoLayoutHints::from_app(app),
     );
     let profile_tab = can_fit_inline_profile(area, app).then_some(layout.bento_profile.is_some());
     let show_filter_strip = layout.filter_strip.is_some();
@@ -271,8 +280,38 @@ pub fn render(frame: &mut Frame, app: &App) {
     render_modals(frame, app);
 }
 
+impl DashboardLayout {
+    /// Return the currently visible panes in natural focus/reading order.
+    #[must_use]
+    pub fn visible_panes(&self, custom_order: &[BentoPaneSlot]) -> Vec<BentoPane> {
+        let present = |pane: BentoPane| match pane {
+            BentoPane::UsageTable => self.usage_table.width > 0 && self.usage_table.height > 0,
+            BentoPane::CacheMix => self.bento_cache_mix.is_some(),
+            BentoPane::Breakdown => self.bento_breakdown.is_some(),
+            BentoPane::Quota => self.bento_quota.is_some(),
+            BentoPane::Pace => self.bento_pace.is_some(),
+            BentoPane::Velocity => self.bento_velocity.is_some(),
+            BentoPane::BottomRight => self.bento_bottom_right.is_some(),
+            BentoPane::Profile => self.bento_profile.is_some(),
+        };
+        if !custom_order.is_empty() {
+            return custom_order
+                .iter()
+                .map(|s| s.pane)
+                .filter(|&p| present(p))
+                .collect();
+        }
+        BentoPane::ALL.into_iter().filter(|&p| present(p)).collect()
+    }
+}
+
 fn render_modals(frame: &mut Frame, app: &App) {
-    if app.show_provider_filter || app.show_date_range || app.show_help || app.show_settings {
+    if app.show_provider_filter
+        || app.show_date_range
+        || app.show_help
+        || app.show_settings
+        || app.show_layout_editor
+    {
         theme::render_modal_scrim(frame, frame.area());
     }
     if app.show_provider_filter {
@@ -286,6 +325,9 @@ fn render_modals(frame: &mut Frame, app: &App) {
     }
     if app.show_settings {
         settings::render(frame, app);
+    }
+    if app.show_layout_editor {
+        layout_editor::render(frame, &app.layout_editor_state);
     }
 }
 
@@ -324,6 +366,10 @@ fn render_bento_tiles(frame: &mut Frame, layout: &DashboardLayout, app: &App) {
     if let Some(tile_area) = layout.bento_breakdown {
         let hovered = matches!(app.hovered, Some(HoverTarget::Tile(BentoTileId::Breakdown)));
         bento::render_breakdown(frame, tile_area, app, hovered);
+    }
+    if let Some(tile_area) = layout.bento_quota {
+        let hovered = matches!(app.hovered, Some(HoverTarget::Tile(BentoTileId::Quota)));
+        bento::render_quota_tile(frame, tile_area, app, hovered);
     }
     if let Some(tile_area) = layout.bento_pace {
         bento::render_pace_forecast_with_options(
@@ -369,6 +415,7 @@ struct BodySplit {
     usage_table: Rect,
     bento_cache_mix: Option<Rect>,
     bento_breakdown: Option<Rect>,
+    bento_quota: Option<Rect>,
     bento_pace: Option<Rect>,
     bento_velocity: Option<Rect>,
     bento_bottom_right: Option<Rect>,
@@ -402,7 +449,7 @@ pub(crate) fn dashboard_layout_for_app(area: Rect, app: &App) -> DashboardLayout
         area,
         app.card_visibility.any_visible(),
         budget_bar::has_active_budget(app),
-        BentoLayoutHints::from_app(app),
+        &BentoLayoutHints::from_app(app),
     )
 }
 
@@ -432,7 +479,7 @@ pub(crate) fn dashboard_layout_with_bento(
         area,
         cards_visible,
         budget_visible,
-        BentoLayoutHints::default_for(bento_enabled),
+        &BentoLayoutHints::default_for(bento_enabled),
     )
 }
 
@@ -442,7 +489,7 @@ pub(crate) fn dashboard_layout_with_hints(
     area: Rect,
     cards_visible: bool,
     budget_visible: bool,
-    hints: BentoLayoutHints,
+    hints: &BentoLayoutHints,
 ) -> DashboardLayout {
     let (header, summary_cards, budget_bar_area, filter_strip_area, body, status_bar) =
         split_chrome(
@@ -457,6 +504,8 @@ pub(crate) fn dashboard_layout_with_hints(
             usage_table: body,
             ..BodySplit::default()
         }
+    } else if !hints.custom_layout.is_empty() {
+        layout_custom_body(body, hints)
     } else if body.width >= BENTO_SIDEBAR_MIN_WIDTH && body.height >= BENTO_SIDEBAR_MIN_HEIGHT {
         layout_wide_body(body, hints)
     } else if can_use_narrow_reflow(area.height, body) {
@@ -476,6 +525,7 @@ pub(crate) fn dashboard_layout_with_hints(
         usage_table: split.usage_table,
         bento_cache_mix: split.bento_cache_mix,
         bento_breakdown: split.bento_breakdown,
+        bento_quota: split.bento_quota,
         bento_pace: split.bento_pace,
         bento_velocity: split.bento_velocity,
         bento_bottom_right: split.bento_bottom_right,
@@ -544,7 +594,7 @@ fn split_chrome(
     )
 }
 
-fn layout_wide_body(body: Rect, hints: BentoLayoutHints) -> BodySplit {
+fn layout_wide_body(body: Rect, hints: &BentoLayoutHints) -> BodySplit {
     let h = body.height;
     let show_profile = match hints.inline_profile {
         InlineProfileMode::Shown => h >= INLINE_PROFILE_MIN_BODY_HEIGHT,
@@ -554,7 +604,14 @@ fn layout_wide_body(body: Rect, hints: BentoLayoutHints) -> BodySplit {
 
     let table_natural = hints.table_rows_hint.saturating_add(4).clamp(10, 24);
     let breakdown_natural = hints.breakdown_items_hint.saturating_add(2).clamp(5, 10);
-    let sidebar_natural = 12_u16.saturating_add(breakdown_natural);
+    let quota_natural = if hints.quota_items_hint > 0 {
+        hints.quota_items_hint.saturating_add(2).clamp(5, 8)
+    } else {
+        0
+    };
+    let sidebar_natural = 12_u16
+        .saturating_add(breakdown_natural)
+        .saturating_add(quota_natural);
     let top_ideal = table_natural.max(sidebar_natural);
 
     let (top_h, deck_h, profile_h) = compute_wide_tier_heights(h, top_ideal, show_profile);
@@ -591,12 +648,14 @@ fn layout_wide_body(body: Rect, hints: BentoLayoutHints) -> BodySplit {
         .min(u32::from(top_band.width.saturating_sub(68))) as u16;
     let [usage_table, right_sidebar] =
         Layout::horizontal([Constraint::Min(68), Constraint::Length(sidebar_w)]).areas(top_band);
-    let (bento_cache_mix, bento_breakdown, bento_pace) = split_right_sidebar(right_sidebar);
+    let (bento_cache_mix, bento_breakdown, bento_quota, bento_pace) =
+        split_right_sidebar(right_sidebar, hints.quota_items_hint);
 
     BodySplit {
         usage_table,
         bento_cache_mix,
         bento_breakdown,
+        bento_quota,
         bento_pace,
         bento_velocity,
         bento_bottom_right,
@@ -646,8 +705,27 @@ fn compute_wide_tier_heights(h: u16, top_ideal: u16, show_profile: bool) -> (u16
     (h, 0, 0)
 }
 
-fn split_right_sidebar(right_sidebar: Rect) -> (Option<Rect>, Option<Rect>, Option<Rect>) {
-    if right_sidebar.height >= 18 {
+fn split_right_sidebar(
+    right_sidebar: Rect,
+    quota_items_hint: u16,
+) -> (Option<Rect>, Option<Rect>, Option<Rect>, Option<Rect>) {
+    if quota_items_hint > 0 && right_sidebar.height >= 23 {
+        let quota_h = quota_items_hint.saturating_add(2).clamp(5, 8);
+        let pace_h = if right_sidebar.height >= 28 { 7 } else { 6 };
+        let [mix_area, brk_area, quota_area, pace_area] = Layout::vertical([
+            Constraint::Length(6),
+            Constraint::Min(6),
+            Constraint::Length(quota_h),
+            Constraint::Length(pace_h),
+        ])
+        .areas(right_sidebar);
+        (
+            Some(mix_area),
+            Some(brk_area),
+            Some(quota_area),
+            Some(pace_area),
+        )
+    } else if right_sidebar.height >= 18 {
         let pace_h = if right_sidebar.height >= 22 { 7 } else { 6 };
         let [mix_area, brk_area, pace_area] = Layout::vertical([
             Constraint::Length(6),
@@ -655,14 +733,129 @@ fn split_right_sidebar(right_sidebar: Rect) -> (Option<Rect>, Option<Rect>, Opti
             Constraint::Length(pace_h),
         ])
         .areas(right_sidebar);
-        (Some(mix_area), Some(brk_area), Some(pace_area))
+        (Some(mix_area), Some(brk_area), None, Some(pace_area))
     } else if right_sidebar.height >= 12 {
         let [mix_area, brk_area] =
             Layout::vertical([Constraint::Length(6), Constraint::Min(6)]).areas(right_sidebar);
-        (Some(mix_area), Some(brk_area), None)
+        (Some(mix_area), Some(brk_area), None, None)
     } else {
-        (Some(right_sidebar), None, None)
+        (Some(right_sidebar), None, None, None)
     }
+}
+
+fn pane_min_and_cap(pane: BentoPane, hints: &BentoLayoutHints) -> (u16, u16) {
+    match pane {
+        BentoPane::UsageTable => (7, hints.table_rows_hint.saturating_add(4).clamp(10, 22)),
+        BentoPane::CacheMix => (5, 6),
+        BentoPane::Breakdown => (5, hints.breakdown_items_hint.saturating_add(2).clamp(6, 10)),
+        BentoPane::Quota => (5, hints.quota_items_hint.saturating_add(2).clamp(6, 10)),
+        BentoPane::Pace => (5, 7),
+        BentoPane::Velocity => (8, 13),
+        BentoPane::BottomRight => (8, 12),
+        BentoPane::Profile => (9, 12),
+    }
+}
+
+fn assign_pane_rect(split: &mut BodySplit, pane: BentoPane, rect: Rect) {
+    match pane {
+        BentoPane::UsageTable => split.usage_table = rect,
+        BentoPane::CacheMix => split.bento_cache_mix = Some(rect),
+        BentoPane::Breakdown => split.bento_breakdown = Some(rect),
+        BentoPane::Quota => split.bento_quota = Some(rect),
+        BentoPane::Pace => split.bento_pace = Some(rect),
+        BentoPane::Velocity => split.bento_velocity = Some(rect),
+        BentoPane::BottomRight => split.bento_bottom_right = Some(rect),
+        BentoPane::Profile => split.bento_profile = Some(rect),
+    }
+}
+
+/// Free-form row packer for user-customized Bento layouts (`:layout` / `L`).
+///
+/// Honors exact pane order, visibility, and per-pane `Full` / `Half` / `Auto` width rules
+/// so users can stack panes vertically even on wide terminals or pair any two neighbors.
+fn layout_custom_body(body: Rect, hints: &BentoLayoutHints) -> BodySplit {
+    let can_pair = body.width >= NARROW_TWO_UP_MIN_WIDTH;
+    let visible: Vec<&BentoPaneSlot> = hints.custom_layout.iter().filter(|s| s.visible).collect();
+    if visible.is_empty() {
+        return BodySplit {
+            usage_table: body,
+            ..BodySplit::default()
+        };
+    }
+
+    let mut rows: Vec<(Vec<BentoPane>, u16, u16)> = Vec::new();
+    let mut i = 0;
+    while i < visible.len() {
+        let cur = visible[i];
+        let wants_full = cur.span == PaneSpan::Full || !can_pair;
+        if !wants_full && i + 1 < visible.len() {
+            let nxt = visible[i + 1];
+            if nxt.span != PaneSpan::Full {
+                let (min_a, cap_a) = pane_min_and_cap(cur.pane, hints);
+                let (min_b, cap_b) = pane_min_and_cap(nxt.pane, hints);
+                rows.push((vec![cur.pane, nxt.pane], min_a.max(min_b), cap_a.max(cap_b)));
+                i += 2;
+                continue;
+            }
+        }
+        let (min_h, cap_h) = pane_min_and_cap(cur.pane, hints);
+        rows.push((vec![cur.pane], min_h, cap_h));
+        i += 1;
+    }
+
+    let mut heights: Vec<u16> = Vec::with_capacity(rows.len());
+    let mut rem = body.height;
+    let mut fitted_rows: Vec<Vec<BentoPane>> = Vec::with_capacity(rows.len());
+    let mut caps: Vec<u16> = Vec::with_capacity(rows.len());
+    for (panes, min_h, cap_h) in rows {
+        if rem < min_h {
+            if fitted_rows.is_empty() && rem > 0 {
+                fitted_rows.push(panes);
+                heights.push(rem);
+                caps.push(cap_h.max(rem));
+                rem = 0;
+            }
+            break;
+        }
+        fitted_rows.push(panes);
+        heights.push(min_h);
+        caps.push(cap_h.max(min_h));
+        rem = rem.saturating_sub(min_h);
+    }
+
+    // Grow rows toward their natural caps, giving any leftover height to UsageTable (or row 0).
+    for idx in 0..heights.len() {
+        if rem == 0 {
+            break;
+        }
+        let room = caps[idx].saturating_sub(heights[idx]);
+        let add = room.min(rem);
+        heights[idx] = heights[idx].saturating_add(add);
+        rem = rem.saturating_sub(add);
+    }
+    if rem > 0 {
+        let target = fitted_rows
+            .iter()
+            .position(|ps| ps.contains(&BentoPane::UsageTable))
+            .unwrap_or(0);
+        heights[target] = heights[target].saturating_add(rem);
+    }
+
+    let constraints: Vec<Constraint> = heights.iter().map(|&h| Constraint::Length(h)).collect();
+    let bands = Layout::vertical(constraints).split(body);
+    let mut split = BodySplit::default();
+    for (panes, &rect) in fitted_rows.iter().zip(bands.iter()) {
+        if panes.len() == 2 {
+            let [left, right] =
+                Layout::horizontal([Constraint::Percentage(50), Constraint::Percentage(50)])
+                    .areas(rect);
+            assign_pane_rect(&mut split, panes[0], left);
+            assign_pane_rect(&mut split, panes[1], right);
+        } else if let Some(&pane) = panes.first() {
+            assign_pane_rect(&mut split, pane, rect);
+        }
+    }
+    split
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -671,6 +864,7 @@ enum NarrowBandKind {
     InsightsPair,
     CacheMix,
     Breakdown,
+    Quota,
     DeckPair,
     Velocity,
     BottomRight,
@@ -678,7 +872,7 @@ enum NarrowBandKind {
     Profile,
 }
 
-fn layout_narrow_tall_body(body: Rect, hints: BentoLayoutHints) -> BodySplit {
+fn layout_narrow_tall_body(body: Rect, hints: &BentoLayoutHints) -> BodySplit {
     let h = body.height;
     let w = body.width;
     let two_up = w >= NARROW_TWO_UP_MIN_WIDTH;
@@ -766,6 +960,17 @@ fn layout_narrow_tall_body(body: Rect, hints: BentoLayoutHints) -> BodySplit {
         rem = rem.saturating_sub(11);
     }
 
+    // 5. Standalone Quota pane (when quota data or errors exist and height permits)
+    if hints.quota_items_hint > 0 && rem >= 5 {
+        let qh = hints
+            .quota_items_hint
+            .saturating_add(2)
+            .clamp(5, 7)
+            .min(rem);
+        bands.push((NarrowBandKind::Quota, qh));
+        rem = rem.saturating_sub(qh);
+    }
+
     distribute_narrow_remainder(&mut bands, rem, hints);
     materialize_narrow_bands(body, &bands)
 }
@@ -773,15 +978,17 @@ fn layout_narrow_tall_body(body: Rect, hints: BentoLayoutHints) -> BodySplit {
 fn distribute_narrow_remainder(
     bands: &mut [(NarrowBandKind, u16)],
     mut rem: u16,
-    hints: BentoLayoutHints,
+    hints: &BentoLayoutHints,
 ) {
     let table_natural = hints.table_rows_hint.saturating_add(4).clamp(7, 16);
     let breakdown_cap = hints.breakdown_items_hint.saturating_add(2).clamp(6, 8);
+    let quota_cap = hints.quota_items_hint.saturating_add(2).clamp(6, 9);
     let caps = [
         (NarrowBandKind::Table, table_natural),
         (NarrowBandKind::DeckPair, 13_u16),
         (NarrowBandKind::Velocity, 12),
         (NarrowBandKind::BottomRight, 11),
+        (NarrowBandKind::Quota, quota_cap),
         (NarrowBandKind::Pace, 6),
         (NarrowBandKind::InsightsPair, breakdown_cap),
         (NarrowBandKind::Breakdown, breakdown_cap),
@@ -821,6 +1028,7 @@ fn materialize_narrow_bands(body: Rect, bands: &[(NarrowBandKind, u16)]) -> Body
             }
             NarrowBandKind::CacheMix => split.bento_cache_mix = Some(rect),
             NarrowBandKind::Breakdown => split.bento_breakdown = Some(rect),
+            NarrowBandKind::Quota => split.bento_quota = Some(rect),
             NarrowBandKind::DeckPair => {
                 let [left, right] =
                     Layout::horizontal([Constraint::Percentage(50), Constraint::Percentage(50)])
@@ -1012,6 +1220,14 @@ pub(crate) fn mouse_action(area: Rect, app: &App, event: MouseEvent) -> Option<M
                     tile: BentoTileId::Breakdown,
                     up,
                 })
+            } else if layout
+                .bento_quota
+                .is_some_and(|r| contains(r, event.column, event.row))
+            {
+                Some(MouseAction::BentoScroll {
+                    tile: BentoTileId::Quota,
+                    up,
+                })
             } else if app.bottom_right_mode == BottomRightMode::Sessions
                 && layout
                     .bento_bottom_right
@@ -1121,6 +1337,11 @@ fn bento_hit_at(
             layout
                 .bento_breakdown
                 .and_then(|rect| bento::breakdown_hit(rect, app, col, row))
+        })
+        .or_else(|| {
+            layout
+                .bento_quota
+                .and_then(|rect| bento::quota_hit(rect, app, col, row))
         })
         .or_else(|| {
             layout.bento_pace.and_then(|rect| {
@@ -1251,6 +1472,11 @@ fn bento_hover_at(
     layout
         .bento_breakdown
         .and_then(|rect| bento::breakdown_hover(rect, app, col, row))
+        .or_else(|| {
+            layout
+                .bento_quota
+                .and_then(|rect| bento::quota_hover(rect, app, col, row))
+        })
         .or_else(|| {
             layout.bento_pace.and_then(|rect| {
                 bento::pace_hover_with_options(rect, app, col, row, inline_profile_visible)
@@ -2066,6 +2292,7 @@ mod tests {
                 for opt in [
                     layout.bento_cache_mix,
                     layout.bento_breakdown,
+                    layout.bento_quota,
                     layout.bento_pace,
                     layout.bento_velocity,
                     layout.bento_bottom_right,

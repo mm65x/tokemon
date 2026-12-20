@@ -452,6 +452,15 @@ pub fn build_cargo_install_args(
     tag_name: &str,
     install_root: Option<&Path>,
 ) -> Vec<OsString> {
+    build_cargo_install_args_with_lock(target_ver, tag_name, install_root, true)
+}
+
+fn build_cargo_install_args_with_lock(
+    target_ver: &SemVer,
+    tag_name: &str,
+    install_root: Option<&Path>,
+    locked: bool,
+) -> Vec<OsString> {
     let mut args = vec![OsString::from("install")];
     if target_ver.pre.is_some() {
         args.push(OsString::from("--git"));
@@ -464,13 +473,22 @@ pub fn build_cargo_install_args(
         args.push(OsString::from("--version"));
         args.push(OsString::from(format!("={target_ver}")));
     }
-    args.push(OsString::from("--locked"));
+    if locked {
+        args.push(OsString::from("--locked"));
+    }
     args.push(OsString::from("--force"));
     if let Some(root) = install_root {
         args.push(OsString::from("--root"));
         args.push(root.as_os_str().to_os_string());
     }
     args
+}
+
+/// Whether a failed `cargo install --locked` error should be retried without `--locked`
+/// (e.g. when a transitive crate in the published `Cargo.lock` was later yanked).
+fn should_retry_without_locked(detail: &str) -> bool {
+    let lower = detail.to_ascii_lowercase();
+    lower.contains("--locked") || lower.contains("yanked") || lower.contains("lock file")
 }
 
 /// Map the current OS/architecture to a published release target triple.
@@ -1035,6 +1053,25 @@ fn configure_streaming_cargo_command(command: &mut Command, stderr_is_tty: bool)
     }
 }
 
+fn run_cargo_once(
+    cargo_bin: &OsStr,
+    args: &[OsString],
+    as_json: bool,
+) -> io::Result<std::process::Output> {
+    let mut command = Command::new(cargo_bin);
+    command.args(args);
+    if as_json {
+        command.output()
+    } else {
+        configure_streaming_cargo_command(&mut command, io::stderr().is_terminal());
+        command.status().map(|status| std::process::Output {
+            status,
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+        })
+    }
+}
+
 fn run_cargo_update(
     exec: &CargoExecConfig<'_>,
     target_ver: &SemVer,
@@ -1052,18 +1089,43 @@ fn run_cargo_update(
     }
 
     let mut backup_guard = WindowsBackupGuard::prepare(target_exe)?;
-    let mut command = Command::new(exec.cargo_bin);
-    command.args(&args);
-
-    let result = if as_json {
-        command.output()
-    } else {
-        configure_streaming_cargo_command(&mut command, io::stderr().is_terminal());
-        command.status().map(|status| std::process::Output {
-            status,
-            stdout: Vec::new(),
-            stderr: Vec::new(),
-        })
+    let (final_display, result) = match run_cargo_once(exec.cargo_bin, &args, as_json) {
+        Ok(output) if !output.status.success() => {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let detail = if stderr.trim().is_empty() {
+                stdout.trim()
+            } else {
+                stderr.trim()
+            };
+            let retry = if as_json {
+                should_retry_without_locked(detail)
+            } else {
+                true
+            };
+            if retry {
+                let unlocked_args = build_cargo_install_args_with_lock(
+                    target_ver,
+                    &release.tag_name,
+                    install_root.as_deref(),
+                    false,
+                );
+                let unlocked_display = format_cargo_invocation(exec.cargo_bin, &unlocked_args);
+                if !as_json {
+                    eprintln!(
+                        "\n`cargo install --locked` failed; retrying without `--locked`: {unlocked_display}"
+                    );
+                    let _ = io::stderr().flush();
+                }
+                (
+                    unlocked_display,
+                    run_cargo_once(exec.cargo_bin, &unlocked_args, as_json),
+                )
+            } else {
+                (cmd_display, Ok(output))
+            }
+        }
+        other => (cmd_display, other),
     };
 
     match result {
@@ -1081,10 +1143,10 @@ fn run_cargo_update(
                 stderr.trim()
             };
             if detail.is_empty() {
-                bail!("`{cmd_display}` failed with status {}", output.status);
+                bail!("`{final_display}` failed with status {}", output.status);
             }
             bail!(
-                "`{cmd_display}` failed with status {}:\n{detail}",
+                "`{final_display}` failed with status {}:\n{detail}",
                 output.status
             );
         }
@@ -1098,7 +1160,7 @@ fn run_cargo_update(
         }
         Err(err) => {
             backup_guard.restore();
-            Err(err).with_context(|| format!("failed to run `{cmd_display}`"))
+            Err(err).with_context(|| format!("failed to run `{final_display}`"))
         }
     }
 }
@@ -2486,6 +2548,49 @@ mod tests {
                 fail_err.to_string().contains("simulated cargo failure"),
                 "{fail_err}"
             );
+
+            // 4b. When `--locked` fails due to a yanked dependency, retry once without `--locked`.
+            let retry_log = dir.path().join("cargo-retry.log");
+            let retry_cargo = dir.path().join("fake-cargo-retry");
+            let retry_script = format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"{}\"\ncase \" $* \" in\n  *\" --locked \"*) echo 'warning: package foo is yanked, consider running without --locked' >&2; exit 1 ;;\nesac\nexit 0\n",
+                retry_log.display()
+            );
+            fs::write(&retry_cargo, retry_script).unwrap();
+            fs::set_permissions(&retry_cargo, fs::Permissions::from_mode(0o755)).unwrap();
+            let (base_retry, handle_retry) = spawn_mock_server(
+                move |base| {
+                    let mut m = HashMap::new();
+                    m.insert(
+                        "/releases/latest".to_string(),
+                        (
+                            200,
+                            "application/json".to_string(),
+                            make_release(base, "v99.0.0", false),
+                        ),
+                    );
+                    m
+                },
+                1,
+            );
+            let retry_exec = CargoExecConfig {
+                cargo_bin: retry_cargo.as_os_str(),
+                cargo_home: None,
+            };
+            run_with_backend(&opts, &base_retry, &target_exe, &retry_exec).unwrap();
+            handle_retry.join().unwrap();
+            let retry_calls: Vec<String> = fs::read_to_string(&retry_log)
+                .unwrap()
+                .lines()
+                .map(str::to_string)
+                .collect();
+            assert_eq!(retry_calls.len(), 2, "{retry_calls:?}");
+            assert!(retry_calls[0].contains("--locked"), "{retry_calls:?}");
+            assert!(!retry_calls[1].contains("--locked"), "{retry_calls:?}");
+            assert!(should_retry_without_locked(
+                "package `pin-project-lite v0.2.16` in Cargo.lock is yanked"
+            ));
+            assert!(!should_retry_without_locked("simulated cargo failure"));
 
             // 5. Interactive (non-JSON) mode streams cargo output directly via inherited stdio.
             let (base_stream, handle_stream) = spawn_mock_server(

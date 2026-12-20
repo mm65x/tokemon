@@ -658,6 +658,8 @@ pub struct App {
     pub bottom_right_mode: BottomRightMode,
     /// Precomputed multi-tile analytics backing the adaptive Bento dashboard.
     pub bento: BentoData,
+    /// Latest subscription quota (5-hour / weekly limits) for detected tools.
+    pub(crate) quota: crate::quota::QuotaReport,
     /// Last unfiltered table data-row count, kept stable during active filtering so
     /// reflowed tiles below the table never jump out from under the cursor.
     unfiltered_table_rows: usize,
@@ -847,6 +849,7 @@ impl App {
             velocity_mode: config.bento.velocity,
             bottom_right_mode: config.bento.bottom_right,
             bento: BentoData::default(),
+            quota: crate::quota::QuotaReport::default(),
             unfiltered_table_rows: 0,
             show_settings: false,
             config_only: false,
@@ -942,6 +945,7 @@ impl App {
         );
         let mut app = Self::empty_state(config, initial_scope, true);
         app.sample_anchor = Some(anchor);
+        app.quota = crate::quota::sample_report(anchor);
         app.rebuild_sample_records();
         app.recompute_cards();
         app.recompute_detail();
@@ -1075,6 +1079,14 @@ impl App {
             }
             Event::UpdateCheckFinished { result, explicit } => {
                 self.handle_update_check_finished(result, *explicit)
+            }
+            Event::QuotaUpdated(report) => {
+                if self.sample_mode || self.quota == *report {
+                    return false;
+                }
+                self.quota = report.clone();
+                self.dirty = true;
+                true
             }
             Event::Resize(_, _) => {
                 self.hovered = None;
@@ -1255,6 +1267,9 @@ impl App {
                 let total = match self.breakdown_mode {
                     BreakdownMode::Clients => self.bento.clients.len(),
                     BreakdownMode::ApiProviders => self.bento.api_providers.len(),
+                    BreakdownMode::Quota => {
+                        crate::quota::rows(&self.quota, chrono::Utc::now()).len()
+                    }
                 };
                 let max_rows = super::widgets::bento::breakdown_visible_rows(
                     total,
@@ -2606,14 +2621,17 @@ impl App {
     }
 
     fn cycle_breakdown_mode(&mut self) -> bool {
+        let has_quota = !self.quota.snapshots.is_empty();
         self.breakdown_mode = match self.breakdown_mode {
             BreakdownMode::Clients => BreakdownMode::ApiProviders,
-            BreakdownMode::ApiProviders => BreakdownMode::Clients,
+            BreakdownMode::ApiProviders if has_quota => BreakdownMode::Quota,
+            BreakdownMode::ApiProviders | BreakdownMode::Quota => BreakdownMode::Clients,
         };
         if self.persist_bento_prefs() {
             self.set_notice(match self.breakdown_mode {
                 BreakdownMode::Clients => "Tile [1]: Clients breakdown".to_string(),
                 BreakdownMode::ApiProviders => "Tile [1]: APIs breakdown".to_string(),
+                BreakdownMode::Quota => "Tile [1]: Subscription quota".to_string(),
             });
         }
         true
@@ -2769,6 +2787,7 @@ impl App {
                     true
                 }
             }
+            BreakdownMode::Quota => false,
             BreakdownMode::ApiProviders => {
                 if self.api_filter.take().is_some() {
                     self.selected_row = None;

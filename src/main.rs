@@ -33,6 +33,7 @@ mod mcp;
 mod pacemaker;
 mod paths;
 mod pipeline;
+mod quota;
 mod reconcile;
 mod render;
 mod rollup;
@@ -110,6 +111,7 @@ fn main() -> anyhow::Result<()> {
             Ok(())
         }
         Commands::Budget => cmd_budget(&cli, &config),
+        Commands::Quota => cmd_quota(&cli, &config),
         Commands::Sessions { top } => cmd_sessions(&cli, &config, *top),
         Commands::Prune { before } => cmd_prune(*before),
         Commands::Export { output } => cmd_export(&cli, &config, output.as_deref()),
@@ -228,6 +230,18 @@ fn cmd_doctor(cli: &Cli, config: &Config) -> anyhow::Result<()> {
         render::print_doctor_json(&report);
     } else {
         println!("{}", doctor::format_doctor_text(&report));
+    }
+    Ok(())
+}
+
+fn cmd_quota(cli: &Cli, config: &Config) -> anyhow::Result<()> {
+    let report = quota::collect(quota::CollectOptions {
+        include_antigravity: !(cli.offline || config.offline),
+    });
+    if cli.json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        print!("{}", quota::format_text(&report, Utc::now()));
     }
     Ok(())
 }

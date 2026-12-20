@@ -129,6 +129,11 @@ async fn run_async(
         spawn_update_check(events.sender(), false, false);
     }
 
+    // Poll subscription quota (Codex logs are local; Antigravity needs network).
+    if !sample && !config_only {
+        spawn_quota_poll(events.sender(), !(offline || config.offline));
+    }
+
     // Render initial state immediately before waiting on events.
     terminal.draw(|frame| {
         let area = frame.area();
@@ -290,6 +295,21 @@ fn handle_external_action(
             Ok(false)
         }
     }
+}
+
+/// How often subscription quota is refreshed while the dashboard is open.
+const QUOTA_POLL_INTERVAL: Duration = Duration::from_secs(120);
+
+fn spawn_quota_poll(tx: tokio::sync::mpsc::UnboundedSender<Event>, include_antigravity: bool) {
+    std::thread::spawn(move || loop {
+        let report = crate::quota::collect(crate::quota::CollectOptions {
+            include_antigravity,
+        });
+        if tx.send(Event::QuotaUpdated(report)).is_err() {
+            break;
+        }
+        std::thread::sleep(QUOTA_POLL_INTERVAL);
+    });
 }
 
 fn spawn_update_check(

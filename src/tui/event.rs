@@ -32,6 +32,8 @@ pub enum Event {
         result: Result<crate::update::UpdateCheckInfo, String>,
         explicit: bool,
     },
+    /// Background poll of subscription quota (5-hour / weekly limits) finished.
+    QuotaUpdated(crate::quota::QuotaReport),
 }
 
 /// Drives the event loop, forwarding crossterm events and emitting periodic

@@ -206,6 +206,8 @@ pub enum Commands {
     },
     /// Show budget progress against configured limits
     Budget,
+    /// Show remaining subscription quota (5-hour and weekly limits) for detected tools
+    Quota,
     /// List auto-detected providers on this machine
     Discover,
     /// Run diagnostic checks on provider paths, pricing catalog, retention, and totals

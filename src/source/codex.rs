@@ -39,6 +39,13 @@ fn resolve_codex_home(codex_home_env: Option<&str>, home: &Path) -> PathBuf {
         .map_or_else(|| home.join(".codex"), PathBuf::from)
 }
 
+/// Codex data directory (`CODEX_HOME` or `~/.codex`).
+#[must_use]
+pub fn codex_home_dir() -> PathBuf {
+    let env_home = std::env::var(ENV_CODEX_HOME).ok();
+    resolve_codex_home(env_home.as_deref(), &paths::home_dir())
+}
+
 #[derive(Deserialize)]
 struct CodexLine {
     #[serde(rename = "type")]

@@ -52,6 +52,7 @@ impl BentoLayoutHints {
         let breakdown_items = match app.breakdown_mode {
             BreakdownMode::Clients => app.bento.clients.len(),
             BreakdownMode::ApiProviders => app.bento.api_providers.len(),
+            BreakdownMode::Quota => crate::quota::rows(&app.quota, chrono::Utc::now()).len(),
         };
         Self {
             bento_enabled: app.bento_enabled,

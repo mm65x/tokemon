@@ -258,6 +258,8 @@ pub enum BreakdownMode {
     #[default]
     Clients,
     ApiProviders,
+    /// Subscription quota (5-hour / weekly limits) for detected tools.
+    Quota,
 }
 
 impl std::fmt::Display for BreakdownMode {
@@ -265,6 +267,7 @@ impl std::fmt::Display for BreakdownMode {
         match self {
             Self::Clients => f.write_str("clients"),
             Self::ApiProviders => f.write_str("api_providers"),
+            Self::Quota => f.write_str("quota"),
         }
     }
 }
@@ -276,7 +279,8 @@ impl std::str::FromStr for BreakdownMode {
         match s.trim().to_ascii_lowercase().as_str() {
             "clients" => Ok(Self::Clients),
             "api_providers" | "apis" | "api-providers" => Ok(Self::ApiProviders),
-            _ => Err("expected clients or api_providers"),
+            "quota" | "limits" => Ok(Self::Quota),
+            _ => Err("expected clients, api_providers, or quota"),
         }
     }
 }

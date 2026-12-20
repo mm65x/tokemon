@@ -159,6 +159,11 @@ tokemon report -f monthly --json
 # Budget overview
 tokemon budget
 
+# Subscription quota: how much of each 5-hour / weekly limit is left
+# (Codex from its local session logs, Antigravity via the `agy` CLI)
+tokemon quota
+tokemon quota --json
+
 # Per-session cost breakdown
 tokemon sessions
 

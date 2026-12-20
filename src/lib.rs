@@ -35,6 +35,7 @@ pub mod estimate;
 pub mod pacemaker;
 pub mod paths;
 pub mod pipeline;
+pub mod quota;
 pub mod reconcile;
 pub mod render;
 pub mod rollup;
